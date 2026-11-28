@@ -117,6 +117,17 @@ class InstrumentationResultTests(unittest.TestCase):
             )
             self.assertNotEqual(0, wrong_case.returncode)
 
+    def test_formal_manifest_tracks_replacement_cloud_preview_identity(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        required = (repo / "tools/android-instrumentation-required-tests.txt").read_text(encoding="utf-8")
+        source = (repo / "android/app/src/androidTest/java/app/serea/android/ChatScreenTest.kt").read_text(encoding="utf-8")
+        old_identity = "previewShowsUnclassifiedUserTextWhileCloudSendRemainsDisabled"
+        new_identity = "fixedCloudProbePlanIsSeparateFromUnclassifiedChatPreview"
+        self.assertIn(f"app.serea.android.ChatScreenTest#{new_identity}", required)
+        self.assertNotIn(f"app.serea.android.ChatScreenTest#{old_identity}", required)
+        self.assertIn(f"fun {new_identity}()", source)
+        self.assertNotIn(f"fun {old_identity}()", source)
+
     def test_required_additional_and_non_required_testcases_are_verified_by_identity(self) -> None:
         repo = Path(__file__).resolve().parents[1]
         required_manifest = repo / "tools/android-instrumentation-required-tests.txt"

@@ -519,6 +519,9 @@ class ChatScreenTest {
         compose.onAllNodes(hasText("送信先候補", substring = true)).assertCountEquals(1)
         compose.onAllNodes(hasText("分類: UNKNOWN", substring = true)).assertCountEquals(1)
         compose.onAllNodes(hasText("予定本文: draft stays local")).assertCountEquals(1)
+        compose.onNodeWithText(
+            "ローカル表示のみ · Cloud送信は無効 · 秘密情報が含まれないことを証明するものではありません。",
+        ).assertIsDisplayed()
     }
 
     @Test fun modelModeAndPolicyPersistWhenSettingsAreReopened() {

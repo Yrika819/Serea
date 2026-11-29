@@ -30,6 +30,16 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn('--build-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
         self.assertNotIn('--source-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
 
+    def test_runtime_result_uses_exact_test_count_without_platform_specific_code_marker(self):
+        from pathlib import Path
+
+        script = (Path(__file__).resolve().parents[1] / "tools/run_android_cloud_core_probe_ci.sh").read_text()
+        self.assertIn("OK (1 test)", script)
+        self.assertIn("OK (0 tests)", script)
+        self.assertIn("FAILURES!!!", script)
+        self.assertIn("INSTRUMENTATION_FAILED", script)
+        self.assertNotIn("INSTRUMENTATION_CODE: -1", script)
+
     def test_runtime_script_accepts_kernel_reject_reason_without_loosening_firewall(self):
         from pathlib import Path
 

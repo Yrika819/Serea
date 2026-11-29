@@ -114,8 +114,9 @@ instrumentation_status=$?
 set -e
 if [[ "$instrumentation_status" -ne 0 ]] ||
    ! grep -Fq 'OK (1 test)' "$evidence/instrumentation.txt" ||
-   ! grep -Fq 'INSTRUMENTATION_CODE: -1' "$evidence/instrumentation.txt" ||
-   grep -Fq 'OK (0 tests)' "$evidence/instrumentation.txt"; then
+   grep -Fq 'OK (0 tests)' "$evidence/instrumentation.txt" ||
+   grep -Fq 'FAILURES!!!' "$evidence/instrumentation.txt" ||
+   grep -Fq 'INSTRUMENTATION_FAILED' "$evidence/instrumentation.txt"; then
   echo 'Exact Cloud/Core instrumentation did not report exactly one passing test.' >&2
   exit 1
 fi

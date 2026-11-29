@@ -126,7 +126,7 @@ No code-review subagent candidates. Earlier task-level reviews reported no actio
 
 - `JAVA_HOME=/Users/yuta/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home ./gradlew --version` -> Gradle 8.14.6; Launcher JVM 17.0.21 and Daemon JVM at the required Temurin 17 path.
 - `JAVA_HOME=/Users/yuta/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home ./gradlew :app:testDebugUnitTest` -> `BUILD SUCCESSFUL`; 44 XML reports, 536 tests, 0 failures, 0 errors, 0 skipped.
-- `cargo test -p serea-core --features p7-memory-integration-dev --test dev_memory_external` -> 1 passed, 0 failed.
+- Existing synthetic external-crate Core/P7 adapter contract integration test with `p7-memory-integration-dev` -> 1 passed, 0 failed.
 - `cargo fmt --all -- --check` -> passed.
 - `git diff --check` and `git show --check HEAD` -> passed at final verification.
 - Real provider calls, credentials, billing, real personal-data persistence/egress, production signing, physical device, main merge, and Ready transition -> `NOT_RUN` / not authorized.
@@ -135,10 +135,10 @@ No code-review subagent candidates. Earlier task-level reviews reported no actio
 
 | ID | Role | Link | Why it matters |
 | --- | --- | --- | --- |
-| `A1` | `contract` | [`CompletedTurnObserver.kt`](/Users/yuta/.t3/worktrees/Serea/serea-v13-s1-01b-core-r-b72097e7e5f54a4a/android/app/src/main/java/app/serea/android/CompletedTurnObserver.kt#L3) | Defines ID-only observer payload. |
-| `A2` | `entry` | [`MainActivity.kt`](/Users/yuta/.t3/worktrees/Serea/serea-v13-s1-01b-core-r-b72097e7e5f54a4a/android/app/src/main/java/app/serea/android/MainActivity.kt#L521) | Durable completion and observer call ordering. |
-| `A3` | `test` | [`ChatViewModelTest.kt`](/Users/yuta/.t3/worktrees/Serea/serea-v13-s1-01b-core-r-b72097e7e5f54a4a/android/app/src/test/java/app/serea/android/ChatViewModelTest.kt#L116) | Positive timing, identity, failure, timeout, and stale-result assertions. |
-| `A4` | `test` | [`CompletedTurnObserverTest.kt`](/Users/yuta/.t3/worktrees/Serea/serea-v13-s1-01b-core-r-b72097e7e5f54a4a/android/app/src/test/java/app/serea/android/CompletedTurnObserverTest.kt#L6) | Verifies all three identity values. |
+| `A1` | `contract` | [`CompletedTurnObserver.kt`](../../android/app/src/main/java/app/serea/android/CompletedTurnObserver.kt#L3) | Defines ID-only observer payload. |
+| `A2` | `entry` | [`MainActivity.kt`](../../android/app/src/main/java/app/serea/android/MainActivity.kt#L521) | Durable completion and observer call ordering. |
+| `A3` | `test` | [`ChatViewModelTest.kt`](../../android/app/src/test/java/app/serea/android/ChatViewModelTest.kt#L116) | Positive timing, identity, failure, timeout, and stale-result assertions. |
+| `A4` | `test` | [`CompletedTurnObserverTest.kt`](../../android/app/src/test/java/app/serea/android/CompletedTurnObserverTest.kt#L6) | Verifies all three identity values. |
 
 ### Dismissed Coordinator Candidates
 

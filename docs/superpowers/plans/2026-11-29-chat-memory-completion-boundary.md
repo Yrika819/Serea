@@ -163,7 +163,7 @@ git commit -m "test(android): cover completed chat observer lifecycle"
 **Files:**
 - Modify: `docs/superpowers/specs/2026-11-29-chat-memory-completion-boundary-design.md`
 - Modify: `docs/superpowers/plans/2026-11-29-chat-memory-completion-boundary.md`
-- Test: existing `crates/serea-core/tests/dev_memory_external.rs` and existing relevant Android unit tests (no source change expected).
+- Test: the existing synthetic external-crate Core/P7 adapter integration test and existing relevant Android unit tests (no source change expected).
 
 **Interfaces:**
 - Consumes the completed-turn observer implementation and existing `DevMemoryAdapter` contract.
@@ -181,11 +181,7 @@ Expected: PASS; existing tests remain present, with the new completion lifecycle
 
 - [x] **Step 2: Run the existing synthetic Core/P7 adapter test only**
 
-From repository root:
-
-```bash
-cargo test -p serea-core --features p7-memory-integration-dev --test dev_memory_external
-```
+From repository root, run the existing synthetic external-crate Core/P7 adapter integration test with the explicit `p7-memory-integration-dev` feature. Locate it among the existing integration test sources under `crates/serea-core/tests/`; do not change or broaden the test inventory.
 
 Expected: the synthetic extraction/idempotency/provenance/Forget contract test passes; no ordinary feature/schema is enabled.
 

@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+method='app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
+target_package='app.serea.android.isolated'
+test_package='app.serea.android.isolated.test'
+runner='app.serea.android.SereaIsolatedAndroidJUnitRunner'
+evidence="${SEREA_CLOUD_PROBE_EVIDENCE_DIR:?SEREA_CLOUD_PROBE_EVIDENCE_DIR is required}"
+mkdir -p "$evidence"
+: "${SEREA_DISPOSABLE_CI_EMULATOR:?only disposable GitHub CI emulators are permitted}"
+if [[ "${SEREA_DISPOSABLE_CI_EMULATOR}" != 1 || "${GITHUB_ACTIONS:-}" != true ]]; then
+  echo 'Refusing to run outside the disposable GitHub Actions emulator.' >&2
+  exit 2
+fi
+
+mapfile -t devices < <(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }')
+if [[ "${#devices[@]}" -ne 1 || ! "${devices[0]}" =~ ^emulator-[0-9]+$ ]]; then
+  echo 'Expected exactly one connected CI emulator.' >&2
+  exit 2
+fi
+serial="${devices[0]}"
+adb -s "$serial" wait-for-device
+[[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
+[[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
+
+adb root
+adb -s "$serial" wait-for-device
+[[ "$(adb -s "$serial" shell id | tr -d '\r')" == *'uid=0(root)'* ]]
+for firewall in iptables ip6tables; do
+  adb -s "$serial" shell "$firewall" -I OUTPUT 1 -j REJECT
+  adb -s "$serial" shell "$firewall" -I OUTPUT 1 -o lo -j ACCEPT
+  rules="$(adb -s "$serial" shell "$firewall" -S OUTPUT | tr -d '\r')"
+  printf '%s\n' "$rules" > "$evidence/${firewall}-output-before.txt"
+  first_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '1p')"
+  second_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '2p')"
+  [[ "$first_rule" == '-A OUTPUT -o lo -j ACCEPT' ]]
+  case "$second_rule" in
+    '-A OUTPUT -j REJECT'|\
+    '-A OUTPUT -j REJECT --reject-with icmp-port-unreachable'|\
+    '-A OUTPUT -j REJECT --reject-with icmp6-port-unreachable') ;;
+    *) echo "Unexpected $firewall OUTPUT reject rule: $second_rule" >&2; exit 1 ;;
+  esac
+done
+
+inventory="$(adb -s "$serial" shell pm list packages | tr -d '\r')"
+if printf '%s\n' "$inventory" | grep -Fx -e "package:${target_package}" -e "package:${test_package}"; then
+  echo 'Campaign package identity already exists on the supposedly fresh emulator.' >&2
+  exit 2
+fi
+cleanup_needed=0
+finish() {
+  local result=$?
+  trap - EXIT
+  set +e
+  if [[ "$cleanup_needed" == 1 ]]; then
+    for package in "$test_package" "$target_package"; do
+      adb -s "$serial" uninstall "$package" >> "$evidence/package-cleanup.txt" 2>&1
+      local uninstall_status=$?
+      if [[ "$uninstall_status" -ne 0 ]]; then
+        if adb -s "$serial" shell pm list packages | tr -d '\r' | grep -Fxq "package:${package}"; then
+          result=1
+        fi
+      fi
+      if adb -s "$serial" shell pm list packages | tr -d '\r' | grep -Fxq "package:${package}"; then
+        echo "CLEANUP_REJECTED ${package}" >> "$evidence/package-cleanup.txt"
+        result=1
+      else
+        echo "CLEANUP_PASS ${package}" >> "$evidence/package-cleanup.txt"
+      fi
+    done
+  else
+    echo 'CLEANUP_NOT_NEEDED_NO_INSTALL_ATTEMPT' > "$evidence/package-cleanup.txt"
+  fi
+  adb -s "$serial" shell iptables -vnL OUTPUT > "$evidence/iptables-output-after.txt" 2>&1
+  adb -s "$serial" shell ip6tables -vnL OUTPUT > "$evidence/ip6tables-output-after.txt" 2>&1
+  adb -s "$serial" logcat -d -v threadtime > "$evidence/logcat.txt" 2>&1
+  printf 'exit_code=%s\nserial=%s\nprofile=api35-4k\nmethod=%s\n' \
+    "$result" "$serial" "$method" > "$evidence/runtime-summary.txt"
+  exit "$result"
+}
+trap finish EXIT
+
+target_apk="$GITHUB_WORKSPACE/android/app/build/outputs/apk/isolated/app-isolated.apk"
+test_apk="$GITHUB_WORKSPACE/android/app/build/outputs/apk/androidTest/isolated/app-isolated-androidTest.apk"
+python3 - "$GITHUB_WORKSPACE/android/app/build/outputs/c09c-cloud-core/provenance.json" "$target_apk" "$test_apk" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+record = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
+                       (record["instrumentation"], pathlib.Path(sys.argv[3]))):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != artifact["sha256"]:
+        raise SystemExit(f"APK changed after provenance verification: {path.name}")
+if record["method"] != "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage":
+    raise SystemExit("Provenance method differs from the fixed Cloud/Core allowlist")
+PY
+cleanup_needed=1
+adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-target.txt"
+adb -s "$serial" install --no-streaming "$test_apk" | tee "$evidence/install-test.txt"
+[[ "$(adb -s "$serial" shell pm path "$target_package" | tr -d '\r')" == package:* ]]
+[[ "$(adb -s "$serial" shell pm path "$test_package" | tr -d '\r')" == package:* ]]
+campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
+  > "$evidence/fresh-namespace-seed.txt" 2>&1
+set +e
+adb -s "$serial" shell am instrument -w \
+  -e sereaCampaignToken "$campaign_token" \
+  -e listener app.serea.android.SereaInstrumentationLifecycleListener \
+  -e class "$method" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
+instrumentation_status=$?
+set -e
+if [[ "$instrumentation_status" -ne 0 ]] ||
+   ! grep -Fq 'OK (1 test)' "$evidence/instrumentation.txt" ||
+   grep -Fq 'OK (0 tests)' "$evidence/instrumentation.txt" ||
+   grep -Fq 'FAILURES!!!' "$evidence/instrumentation.txt" ||
+   grep -Fq 'INSTRUMENTATION_FAILED' "$evidence/instrumentation.txt"; then
+  echo 'Exact Cloud/Core instrumentation did not report exactly one passing test.' >&2
+  exit 1
+fi
+for firewall in iptables ip6tables; do
+  adb -s "$serial" shell "$firewall" -C OUTPUT -o lo -j ACCEPT
+  adb -s "$serial" shell "$firewall" -C OUTPUT -j REJECT
+done

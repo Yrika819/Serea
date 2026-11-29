@@ -189,8 +189,8 @@ jobs:
 
   android-cloud-core-loopback:
     name: Android Embedded Core Cloud Loopback (API 35 / 4KB)
-    needs: [android-changes, android-build]
-    if: needs.android-changes.outputs.android == 'true' && needs.android-build.result == 'success'
+    needs: [android-changes, android-build, android-host-probe]
+    if: needs.android-changes.outputs.android == 'true' && needs.android-build.result == 'success' && needs.android-host-probe.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -199,7 +199,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
           ref: ${{ github.sha }}
-      - name: Verify exact source commit
+      - name: Verify exact checkout commit
         run: test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
       - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
@@ -253,6 +253,15 @@ jobs:
           cp "$target" "$output/owner-candidate/serea-cloud-core-fixed-probe.apk"
           cp "$test_apk" "$output/diagnostic-pair/app-isolated-androidTest.apk"
           cp "$target" "$output/diagnostic-pair/app-isolated.apk"
+      - name: Verify runner KVM and prepare disposable emulator
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Run exact loopback probe with IPv4 and IPv6 external egress rejected
         id: cloud-core-runtime
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2

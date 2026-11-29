@@ -767,6 +767,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         scripts = re.findall(r"^[ \t]+script: (.+)$", workflow, flags=re.MULTILINE)
         self.assertEqual(
             [
+                "bash ../tools/run_android_cloud_core_probe_ci.sh",
                 "bash ../tools/run_android_instrumentation_campaign.sh 26",
                 "bash ../tools/run_android_api35_campaign.sh",
                 "bash tools/test_personal_beta_identity.sh",
@@ -794,6 +795,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
             "test_android_update_compatibility_guard.sh",
             "test_personal_beta_identity.sh",
             "run_android_api35_campaign.sh",
+            "run_android_cloud_core_probe_ci.sh",
         ):
             subprocess.run(["bash", "-n", str(ROOT / "tools" / name)], check=True)
         self.assertIn("connectedIsolatedAndroidTest", script.read_text(encoding="utf-8"))
@@ -826,6 +828,14 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         self.assertIn("serea-android-instrumentation-api35", workflow)
         self.assertIn("Save API 26 campaign logcat diagnostics", workflow)
         self.assertIn("Save API 35 campaign logcat diagnostics", workflow)
+
+    def test_cloud_core_emulator_job_prepares_kvm_before_boot(self) -> None:
+        workflow = (ROOT / ".github/workflows/android.yml").read_text(encoding="utf-8")
+        cloud_job = workflow.split("  android-cloud-core-loopback:\n", 1)[1].split("\n  android-unit:", 1)[0]
+        self.assertIn("android-host-probe", cloud_job)
+        self.assertIn("test -e /dev/kvm", cloud_job)
+        self.assertIn("test -r /dev/kvm && test -w /dev/kvm", cloud_job)
+        self.assertIn('"$ANDROID_HOME/emulator/emulator" -accel-check', cloud_job)
 
     def test_build_provenance_validator_is_shared_by_build_formal_and_reacceptance(self) -> None:
         workflow = (ROOT / ".github/workflows/android.yml").read_text(encoding="utf-8")

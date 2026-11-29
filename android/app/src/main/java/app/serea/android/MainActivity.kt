@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
     }
     internal val chatViewModel: ChatViewModel by viewModels {
         val session = chatSession
-        ChatViewModel.factory(session.modelChatPort, session.historyRepository, session.usageRepository)
+        ChatViewModel.factory(session.modelChatPort, session.historyRepository, session.usageRepository, completedTurnObserver = null)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -289,6 +289,7 @@ internal class ChatViewModel(
     private val historyRepository: ConversationHistoryPort? = null,
     private val usageRepository: UsageRepository? = null,
     initialConversation: Conversation? = null,
+    private val completedTurnObserver: CompletedTurnObserver? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -532,6 +533,16 @@ internal class ChatViewModel(
                                 isFinalizing = if (ownsActiveRequest) false else current.isFinalizing,
                                 errorMessage = if (ownsActiveRequest) null else current.errorMessage,
                             )
+                        }
+                    }
+                    if (historyRepository != null && turnFinalized && activeMessageId == userMessage.id &&
+                        mutableState.value.conversation.id == conversationId) {
+                        try {
+                            completedTurnObserver?.onCompleted(
+                                CompletedTurnIdentity(conversationId, userMessage.id, assistant.id),
+                            )
+                        } catch (_: Exception) {
+                            // Observer failures must not change the completed Chat result.
                         }
                     }
                 }
@@ -847,9 +858,15 @@ internal class ChatViewModel(
     }
 
     companion object {
-        fun factory(port: ModelChatPort, history: ConversationHistoryPort? = null, usage: UsageRepository? = null): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        fun factory(
+            port: ModelChatPort,
+            history: ConversationHistoryPort? = null,
+            usage: UsageRepository? = null,
+            completedTurnObserver: CompletedTurnObserver? = null,
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatViewModel(port, history, usage) as T
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                ChatViewModel(port, history, usage, completedTurnObserver = completedTurnObserver) as T
         }
     }
 }

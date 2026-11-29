@@ -538,6 +538,28 @@ class ChatViewModelTest {
         assertTrue(observed.isEmpty())
     }
 
+    @Test fun usageLimitRefusalDoesNotNotifyObserver() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                    throw UsageLimitExceededException()
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "usage-limit-refusal"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertFalse(vm.state.value.isLoading)
+        assertEquals("FAILED", vm.state.value.conversation.messages.single().status)
+        assertTrue(vm.state.value.errorMessage!!.contains("Soft Limit"))
+    }
+
     @Test fun timeoutEndsLoadingWithoutAutomaticRetry() = runTest(dispatcher) {
         val history = BlockingCompleteHistory()
         val observed = mutableListOf<CompletedTurnIdentity>()

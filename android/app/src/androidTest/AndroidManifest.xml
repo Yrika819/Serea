@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="app.serea.android.r25testime.permission.DIAGNOSTICS" />
-    <application>
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:networkSecurityConfig="@xml/loopback_network_security_config">
         <activity
             android:name="app.serea.android.googleauth.SyntheticConsentSenderActivity"
             android:exported="true"

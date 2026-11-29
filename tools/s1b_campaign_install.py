@@ -640,6 +640,7 @@ def run_campaign_install(*, target_apk: str | Path, test_apk: str | Path,
     verified = safety.verify_campaign_apks(
         target_apk=target_apk, test_apk=test_apk, campaign_id=campaign_id,
         staging_root=staging_root, trust_anchor=active_anchor, aapt=aapt, apksigner=apksigner,
+        method=S1B_METHOD_KEYS.get(method_key) if method_key is not None else None,
     )
     checked_campaign_review(assessment, verified, profile, method_key)
     return _install_with_prestart_classification(

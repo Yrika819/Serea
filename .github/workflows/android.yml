@@ -187,6 +187,97 @@ jobs:
             android/app/build/reports/lint-results-debug.html
             android/app/schemas/**/*.json
 
+  android-cloud-core-loopback:
+    name: Android Embedded Core Cloud Loopback (API 35 / 4KB)
+    needs: [android-changes, android-build]
+    if: needs.android-changes.outputs.android == 'true' && needs.android-build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact source commit
+        run: test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools emulator
+      - name: Install API 35, build tools, and pinned NDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'system-images;android-35;google_apis;x86_64'
+      - name: Install Android Rust targets and pinned build tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target x86_64-linux-android --target aarch64-linux-android
+          rustup default stable
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo ndk --version
+          cd "$RUNNER_TEMP"
+          cargo install uniffi --version 0.32.2 --features cli --locked \
+            --root "$GITHUB_WORKSPACE/target/s1-tools" --bin uniffi-bindgen
+          "$GITHUB_WORKSPACE/target/s1-tools/bin/uniffi-bindgen" --version
+      - name: Build source-bound Embedded Core diagnostic APK pair
+        working-directory: android
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cargo_target="$RUNNER_TEMP/serea-c09c-embedded-core-cargo"
+          ./gradlew --no-daemon --no-configuration-cache --no-parallel --max-workers=2 \
+            -PsereaEmbeddedCore=true -PsereaEmbeddedCoreCiSigning=true \
+            "-PsereaEmbeddedCoreCargoTargetDir=$cargo_target" \
+            :app:assembleIsolated :app:assembleIsolatedAndroidTest --console=plain
+      - name: Verify exact packages, signatures, Embedded Core, and DEX method
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          output='android/app/build/outputs/c09c-cloud-core'
+          mkdir -p "$output/owner-candidate" "$output/diagnostic-pair"
+          target='android/app/build/outputs/apk/isolated/app-isolated.apk'
+          test_apk='android/app/build/outputs/apk/androidTest/isolated/app-isolated-androidTest.apk'
+          python3 tools/verify_cloud_core_probe_apks.py \
+            --target "$target" --test "$test_apk" \
+            --aapt "$ANDROID_HOME/build-tools/35.0.0/aapt" \
+            --apksigner "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
+            --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            --source-sha "$SOURCE_SHA" --build-sha "$GITHUB_SHA" \
+            --build-tree "$(git rev-parse 'HEAD^{tree}')" \
+            --run-id "$GITHUB_RUN_ID" --output "$output/provenance.json"
+          cp "$target" "$output/owner-candidate/serea-cloud-core-fixed-probe.apk"
+          cp "$test_apk" "$output/diagnostic-pair/app-isolated-androidTest.apk"
+          cp "$target" "$output/diagnostic-pair/app-isolated.apk"
+      - name: Run exact loopback probe with IPv4 and IPv6 external egress rejected
+        id: cloud-core-runtime
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          SEREA_DISPOSABLE_CI_EMULATOR: '1'
+          SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
+        timeout-minutes: 45
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          emulator-boot-timeout: 900
+          disable-linux-hw-accel: false
+          working-directory: android
+          script: bash ../tools/run_android_cloud_core_probe_ci.sh
+      - name: Upload Owner candidate, runtime pair, and isolation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: serea-c09c-cloud-core-api35-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 14
+          path: android/app/build/outputs/c09c-cloud-core/
+
   android-unit:
     name: Android Unit
     needs: android-changes

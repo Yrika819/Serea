@@ -48,6 +48,10 @@ if (privateBetaRequested && ciBuild && !privateBetaUnitTestOnlyInvocation) {
 }
 val embeddedCoreOptIn = providers.gradleProperty("sereaEmbeddedCore").orNull == "true"
 val embeddedCoreSignedDiagnostic = providers.gradleProperty("sereaEmbeddedCoreSignedDiagnostic").orNull == "true"
+val embeddedCoreCiSigning = providers.gradleProperty("sereaEmbeddedCoreCiSigning").orNull == "true"
+check(!embeddedCoreCiSigning || (ciBuild && embeddedCoreOptIn && !embeddedCoreSignedDiagnostic)) {
+    "CI Embedded Core signing is limited to explicit disposable debug-signed builds."
+}
 
 // Local, disposable embedded-Core package per campaign on a persistent emulator.
 // Existing CI and product packages remain unchanged without explicit opt-in.
@@ -259,9 +263,11 @@ android {
             applicationIdSuffix = if (s1bCampaign == null) ".isolated" else ".isolated.$s1bCampaign"
             manifestPlaceholders["sereaS1bCampaignPackage"] = s1bCampaignPackage ?: "disabled"
             // Signing is a separate explicit diagnostic-only opt-in using a disposable local key.
-            if (embeddedCoreOptIn) signingConfig = if (embeddedCoreSignedDiagnostic) {
-                signingConfigs.getByName("embeddedCoreDisposable")
-            } else null
+            if (embeddedCoreOptIn) signingConfig = when {
+                embeddedCoreSignedDiagnostic -> signingConfigs.getByName("embeddedCoreDisposable")
+                embeddedCoreCiSigning -> signingConfigs.getByName("debug")
+                else -> null
+            }
             matchingFallbacks += listOf("debug")
             buildConfigField(
                 "boolean",
@@ -374,7 +380,13 @@ if (embeddedCoreOptIn) {
     val repoRoot = rootProject.projectDir.parentFile
     val buildDir = layout.buildDirectory.dir("generated/embeddedCore")
     val safePath = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:${System.getProperty("user.home")}/.cargo/bin"
-    val ndkHome = "${System.getProperty("user.home")}/Library/Android/sdk/ndk/28.2.13676358"
+    val ndkHome = providers.environmentVariable("ANDROID_NDK_HOME").orNull
+        ?: "${System.getProperty("user.home")}/Library/Android/sdk/ndk/28.2.13676358"
+    val cargoTargetOverride = providers.gradleProperty("sereaEmbeddedCoreCargoTargetDir").orNull?.let {
+        File(it).canonicalFile.also { path ->
+            check(path.isAbsolute) { "Embedded Core Cargo target directory must be absolute." }
+        }
+    }
     val rustBuild = tasks.register<Exec>("buildEmbeddedCoreRust") {
         workingDir = repoRoot
         environment.clear()
@@ -382,6 +394,7 @@ if (embeddedCoreOptIn) {
         environment("PATH", safePath)
         environment("TMPDIR", System.getProperty("java.io.tmpdir"))
         environment("ANDROID_NDK_HOME", ndkHome)
+        cargoTargetOverride?.let { environment("CARGO_TARGET_DIR", it.absolutePath) }
         environment("CARGO_BUILD_JOBS", if (offlineDiagnostic) "1" else "2")
         if (offlineDiagnostic) {
             environment("CARGO_NET_OFFLINE", "true")

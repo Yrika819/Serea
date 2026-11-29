@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <application>
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:networkSecurityConfig="@xml/loopback_network_security_config">
         <!-- Keep the isolated test package component-minimal; the signed-review runner
              independently admits one exact test method per synthetic campaign. -->
         <activity tools:node="removeAll" />

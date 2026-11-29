@@ -1,10 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- Embedded-Core campaign target does not need networking or the Test IME. -->
-    <uses-permission
-        android:name="android.permission.INTERNET"
-        tools:node="remove" />
-    <application>
+    <!-- The only runtime admitted by the host verifier is the fixed cloud-core
+         MockWebServer probe; that exact method needs INTERNET for loopback sockets. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:networkSecurityConfig="@xml/loopback_network_security_config">
         <!-- Keep only the non-exported MainActivity needed by the exact chat UI candidate;
              remove all other app components and inherited test/diagnostic entry points. -->
         <activity tools:node="removeAll" />

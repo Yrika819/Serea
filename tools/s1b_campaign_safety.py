@@ -90,6 +90,7 @@ class VerifiedCampaign:
     test: Artifact
     snapshot_directory: Path
     evidence_path: Path
+    method: str | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +104,7 @@ class VerifiedCampaign:
             "test": self.test.to_public_dict(),
             "snapshot_directory": str(self.snapshot_directory),
             "evidence_path": str(self.evidence_path),
+            "method": self.method,
         }
 
 
@@ -423,7 +425,7 @@ def _parse_manifest_tree(text: str) -> dict[str, Any]:
 
 
 def _manifest_for_role(aapt: Path, apk: Path, role: str, expected_package: str,
-                       expected_target: str) -> tuple[str, dict[str, int], bool, bool, str | None, str | None]:
+                       expected_target: str, *, allow_loopback_internet: bool = False) -> tuple[str, dict[str, int], bool, bool, str | None, str | None]:
     package, debuggable = _aapt_badging(aapt, apk)
     tree_text = _decode_tool_output(
         _run_tool([aapt, "dump", "xmltree", apk, "AndroidManifest.xml"], label="aapt manifest"),
@@ -456,9 +458,11 @@ def _manifest_for_role(aapt: Path, apk: Path, role: str, expected_package: str,
     if not debuggable:
         raise SafetyError(f"{role} APK is not debuggable for the synthetic diagnostic lane")
     internet = "android.permission.INTERNET" in manifest["permissions"]
+    if internet and not allow_loopback_internet:
+        raise SafetyError(f"Campaign {role} APK declares INTERNET permission")
+    if allow_loopback_internet and not internet:
+        raise SafetyError(f"cloud-core {role} APK must declare INTERNET for MockWebServer loopback")
     if role == "target":
-        if internet:
-            raise SafetyError("Campaign target APK declares INTERNET permission")
         if manifest["instrumentations"]:
             raise SafetyError("Campaign target APK unexpectedly declares instrumentation")
         return package, components, debuggable, internet, None, None
@@ -494,7 +498,8 @@ def _verified_signer_range(apk: Path, apksigner: Path) -> str:
 
 
 def _verify_artifact(role: str, apk: Path, *, campaign_id: str, target_package: str,
-                     expected_certificate_sha256: str, aapt: Path, apksigner: Path) -> Artifact:
+                     expected_certificate_sha256: str, aapt: Path, apksigner: Path,
+                     allow_loopback_internet: bool = False) -> Artifact:
     before = _require_owned_regular(apk, mode=0o400)
     digest = _validate_signed_zip(apk)
     signer_fingerprint = _verified_signer_range(apk, apksigner)
@@ -503,6 +508,7 @@ def _verify_artifact(role: str, apk: Path, *, campaign_id: str, target_package: 
     package = target_package if role == "target" else target_package + ".test"
     actual_package, components, debuggable, internet, runner, instrumentation_target = _manifest_for_role(
         aapt, apk, role, package, target_package,
+        allow_loopback_internet=allow_loopback_internet,
     )
     if actual_package != package:
         raise SafetyError(f"{role} APK application ID is not the exact campaign package")
@@ -599,8 +605,12 @@ def _snapshot_apk(source: str | Path, role_directory: Path) -> Path:
 
 def verify_campaign_apks(*, target_apk: str | Path, test_apk: str | Path, campaign_id: str,
                          staging_root: str | Path, trust_anchor: str | Path | None,
-                         aapt: str | Path, apksigner: str | Path) -> VerifiedCampaign:
+                         aapt: str | Path, apksigner: str | Path,
+                         method: str | None = None) -> VerifiedCampaign:
     campaign_id = _require_campaign(campaign_id)
+    cloud_core_method = ("app.serea.android.EmbeddedCoreCloudChatIntegrationTest#"
+                         "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage")
+    allow_loopback_internet = method == cloud_core_method
     target_package = TARGET_PREFIX + campaign_id
     test_package = target_package + ".test"
     if not PACKAGE_RE.fullmatch(target_package) or not PACKAGE_RE.fullmatch(test_package):
@@ -618,13 +628,15 @@ def verify_campaign_apks(*, target_apk: str | Path, test_apk: str | Path, campai
     test_snapshot = _snapshot_apk(test_apk, test_dir)
     target = _verify_artifact("target", target_snapshot, campaign_id=campaign_id,
                               target_package=target_package, expected_certificate_sha256=pin,
-                              aapt=aapt_path, apksigner=apksigner_path)
+                              aapt=aapt_path, apksigner=apksigner_path,
+                              allow_loopback_internet=allow_loopback_internet)
     test = _verify_artifact("test", test_snapshot, campaign_id=campaign_id,
                             target_package=target_package, expected_certificate_sha256=pin,
-                            aapt=aapt_path, apksigner=apksigner_path)
+                            aapt=aapt_path, apksigner=apksigner_path,
+                            allow_loopback_internet=allow_loopback_internet)
     evidence_path = snapshot_directory / "verification.json"
     result = VerifiedCampaign(campaign_id, pin, trust_anchor_path, target, test,
-                               snapshot_directory, evidence_path)
+                               snapshot_directory, evidence_path, method)
     _write_private_json(evidence_path, result.to_public_dict())
     os.chmod(evidence_path, 0o400, follow_symlinks=False)
     return result
@@ -644,9 +656,12 @@ def _verify_snapshot_pair(verified: VerifiedCampaign, aapt: Path, apksigner: Pat
         info = _require_owned_regular(expected.snapshot_path, mode=0o400)
         if expected.snapshot_path.parent.parent != verified.snapshot_directory:
             raise SafetyError("Verified APK snapshot escaped its private session directory")
+        cloud_core_method = ("app.serea.android.EmbeddedCoreCloudChatIntegrationTest#"
+                             "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage")
         actual = _verify_artifact(expected.role, expected.snapshot_path,
                                   campaign_id=verified.campaign_id, target_package=target_package,
-                                  expected_certificate_sha256=pin, aapt=aapt, apksigner=apksigner)
+                                  expected_certificate_sha256=pin, aapt=aapt, apksigner=apksigner,
+                                  allow_loopback_internet=verified.method == cloud_core_method)
         after = _require_owned_regular(expected.snapshot_path, mode=0o400)
         if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
                 after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):

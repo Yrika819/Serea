@@ -521,7 +521,7 @@ class ChatScreenTest {
         compose.onAllNodes(hasText("予定本文: draft stays local")).assertCountEquals(1)
         compose.onNodeWithText(
             "ローカル表示のみ · Cloud送信は無効 · 秘密情報が含まれないことを証明するものではありません。",
-        ).assertIsDisplayed()
+        ).performScrollTo().assertIsDisplayed()
     }
 
     @Test fun modelModeAndPolicyPersistWhenSettingsAreReopened() {

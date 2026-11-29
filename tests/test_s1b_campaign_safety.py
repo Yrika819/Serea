@@ -548,6 +548,45 @@ class CampaignApkFixture(unittest.TestCase):
                 rejected = self.build_signed_apk("test", component=forbidden)
                 self.verify(target, rejected)
 
+    def test_internet_is_rejected_unless_exact_cloud_core_campaign_is_selected(self):
+        internet_test = self.build_signed_apk("test", internet=True)
+        target_without_internet, _ = self.valid_pair()
+        with self.assertRaisesRegex(safety.SafetyError, "INTERNET"):
+            self.verify(target_without_internet, internet_test)
+
+        target = self.build_signed_apk("target", internet=True)
+        test = self.build_signed_apk("test", internet=True)
+        with self.assertRaisesRegex(safety.SafetyError, "INTERNET"):
+            self.verify(target, test)
+        normal_target, normal_test = self.valid_pair()
+        normal_method = safety.verify_campaign_apks(
+            target_apk=normal_target, test_apk=normal_test, campaign_id=self.campaign_id,
+            staging_root=self.stage, trust_anchor=self.trust_anchor, aapt=AAPT,
+            apksigner=APKSIGNER,
+            method="app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement",
+        )
+        self.assertFalse(normal_method.target.internet_permission)
+        with self.assertRaisesRegex(safety.SafetyError, "INTERNET"):
+            safety.verify_campaign_apks(
+                target_apk=target, test_apk=test, campaign_id=self.campaign_id,
+                staging_root=self.stage, trust_anchor=self.trust_anchor, aapt=AAPT,
+                apksigner=APKSIGNER,
+                method="app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement",
+            )
+        cloud = safety.verify_campaign_apks(
+            target_apk=target, test_apk=test, campaign_id=self.campaign_id,
+            staging_root=self.stage, trust_anchor=self.trust_anchor, aapt=AAPT,
+            apksigner=APKSIGNER, method=(
+                "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#"
+                "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"
+            ),
+        )
+        self.assertTrue(cloud.target.internet_permission)
+        self.assertTrue(cloud.test.internet_permission)
+        checked_target, checked_test = safety._verify_snapshot_pair(cloud, AAPT, APKSIGNER)
+        self.assertTrue(checked_target.internet_permission)
+        self.assertTrue(checked_test.internet_permission)
+
     def test_components_internet_and_non_debuggable_manifests_are_rejected(self):
         unsafe_component = '<receiver android:name="Injected" android:exported="true" />'
         unsafe_target = self.build_signed_apk("target", component=unsafe_component)

@@ -29,6 +29,19 @@ class DiagnosticSigningConfigTest(unittest.TestCase):
         self.assertIn('requestedOfflineTarget.canonicalFile == configuredOfflineTarget', text)
         self.assertIn('configuredOfflineTarget.isDirectory', text)
 
+    def test_ci_embedded_core_lane_requires_explicit_ephemeral_debug_signing(self):
+        text = (ROOT / 'android/app/build.gradle.kts').read_text()
+        self.assertIn('embeddedCoreCiSigning', text)
+        self.assertIn('ciBuild && embeddedCoreOptIn && !embeddedCoreSignedDiagnostic', text)
+        self.assertIn('embeddedCoreCiSigning -> signingConfigs.getByName("debug")', text)
+        self.assertIn('embeddedCoreCiSigning = providers.gradleProperty', text)
+
+    def test_embedded_core_ci_cargo_uses_ci_ndk_and_private_target_dir(self):
+        text = (ROOT / 'android/app/build.gradle.kts').read_text()
+        self.assertIn('ANDROID_NDK_HOME', text)
+        self.assertIn('sereaEmbeddedCoreCargoTargetDir', text)
+        self.assertIn('CARGO_TARGET_DIR', text)
+
     def test_campaign_signing_uses_new_generation_and_keychain_only(self):
         text = (ROOT / 'android/app/build.gradle.kts').read_text()
         block = text.split('create("embeddedCoreDisposable") {', 1)[1].split('\n            }', 1)[0]

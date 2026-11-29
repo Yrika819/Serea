@@ -64,7 +64,7 @@ class CampaignManifestTest(unittest.TestCase):
             (item.get(ANDROID + "name"), item.get(TOOLS + "node"))
             for item in campaign.findall("uses-permission")
         }
-        self.assertEqual({("android.permission.INTERNET", "remove")}, removed_permissions)
+        self.assertEqual({("android.permission.INTERNET", None)}, removed_permissions)
 
     def test_campaign_gradle_selects_manifest_only_when_opted_in(self):
         project = Path(__file__).resolve().parents[2]
@@ -94,7 +94,14 @@ class CampaignManifestTest(unittest.TestCase):
         activity = next(node for node in campaign_app.findall("activity")
                         if node.get(TOOLS + "node") not in {"removeAll", "remove"})
         self.assertEqual("replace", activity.get(TOOLS + "node"))
-        self.assertEqual([], campaign_test.findall("uses-permission"))
+        campaign_test_permissions = {item.get(ANDROID + "name") for item in campaign_test.findall("uses-permission")}
+        self.assertEqual({"android.permission.INTERNET"}, campaign_test_permissions)
+        self.assertEqual("@xml/loopback_network_security_config",
+                         campaign_app.get(ANDROID + "networkSecurityConfig"))
+        normal_test_permissions = {item.get(ANDROID + "name") for item in normal_test.findall("uses-permission")}
+        self.assertIn("android.permission.INTERNET", normal_test_permissions)
+        self.assertEqual("@xml/loopback_network_security_config",
+                         normal_app.get(ANDROID + "networkSecurityConfig"))
 
     @unittest.skipUnless(os.environ.get("SEREA_S1B_TEST_MERGED_MANIFEST"), "merged campaign test manifest not supplied")
     def test_campaign_merged_test_package_has_no_components_but_keeps_runner(self):
@@ -124,7 +131,9 @@ class CampaignManifestTest(unittest.TestCase):
                                            for item in application.findall("meta-data")
                                            if item.get(ANDROID + "name") == CAMPAIGN_META])
         permissions = {item.get(ANDROID + "name") for item in manifest.findall("uses-permission")}
-        self.assertNotIn("android.permission.INTERNET", permissions)
+        self.assertIn("android.permission.INTERNET", permissions)
+        self.assertEqual("@xml/loopback_network_security_config",
+                         application.get(ANDROID + "networkSecurityConfig"))
         self.assertNotIn("app.serea.android.r25testime.permission.DIAGNOSTICS", permissions)
 
     def test_component_policy_rejects_an_injected_exported_entrypoint(self):

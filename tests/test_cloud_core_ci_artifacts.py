@@ -30,6 +30,13 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn('--build-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
         self.assertNotIn('--source-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
 
+    def test_runtime_script_accepts_kernel_reject_reason_without_loosening_firewall(self):
+        from pathlib import Path
+
+        script = (Path(__file__).resolve().parents[1] / "tools/run_android_cloud_core_probe_ci.sh").read_text()
+        self.assertIn("-A OUTPUT -j REJECT --reject-with icmp-port-unreachable", script)
+        self.assertIn("-A OUTPUT -j REJECT --reject-with icmp6-port-unreachable", script)
+
     def test_runtime_script_requires_ipv4_and_ipv6_loopback_only_output_rules(self):
         from pathlib import Path
 

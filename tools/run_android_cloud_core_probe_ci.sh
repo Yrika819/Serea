@@ -34,7 +34,12 @@ for firewall in iptables ip6tables; do
   first_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '1p')"
   second_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '2p')"
   [[ "$first_rule" == '-A OUTPUT -o lo -j ACCEPT' ]]
-  [[ "$second_rule" == '-A OUTPUT -j REJECT' ]]
+  case "$second_rule" in
+    '-A OUTPUT -j REJECT'|\
+    '-A OUTPUT -j REJECT --reject-with icmp-port-unreachable'|\
+    '-A OUTPUT -j REJECT --reject-with icmp6-port-unreachable') ;;
+    *) echo "Unexpected $firewall OUTPUT reject rule: $second_rule" >&2; exit 1 ;;
+  esac
 done
 
 inventory="$(adb -s "$serial" shell pm list packages | tr -d '\r')"

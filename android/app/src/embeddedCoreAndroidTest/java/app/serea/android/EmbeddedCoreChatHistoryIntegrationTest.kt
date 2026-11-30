@@ -48,6 +48,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             val core = EmbeddedCoreAdapter(context)
             val coreHealthyAtDispatch = AtomicBoolean(false)
             val queuedRequestId = java.util.concurrent.atomic.AtomicReference<String>()
+            val observerFailure = java.util.concurrent.atomic.AtomicReference<Throwable>()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     coreHealthyAtDispatch.set(
@@ -93,9 +94,14 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     usage,
                     initialConversation = Conversation(conversationId),
                     completedTurnObserver = CompletedTurnObserver { turn ->
-                        queuedRequestId.set(syntheticMemoryQueueCompletedChat(
-                            turn.conversationId, turn.userMessageId, turn.assistantMessageId,
-                        ))
+                        try {
+                            queuedRequestId.set(syntheticMemoryQueueCompletedChat(
+                                turn.conversationId, turn.userMessageId, turn.assistantMessageId,
+                            ))
+                        } catch (failure: Throwable) {
+                            observerFailure.set(failure)
+                            throw failure
+                        }
                     },
                 )
                 viewModel.updateInput("synthetic history question")
@@ -115,7 +121,10 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals("SETTLED", ledger.usageStatus)
                     assertEquals(7L, ledger.providerInputTokens)
                     assertEquals(3L, ledger.providerOutputTokens)
-                    val requestId = checkNotNull(queuedRequestId.get())
+                    val requestId = queuedRequestId.get() ?: throw AssertionError(
+                        "CompletedTurnObserver did not persist synthetic Memory work",
+                        observerFailure.get(),
+                    )
                     assertTrue(requestId.startsWith("core-p7-dev-"))
 
                     // Close and reopen the real Core before Rust queue recovery and Memory search.

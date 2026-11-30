@@ -130,7 +130,10 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(requestId, processedRequestId)
                     assertTrue(memoryBody.contains("Kyoto"))
                     assertTrue(syntheticMemoryForgetFixture(memoryId))
-                    syntheticMemoryQueueCompletedChat(conversationId, saved.messages[0].id, saved.messages[1].id)
+                    val replayRequestId = syntheticMemoryQueueCompletedChat(
+                        conversationId, saved.messages[0].id, saved.messages[1].id,
+                    )
+                    assertEquals(requestId, replayRequestId)
                     assertTrue(syntheticMemoryProcessAndFindFixture().isEmpty())
                 }
             } finally {

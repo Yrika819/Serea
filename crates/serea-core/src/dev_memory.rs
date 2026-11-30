@@ -102,6 +102,8 @@ impl DevMemoryAdapter {
 
     /// Reopens the same synthetic fixture through the existing recovery barrier.
     pub fn reopen(&self) -> Result<Self, serea_storage::StoreError> {
+        let _lock =
+            lock_completion_queue(&self.queue_path).map_err(|_| serea_storage::StoreError::Busy)?;
         let connection = P7DevConnection::reopen(
             &self.database_path,
             &self.ledger_path,
@@ -156,6 +158,96 @@ impl DevMemoryAdapter {
     ///
     /// Re-queueing the same content is idempotent. This method cannot accept
     /// ordinary Chat data because it retains the P7 development fixture type.
+    pub fn queue_android_synthetic_fixture(
+        &self,
+        conversation_id: String,
+        user_message_id: String,
+        assistant_message_id: String,
+    ) -> io::Result<String> {
+        if !conversation_id.starts_with("synthetic-chat-")
+            || conversation_id.len() > 96
+            || !conversation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || [user_message_id.as_str(), assistant_message_id.as_str()]
+                .iter()
+                .any(|id| {
+                    id.is_empty()
+                        || id.len() > 64
+                        || !id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid synthetic Android identity",
+            ));
+        }
+        let conversation = P7DevCompletedConversation {
+            conversation_id,
+            turns: vec![
+                serea_storage::P7DevTurn {
+                    turn_id: user_message_id,
+                    role: serea_storage::P7DevTurnRole::User,
+                    class: serea_storage::P7DevTurnClass::Personal,
+                    text: "Synthetic fixture preference: remember Kyoto as the test destination."
+                        .into(),
+                },
+                serea_storage::P7DevTurn {
+                    turn_id: assistant_message_id,
+                    role: serea_storage::P7DevTurnRole::Assistant,
+                    class: serea_storage::P7DevTurnClass::Personal,
+                    text: "Synthetic fixture acknowledged Kyoto.".into(),
+                },
+            ],
+        };
+        self.queue_completed(&conversation)
+    }
+
+    /// Process and retrieve the fixed Android integration fixture without accepting user text.
+    pub fn process_android_synthetic_fixture(
+        &self,
+        clock: &dyn Clock,
+    ) -> io::Result<Option<(String, String, String)>> {
+        let processed = self.process_pending(clock)?;
+        let now = clock
+            .now_ms()
+            .map_err(|_| io::Error::other("clock unavailable"))?;
+        let page = self
+            .retrieve(P7DevTurnClass::Personal, "Kyoto", now, 4096)
+            .map_err(|_| io::Error::other("memory retrieval failed"))?;
+        Ok(page.entries.first().map(|entry| {
+            let request_id = processed
+                .iter()
+                .find_map(|result| {
+                    result
+                        .extraction
+                        .as_ref()
+                        .ok()
+                        .map(|_| result.extraction_request_id.clone())
+                })
+                .unwrap_or_default();
+            (
+                request_id,
+                entry.record.memory_id.clone(),
+                entry.record.body.clone(),
+            )
+        }))
+    }
+
+    /// Forget an Android synthetic fixture using the integration's stable operation identity.
+    pub fn forget_android_synthetic_fixture(&self, memory_id: &str) -> Result<bool, LedgerError> {
+        self.forget("synthetic-android-integration-forget-v1", memory_id)
+            .map(|status| {
+                matches!(
+                    status,
+                    P7DevForgetStatus::Completed | P7DevForgetStatus::AlreadyCompleted
+                )
+            })
+    }
+
+    /// Queue an explicitly completed P7 development fixture with stable extraction identity.
     pub fn queue_completed(&self, conversation: &P7DevCompletedConversation) -> io::Result<String> {
         let _lock = lock_completion_queue(&self.queue_path)?;
         validate_fixture_size(conversation)?;
@@ -198,7 +290,7 @@ impl DevMemoryAdapter {
             if result
                 .extraction
                 .as_ref()
-                .is_err_and(|error| is_transient_extraction_error(error))
+                .is_err_and(is_transient_extraction_error)
             {
                 retry.push(conversation.clone());
             }
@@ -242,6 +334,7 @@ fn lock_completion_queue(path: &Path) -> io::Result<File> {
     lock_path.push(".lock");
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)?;
@@ -412,6 +505,7 @@ fn write_completion_queue(path: &Path, queued: &[P7DevCompletedConversation]) ->
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(temporary_path, path)?;
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }

@@ -165,6 +165,7 @@ fn completion_queue_enforces_exclusive_single_writer_lock() {
     let lock_path = format!("{}.completed-chat-queue.lock", scratch.database().display());
     let lock = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)

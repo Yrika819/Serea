@@ -18,7 +18,6 @@ chat-memory-synthetic-integration-dev = ["serea-core/p7-memory-integration-dev"]
 serea-core.workspace = true
 serea-event-bus.workspace = true
 serea-protocol.workspace = true
-serea-storage.workspace = true
 getrandom.workspace = true
 uniffi = { version = "=0.32.2", default-features = false }
 

@@ -18,9 +18,10 @@ This continuation builds synthetic-only development paths on PR #278, which rema
 - `android-common run ... ./gradlew ... -PsereaEmbeddedCore=true -PsereaEmbeddedCoreSyntheticMemoryIntegrationDev=true :app:compileIsolatedAndroidTestKotlin` — BUILD SUCCESSFUL for x86_64 and arm64 Rust, UniFFI generation, and Android test compilation. An earlier attempt with the CI-signing property was rejected by the existing safety guard before build; rerun without that property succeeded. No local instrumentation/emulator run.
 - `cargo fmt --all -- --check` — PASS.
 - `cargo test -p serea-core --features p7-memory-integration-dev` — PASS (4 queue-boundary tests plus the crate's other feature-enabled tests: restart/dedup/transient retry/Forget refusal, queue limits and writer exclusivity).
-- `cargo check -p serea-android-bridge --features chat-memory-synthetic-integration-dev` — PASS.
+- `cargo check -p serea-android-bridge --features chat-memory-synthetic-integration-dev` — PASS; direct Android-bridge dependency remains Core-only, with the bounded fixture API owned by Core.
+- `cargo +1.89.0 clippy --workspace --all-targets --all-features --locked -- -D warnings` — PASS; `python3 tests/workspace_smoke.py` — PASS.
 - Cloud/Core artifact/result-decision, runner fence, exact-method/test-only bridge Python tests — PASS (7 + 3); shell syntax and `git diff --check` — PASS.
-- GitHub source-matched build/runtime matrix, same-SHA required checks, APK candidate review, and independent review are pending until the Draft PR receives the new commit.
+- Latest pushed-HEAD GitHub runtime/required-check outcome remains pending; first CI attempt exposed workspace/clippy and Windows queue portability issues, now repaired locally. Disposable emulator runtime has also hit host `HOST_INFRA` during libpulse preparation and still requires a successful fresh CI attempt.
 
 ## Explicit limits / remaining work
 

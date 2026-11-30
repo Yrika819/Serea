@@ -223,43 +223,8 @@ pub fn synthetic_memory_queue_completed_chat(
     user_message_id: String,
     assistant_message_id: String,
 ) -> Result<String, BridgeError> {
-    if !conversation_id.starts_with("synthetic-chat-")
-        || conversation_id.len() > 96
-        || !conversation_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        || [user_message_id.as_str(), assistant_message_id.as_str()]
-            .iter()
-            .any(|id| {
-                id.is_empty()
-                    || id.len() > 64
-                    || !id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-            })
-    {
-        return Err(BridgeError::Internal);
-    }
-    let conversation = serea_storage::P7DevCompletedConversation {
-        conversation_id,
-        turns: vec![
-            serea_storage::P7DevTurn {
-                turn_id: user_message_id,
-                role: serea_storage::P7DevTurnRole::User,
-                class: serea_storage::P7DevTurnClass::Personal,
-                text: "Synthetic fixture preference: remember Kyoto as the test destination."
-                    .into(),
-            },
-            serea_storage::P7DevTurn {
-                turn_id: assistant_message_id,
-                role: serea_storage::P7DevTurnRole::Assistant,
-                class: serea_storage::P7DevTurnClass::Personal,
-                text: "Synthetic fixture acknowledged Kyoto.".into(),
-            },
-        ],
-    };
     development_memory_adapter()?
-        .queue_completed(&conversation)
+        .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
         .map_err(|_| BridgeError::StorageUnavailable)
 }
 
@@ -267,27 +232,10 @@ pub fn synthetic_memory_queue_completed_chat(
 #[uniffi::export]
 pub fn synthetic_memory_process_and_find_fixture() -> Result<String, BridgeError> {
     let adapter = development_memory_adapter()?;
-    let processed = adapter
-        .process_pending(&WallClock)
-        .map_err(|_| BridgeError::StorageUnavailable)?;
-    let now = WallClock.now_ms().map_err(|_| BridgeError::Internal)?;
-    let page = adapter
-        .retrieve(serea_storage::P7DevTurnClass::Personal, "Kyoto", now, 4096)
-        .map_err(|_| BridgeError::StorageUnavailable)?;
-    Ok(page
-        .entries
-        .first()
-        .map(|entry| {
-            let request_id = processed
-                .iter()
-                .find(|result| result.extraction.is_ok())
-                .map(|result| result.extraction_request_id.as_str())
-                .unwrap_or_default();
-            format!(
-                "{request_id}|{}|{}",
-                entry.record.memory_id, entry.record.body
-            )
-        })
+    Ok(adapter
+        .process_android_synthetic_fixture(&WallClock)
+        .map_err(|_| BridgeError::StorageUnavailable)?
+        .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
         .unwrap_or_default())
 }
 
@@ -296,14 +244,7 @@ pub fn synthetic_memory_process_and_find_fixture() -> Result<String, BridgeError
 pub fn synthetic_memory_forget_fixture(memory_id: String) -> Result<bool, BridgeError> {
     let adapter = development_memory_adapter()?;
     adapter
-        .forget("synthetic-android-integration-forget-v1", &memory_id)
-        .map(|status| {
-            matches!(
-                status,
-                serea_storage::P7DevForgetStatus::Completed
-                    | serea_storage::P7DevForgetStatus::AlreadyCompleted
-            )
-        })
+        .forget_android_synthetic_fixture(&memory_id)
         .map_err(|_| BridgeError::StorageUnavailable)
 }
 

@@ -5,7 +5,7 @@
 //! DTO yet, so this module does not introduce one. It is not a production
 //! adapter and must only receive synthetic fixture values.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,11 @@ use serea_storage::{
     P7DevForgetStatus, P7DevTurnClass,
 };
 use sha2::{Digest, Sha256};
+
+const MAX_QUEUE_ENTRIES: usize = 64;
+const MAX_QUEUE_BYTES: usize = 256 * 1024;
+const MAX_FIXTURE_TEXT_BYTES: usize = 16 * 1024;
+const MAX_FIXTURE_TURNS: usize = 32;
 
 /// Independent development adapter around the C-08 synthetic P7 connection.
 ///
@@ -60,6 +65,32 @@ impl DevMemoryAdapter {
         let checkpoint_path = checkpoint_path.as_ref().to_path_buf();
         let queue_path = completion_queue_path(&database_path);
         let connection = P7DevConnection::open(&database_path, &ledger_path, &checkpoint_path)?;
+        Ok(Self {
+            connection,
+            database_path,
+            ledger_path,
+            checkpoint_path,
+            queue_path,
+        })
+    }
+
+    /// Opens a fresh synthetic fixture or recovers an existing one after process restart.
+    pub fn open_or_recover(
+        database_path: impl AsRef<Path>,
+        ledger_path: impl AsRef<Path>,
+        checkpoint_path: impl AsRef<Path>,
+    ) -> Result<Self, serea_storage::StoreError> {
+        let database_path = database_path.as_ref().to_path_buf();
+        let ledger_path = ledger_path.as_ref().to_path_buf();
+        let checkpoint_path = checkpoint_path.as_ref().to_path_buf();
+        let queue_path = completion_queue_path(&database_path);
+        let _lock =
+            lock_completion_queue(&queue_path).map_err(|_| serea_storage::StoreError::Busy)?;
+        let connection = if database_path.exists() {
+            P7DevConnection::reopen(&database_path, &ledger_path, &checkpoint_path)?
+        } else {
+            P7DevConnection::open(&database_path, &ledger_path, &checkpoint_path)?
+        };
         Ok(Self {
             connection,
             database_path,
@@ -126,12 +157,20 @@ impl DevMemoryAdapter {
     /// Re-queueing the same content is idempotent. This method cannot accept
     /// ordinary Chat data because it retains the P7 development fixture type.
     pub fn queue_completed(&self, conversation: &P7DevCompletedConversation) -> io::Result<String> {
+        let _lock = lock_completion_queue(&self.queue_path)?;
+        validate_fixture_size(conversation)?;
         let request_id = stable_extraction_request_id(conversation);
         let mut queued = read_completion_queue(&self.queue_path)?;
         if !queued
             .iter()
             .any(|item| stable_extraction_request_id(item) == request_id)
         {
+            if queued.len() >= MAX_QUEUE_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "synthetic completion queue is full",
+                ));
+            }
             queued.push(conversation.clone());
             write_completion_queue(&self.queue_path, &queued)?;
         }
@@ -143,10 +182,10 @@ impl DevMemoryAdapter {
     /// Successful extraction attempts are removed; failures remain queued for
     /// retry after transient storage or clock failures.
     ///
-    /// The file replacement supports recovery after process restart, but queue
-    /// access is not synchronized across concurrent adapter instances; callers
-    /// must provide a single writer.
+    /// The file replacement supports recovery after process restart. An OS file
+    /// lock serializes open, enqueue, process, and Forget across adapter instances.
     pub fn process_pending(&self, clock: &dyn Clock) -> io::Result<Vec<CompletedChatMemory<()>>> {
+        let _lock = lock_completion_queue(&self.queue_path)?;
         let queued = read_completion_queue(&self.queue_path)?;
         if queued.is_empty() {
             return Ok(Vec::new());
@@ -156,7 +195,11 @@ impl DevMemoryAdapter {
         let mut retry = Vec::new();
         for conversation in &queued {
             let result = self.extract_completed((), conversation, clock);
-            if result.extraction.is_err() {
+            if result
+                .extraction
+                .as_ref()
+                .is_err_and(|error| is_transient_extraction_error(error))
+            {
                 retry.push(conversation.clone());
             }
             results.push(result);
@@ -183,6 +226,7 @@ impl DevMemoryAdapter {
         operation_id: &str,
         memory_id: &str,
     ) -> Result<P7DevForgetStatus, LedgerError> {
+        let _lock = lock_completion_queue(&self.queue_path).map_err(|_| LedgerError::Io)?;
         self.connection.forget(operation_id, memory_id)
     }
 }
@@ -193,9 +237,62 @@ fn completion_queue_path(database_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn lock_completion_queue(path: &Path) -> io::Result<File> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn validate_fixture_size(conversation: &P7DevCompletedConversation) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "synthetic fixture exceeds queue limits",
+        )
+    };
+    if conversation.conversation_id.is_empty()
+        || conversation.conversation_id.len() > 128
+        || conversation.turns.is_empty()
+        || conversation.turns.len() > MAX_FIXTURE_TURNS
+        || conversation.turns.iter().any(|turn| {
+            turn.turn_id.is_empty()
+                || turn.turn_id.len() > 128
+                || turn.text.len() > MAX_FIXTURE_TEXT_BYTES
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn is_transient_extraction_error(error: &P7DevExtractionError) -> bool {
+    matches!(
+        error,
+        P7DevExtractionError::StorageFailed
+            | P7DevExtractionError::ClockRollback
+            | P7DevExtractionError::ConcurrentExtraction
+            | P7DevExtractionError::DailyLimitReached
+            | P7DevExtractionError::LeaseExpired
+            | P7DevExtractionError::StaleLease
+            | P7DevExtractionError::ExtractorFailed
+    )
+}
+
 fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversation>> {
     if !path.exists() {
         return Ok(Vec::new());
+    }
+    if fs::metadata(path)?.len() > MAX_QUEUE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "synthetic completion queue exceeds size limit",
+        ));
     }
     let bytes = fs::read(path)?;
     let mut cursor = Cursor::new(bytes.as_slice());
@@ -208,7 +305,7 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
         ));
     }
     let count = read_u64(&mut cursor)?;
-    if count > (bytes.len() / 16) as u64 {
+    if count > MAX_QUEUE_ENTRIES as u64 || count > (bytes.len() / 16) as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid synthetic completion queue entry count",
@@ -218,7 +315,7 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
     for _ in 0..count {
         let conversation_id = read_string(&mut cursor)?;
         let turn_count = read_u64(&mut cursor)?;
-        if turn_count > (bytes.len() / 18) as u64 {
+        if turn_count > MAX_FIXTURE_TURNS as u64 || turn_count > (bytes.len() / 18) as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid synthetic completion queue turn count",
@@ -248,12 +345,24 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
                 }
             };
             let text = read_string(&mut cursor)?;
+            if turn_id.len() > 128 || text.len() > MAX_FIXTURE_TEXT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "synthetic queue entry exceeds input limits",
+                ));
+            }
             turns.push(serea_storage::P7DevTurn {
                 turn_id,
                 role,
                 class,
                 text,
             });
+        }
+        if conversation_id.is_empty() || conversation_id.len() > 128 || turns.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid synthetic queue entry",
+            ));
         }
         queued.push(P7DevCompletedConversation {
             conversation_id,
@@ -290,13 +399,23 @@ fn write_completion_queue(path: &Path, queued: &[P7DevCompletedConversation]) ->
         }
     }
 
+    if bytes.len() > MAX_QUEUE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "synthetic completion queue exceeds size limit",
+        ));
+    }
     let mut temporary_path = path.as_os_str().to_os_string();
     temporary_path.push(".tmp");
     let temporary_path = PathBuf::from(temporary_path);
     let mut file = fs::File::create(&temporary_path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    fs::rename(temporary_path, path)
+    fs::rename(temporary_path, path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn write_u64(bytes: &mut Vec<u8>, value: u64) {

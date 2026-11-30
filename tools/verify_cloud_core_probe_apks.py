@@ -13,9 +13,16 @@ from pathlib import Path
 
 TARGET_PACKAGE = "app.serea.android.isolated"
 TEST_PACKAGE = TARGET_PACKAGE + ".test"
-METHOD_CLASS = "Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;"
-METHOD_NAME = "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"
-METHOD = METHOD_CLASS.replace("/", ".").removesuffix(";").removeprefix("L") + "#" + METHOD_NAME
+REQUIRED_METHODS = (
+    ("Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;",
+     "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"),
+    ("Lapp/serea/android/EmbeddedCoreChatHistoryIntegrationTest;",
+     "completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"),
+)
+METHODS = tuple(
+    descriptor.replace("/", ".").removesuffix(";").removeprefix("L") + "#" + name
+    for descriptor, name in REQUIRED_METHODS
+)
 CERT_RE = re.compile(r"certificate SHA-256 digest:\s*([0-9a-f:]{64,95})", re.IGNORECASE)
 
 
@@ -74,11 +81,12 @@ def verify_method_in_apk(apk: Path, dexdump: Path) -> None:
             dex.write_bytes(archive.read(name))
             output = run_tool([str(dexdump), "-f", str(dex)])
             try:
-                require_exact_method(output, METHOD_CLASS, METHOD_NAME)
+                for descriptor, method_name in REQUIRED_METHODS:
+                    require_exact_method(output, descriptor, method_name)
                 return
             except ValueError:
                 continue
-    raise ValueError(f"Instrumentation APK lacks exact DEX method {METHOD}")
+    raise ValueError("Instrumentation APK lacks one or more exact required DEX methods")
 
 
 def verify_manifest(aapt: Path, apk: Path, expected_package: str) -> None:
@@ -117,7 +125,7 @@ def build_provenance(*, target: Path, test: Path, aapt: Path, apksigner: Path,
         "build_checkout_commit": build_sha,
         "build_tree": build_tree,
         "workflow_run_id": run_id,
-        "method": METHOD,
+        "methods": list(METHODS),
         "target": {
             "path": target.name,
             "package_id": package_name(aapt, target),

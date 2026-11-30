@@ -92,7 +92,13 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
             .is_empty()
     );
 
-    let reopened = adapter.reopen().unwrap();
+    drop(adapter);
+    let reopened = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
     let failed_attempt = reopened
         .process_pending(&FailFirstClock(AtomicU64::new(0)))
         .unwrap();
@@ -134,6 +140,7 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
     let replay = after_forget.process_pending(&clock).unwrap();
     assert_eq!(replay.len(), 1);
     assert!(replay[0].extraction.is_err());
+    assert!(after_forget.process_pending(&clock).unwrap().is_empty());
     assert!(
         after_forget
             .retrieve(
@@ -146,6 +153,36 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
             .entries
             .is_empty()
     );
+}
+
+#[test]
+fn completion_queue_enforces_exclusive_single_writer_lock() {
+    use std::fs::OpenOptions;
+
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let lock_path = format!("{}.completed-chat-queue.lock", scratch.database().display());
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(adapter.queue_completed(&conversation()).is_err());
+    drop(lock);
+    assert!(adapter.queue_completed(&conversation()).is_ok());
+}
+
+#[test]
+fn completion_queue_rejects_input_over_the_fixture_size_limit() {
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let mut conversation = conversation();
+    conversation.turns[0].text = "x".repeat(20_000);
+    assert!(adapter.queue_completed(&conversation).is_err());
 }
 
 #[test]

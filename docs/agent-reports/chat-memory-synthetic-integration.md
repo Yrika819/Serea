@@ -7,25 +7,27 @@ This continuation builds synthetic-only development paths on PR #278, which rema
 ## Implemented in this continuation
 
 - Added a source-set instrumentation test, `EmbeddedCoreChatHistoryIntegrationTest`, that composes `ChatViewModel`, encrypted Room history, the existing test-only HTTPS loopback `MockHttpChatPort`, Usage accounting, and the real Embedded Core lifecycle. Its test response is synthetic; it does not call a Cloud provider or rely on external network access.
-- Extended the opt-in Rust Core development Memory adapter with a durable file-backed queue accepting only the existing P7 completed-conversation development fixture. Enqueue deduplicates by stable extraction identity; pending processing survives adapter reopen, retries extraction errors, removes successful work, and delegates extraction/retrieval/Forget to the existing P7 synthetic storage boundary. Queue use currently requires a single writer and is not connected to ordinary Android history.
-- Added a feature-enabled Rust integration test for queue/reopen/idempotency/retry/retrieval/Forget behavior.
+- Extended the opt-in Rust Core development Memory adapter with a bounded, durable file-backed queue accepting only P7 development fixtures. File locking serializes adapter open/enqueue/process/Forget across writers; input and queue byte/count limits are enforced; transient extraction errors retry while permanent refusals (including post-Forget generation/tombstone rejection) are removed. Stable request identity deduplicates work and `open_or_recover` tests process-restart recovery.
+- Added a feature-gated UniFFI bridge that takes only a synthetic conversation ID and Android message IDs; it creates a fixed canned fixture and never accepts Chat content. The bridge is absent from normal Android composition and requires an explicit isolated-build Gradle opt-in.
+- Joined the Android Chat completion observer to that bridge. The joined test now verifies identical request identity, close/reopen of Embedded Core, recovered Rust extraction, Memory search, Forget and refusal of reprocessing after Forget.
+- CI runs the fixed Cloud/Core probe and joined Chat/Memory method in separate matrix jobs, each with its own disposable API 35 emulator and one-use namespace. APK DEX, source provenance, exact method, count, IPv4/IPv6 loopback firewall and cleanup checks remain required.
 
 ## Verification evidence
 
-- `android-common check` — PASS.
-- `android-common run env JAVA_HOME=/Users/yuta/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home ./gradlew --no-daemon :app:compileIsolatedAndroidTestKotlin` — BUILD SUCCESSFUL. The first invocation exceeded the 120-second tool timeout while the Kotlin AndroidTest compile was executing; no Gradle process remained, and the bounded retry completed successfully in 1m18s. No emulator runtime was run locally.
-- `cargo fmt -p serea-core -- --check` — PASS.
-- `cargo test -p serea-core --features p7-memory-integration-dev` — PASS (five integration tests total across the feature-enabled suite; 2 in the Core external adapter suite, 1 each in scheduler wake, startup, and synthetic WAL recovery).
-- `git diff --check` — PASS.
-- Exact-source GitHub CI/runtime and independent review are pending until the Draft PR receives the new commit.
+- `android-common check` — PASS; shared SDK/AVD volume UUID and configured worktree output location verified. Gradle logged `SEREA_LOCAL_BUILD_DIR=/Volumes/Tahoe - Data/Users/yuta/DevelopmentStorage/AndroidBuild/serea-v13-s1-01b-core-r-b72097e7e5f54a4a`.
+- `android-common run ... ./gradlew ... -PsereaEmbeddedCore=true -PsereaEmbeddedCoreSyntheticMemoryIntegrationDev=true :app:compileIsolatedAndroidTestKotlin` — BUILD SUCCESSFUL for x86_64 and arm64 Rust, UniFFI generation, and Android test compilation. An earlier attempt with the CI-signing property was rejected by the existing safety guard before build; rerun without that property succeeded. No local instrumentation/emulator run.
+- `cargo fmt --all -- --check` — PASS.
+- `cargo test -p serea-core --features p7-memory-integration-dev --test dev_memory_external` — PASS (4 tests: queue limits, exclusive writer lock, restart/dedup/transient retry/Forget refusal, external fixture boundary).
+- `cargo check -p serea-android-bridge --features chat-memory-synthetic-integration-dev` — PASS.
+- Cloud/Core artifact/result-decision, runner fence, exact-method/test-only bridge Python tests — PASS (7 + 3); shell syntax and `git diff --check` — PASS.
+- GitHub source-matched build/runtime matrix, same-SHA required checks, APK candidate review, and independent review are pending until the Draft PR receives the new commit.
 
 ## Explicit limits / remaining work
 
-- The Android test executes Chat → Embedded Core → loopback model response → Room/Usage, but does not dispatch through the live Cloud provider implementation. Normal external Cloud dispatch remains fail-closed except for the separately accepted fixed synthetic probe.
-- Rust Memory processing is connected to an explicitly supplied synthetic P7 completion fixture, not to Android's `CompletedTurnObserver` or ordinary `ConversationHistoryPort`. There is no Android-to-Rust Memory bridge, no persistent Android completion outbox, and no test yet that runs one Android Chat completion through Rust Memory save/search. Ordinary Chat content is not passed into P7.
-- The new Android test has been compiled but has not been executed on an emulator. Runtime proof requires the existing disposable GitHub CI emulator path or another explicitly designated disposable emulator; never use a physical device.
-- No new CI result, APK candidate, or end-to-end Chat-to-Memory completion claim is made by this report.
+- This is a synthetic fixture bridge, not a general production Memory pipeline. It does not send the user's Chat text to Rust or activate a real Cloud/provider path.
+- The Android joined test has compiled but has not yet run on the disposable GitHub emulator. Runtime proof and exact-SHA checks remain open; no passing runtime claim is made before CI completes.
+- No APK distribution, real data, provider credentials, or billing is involved.
 
 ## Status
 
-The Chat/Core/history/Usage test path and durable synthetic P7 queue are implemented as independently verifiable slices. Full connected Android Chat-to-Rust Memory save/search/restart/Forget lifecycle remains **INCOMPLETE** pending a narrow feature-gated bridge/adapter and a joined disposable-CI runtime test. C-09C remains COMPLETE at its accepted source and its provider-runtime status remains NOT_RUN for this continuation.
+The Android Chat → Embedded Core → loopback/Egress+Usage → Room completion observer → feature-gated Rust synthetic queue → P7 save/search → Core close/reopen → Forget/reprocess-refusal path is now connected in one joined instrumentation method. Local build/unit evidence is green; the integration remains **PARTIAL** until the exact joined method passes disposable GitHub CI on the pushed PR HEAD and all required same-SHA checks complete. C-09C's existing fixed probe runs independently in its own matrix job; its PASS is not used as evidence for the joined method.

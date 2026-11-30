@@ -30,15 +30,30 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn('--build-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
         self.assertNotIn('--source-tree "$(git rev-parse \'HEAD^{tree}\')"', cloud_job)
 
-    def test_runtime_result_uses_exact_test_count_without_platform_specific_code_marker(self):
+    def test_runtime_result_decision_accepts_only_one_passing_test(self):
+        from tools.verify_android_instrumentation_result import accepts_exactly_one_pass
+
+        self.assertTrue(accepts_exactly_one_pass(0, "INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\n"))
+        self.assertFalse(accepts_exactly_one_pass(0, "OK (0 tests)\n"))
+        self.assertFalse(accepts_exactly_one_pass(0, "OK (2 tests)\n"))
+        self.assertFalse(accepts_exactly_one_pass(0, "OK (1 test)\nFAILURES!!!\n"))
+        self.assertFalse(accepts_exactly_one_pass(1, "OK (1 test)\n"))
+        self.assertFalse(accepts_exactly_one_pass(0, "OK (1 test)\nOK (1 test)\n"))
+
+    def test_chat_memory_method_is_exactly_selected_and_kept_test_only(self):
         from pathlib import Path
 
-        script = (Path(__file__).resolve().parents[1] / "tools/run_android_cloud_core_probe_ci.sh").read_text()
-        self.assertIn("OK (1 test)", script)
-        self.assertIn("OK (0 tests)", script)
-        self.assertIn("FAILURES!!!", script)
-        self.assertIn("INSTRUMENTATION_FAILED", script)
-        self.assertNotIn("INSTRUMENTATION_CODE: -1", script)
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/android.yml").read_text()
+        script = (root / "tools/run_android_cloud_core_probe_ci.sh").read_text()
+        bridge = (root / "crates/serea-android-bridge/src/lib.rs").read_text()
+        ordinary = "\n".join(path.read_text() for path in (root / "android/app/src/main").rglob("*.kt"))
+        method = "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"
+        self.assertIn(method, workflow)
+        self.assertIn(method, script)
+        self.assertIn('#[cfg(feature = "chat-memory-synthetic-integration-dev")]', bridge)
+        self.assertNotIn("syntheticMemoryQueueCompletedChat", ordinary)
+        self.assertIn("SEREA_CLOUD_CORE_METHOD", workflow)
 
     def test_runtime_script_accepts_kernel_reject_reason_without_loosening_firewall(self):
         from pathlib import Path

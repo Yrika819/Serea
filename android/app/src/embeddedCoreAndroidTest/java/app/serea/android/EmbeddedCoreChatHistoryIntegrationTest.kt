@@ -21,6 +21,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.serea_android_bridge.syntheticMemoryForgetFixture
+import uniffi.serea_android_bridge.syntheticMemoryProcessAndFindFixture
+import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChat
 
 /** Synthetic Chat -> real Embedded Core -> loopback model -> encrypted Room history. */
 @RunWith(AndroidJUnit4::class)
@@ -33,7 +36,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             val usage = UsageRepository(database.usageDao())
             val alias = "core-chat-history-${java.util.UUID.randomUUID()}"
             val history = ConversationRepository(database.historyDao(), KeystoreAesGcm(alias))
-            val conversationId = "synthetic-core-chat-${java.util.UUID.randomUUID()}"
+            val conversationId = "synthetic-chat-core-${java.util.UUID.randomUUID()}"
             val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
             val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
             val clientCertificates = HandshakeCertificates.Builder()
@@ -44,6 +47,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             }
             val core = EmbeddedCoreAdapter(context)
             val coreHealthyAtDispatch = AtomicBoolean(false)
+            val queuedRequestId = java.util.concurrent.atomic.AtomicReference<String>()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     coreHealthyAtDispatch.set(
@@ -56,6 +60,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             }
 
             var coreChat: EmbeddedCoreModelChatPort? = null
+            var reopenedCore: EmbeddedCoreAdapter? = null
             try {
                 runBlocking { history.create(conversationId, "Synthetic Core Chat") }
                 val catalogNow = Instant.parse("2026-11-29T12:00:00Z")
@@ -87,6 +92,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     history,
                     usage,
                     initialConversation = Conversation(conversationId),
+                    completedTurnObserver = CompletedTurnObserver { turn ->
+                        queuedRequestId.set(syntheticMemoryQueueCompletedChat(
+                            turn.conversationId, turn.userMessageId, turn.assistantMessageId,
+                        ))
+                    },
                 )
                 viewModel.updateInput("synthetic history question")
                 viewModel.sendMessage()
@@ -105,9 +115,27 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals("SETTLED", ledger.usageStatus)
                     assertEquals(7L, ledger.providerInputTokens)
                     assertEquals(3L, ledger.providerOutputTokens)
+                    val requestId = checkNotNull(queuedRequestId.get())
+                    assertTrue(requestId.startsWith("core-p7-dev-"))
+
+                    // Close and reopen the real Core before Rust queue recovery and Memory search.
+                    runBlocking { checkNotNull(coreChat).close() }
+                    coreChat = null
+                    val reopened = EmbeddedCoreAdapter(context)
+                    reopenedCore = reopened
+                    reopened.initialize().get(10, TimeUnit.SECONDS)
+                    assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
+                    val retrieved = syntheticMemoryProcessAndFindFixture()
+                    val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
+                    assertEquals(requestId, processedRequestId)
+                    assertTrue(memoryBody.contains("Kyoto"))
+                    assertTrue(syntheticMemoryForgetFixture(memoryId))
+                    syntheticMemoryQueueCompletedChat(conversationId, saved.messages[0].id, saved.messages[1].id)
+                    assertTrue(syntheticMemoryProcessAndFindFixture().isEmpty())
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }
+                reopenedCore?.close()?.get(10, TimeUnit.SECONDS)
                 server.shutdown()
                 database.close()
                 java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }

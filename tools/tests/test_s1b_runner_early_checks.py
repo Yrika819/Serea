@@ -45,6 +45,8 @@ class EarlyRunnerChecksTest(unittest.TestCase):
         approved_methods = (
             '"app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement"',
             '"app.serea.android.EmbeddedCoreDiagnosticChatUiTest#diagnosticChatUsesCoreMockAcrossRecreationAndCleansUp"',
+            '"app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"',
+            '"app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"',
         )
         for method in approved_methods:
             self.assertIn(method, SOURCE)

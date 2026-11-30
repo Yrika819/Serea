@@ -8,6 +8,7 @@ import app.serea.android.core.EmbeddedCoreAdapter
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -110,6 +111,9 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                 runBlocking {
                     withTimeout(30_000) {
                         viewModel.state.first { !it.isLoading && it.conversation.messages.any { message -> message.role == MessageRole.ASSISTANT } }
+                    }
+                    withTimeout(10_000) {
+                        while (queuedRequestId.get() == null && observerFailure.get() == null) delay(10)
                     }
                     val saved = history.get(conversationId)!!
                     assertEquals(listOf("COMPLETED", "COMPLETED"), saved.messages.map { it.status })

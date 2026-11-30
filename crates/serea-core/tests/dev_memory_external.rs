@@ -3,6 +3,7 @@
 //! Verifies the opt-in adapter through the public crate dependency surface.
 
 use serea_core::dev_memory::DevMemoryAdapter;
+use serea_protocol::{Clock, EpochMillis};
 use serea_storage::{
     MemoryClass, P7DevCompletedConversation, P7DevExtractionError, P7DevForgetStatus, P7DevTurn,
     P7DevTurnClass, P7DevTurnRole,
@@ -44,6 +45,18 @@ impl Drop for Scratch {
     }
 }
 
+struct FailFirstClock(AtomicU64);
+
+impl Clock for FailFirstClock {
+    fn now_ms(&self) -> Result<EpochMillis, serea_protocol::ProtocolError> {
+        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            EpochMillis::new(i64::MAX)
+        } else {
+            EpochMillis::new(0)
+        }
+    }
+}
+
 fn conversation() -> P7DevCompletedConversation {
     P7DevCompletedConversation {
         conversation_id: "synthetic-external-core-chat-1".into(),
@@ -54,6 +67,85 @@ fn conversation() -> P7DevCompletedConversation {
             text: "Synthetic external crate memory marker in Kyoto".into(),
         }],
     }
+}
+
+#[test]
+fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let conversation = conversation();
+
+    let request_id = adapter.queue_completed(&conversation).unwrap();
+    assert_eq!(adapter.queue_completed(&conversation).unwrap(), request_id);
+    assert!(
+        adapter
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    let reopened = adapter.reopen().unwrap();
+    let failed_attempt = reopened
+        .process_pending(&FailFirstClock(AtomicU64::new(0)))
+        .unwrap();
+    assert_eq!(failed_attempt.len(), 1);
+    assert_eq!(
+        failed_attempt[0].extraction,
+        Err(P7DevExtractionError::StorageFailed)
+    );
+
+    let recovered = reopened.reopen().unwrap();
+    let processed = recovered.process_pending(&clock).unwrap();
+    assert_eq!(processed.len(), 1);
+    assert_eq!(processed[0].extraction.as_ref().unwrap(), &1);
+    assert_eq!(processed[0].extraction_request_id, request_id);
+    assert!(recovered.process_pending(&clock).unwrap().is_empty());
+
+    let found = recovered
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(found.entries.len(), 1);
+    let memory_id = found.entries[0].record.memory_id.clone();
+    assert_eq!(
+        recovered
+            .forget("synthetic-queued-forget-1", &memory_id)
+            .unwrap(),
+        P7DevForgetStatus::Completed
+    );
+
+    let after_forget = reopened.reopen().unwrap();
+    assert_eq!(
+        after_forget.queue_completed(&conversation).unwrap(),
+        request_id
+    );
+    let replay = after_forget.process_pending(&clock).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(replay[0].extraction.is_err());
+    assert!(
+        after_forget
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
 }
 
 #[test]

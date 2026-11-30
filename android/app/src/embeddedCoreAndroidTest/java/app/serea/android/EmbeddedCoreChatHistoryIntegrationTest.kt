@@ -1,0 +1,116 @@
+package app.serea.android
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.serea.android.core.EmbeddedCoreAdapter
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Synthetic Chat -> real Embedded Core -> loopback model -> encrypted Room history. */
+@RunWith(AndroidJUnit4::class)
+class EmbeddedCoreChatHistoryIntegrationTest {
+    @Test
+    fun completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply() =
+        synchronized(app.serea.android.core.EmbeddedCoreTestLock.monitor) {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val database = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+            val usage = UsageRepository(database.usageDao())
+            val alias = "core-chat-history-${java.util.UUID.randomUUID()}"
+            val history = ConversationRepository(database.historyDao(), KeystoreAesGcm(alias))
+            val conversationId = "synthetic-core-chat-${java.util.UUID.randomUUID()}"
+            val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+            val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+            val clientCertificates = HandshakeCertificates.Builder()
+                .addTrustedCertificate(certificate.certificate).build()
+            val server = MockWebServer().apply {
+                useHttps(serverCertificates.sslSocketFactory(), false)
+                start()
+            }
+            val core = EmbeddedCoreAdapter(context)
+            val coreHealthyAtDispatch = AtomicBoolean(false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    coreHealthyAtDispatch.set(
+                        core.getStatus().get(10, TimeUnit.SECONDS) && core.schemaVersion().get(10, TimeUnit.SECONDS) > 0u,
+                    )
+                    return MockResponse().setBody(
+                        """{"message":{"content":"synthetic core chat reply"},"done":true,"prompt_eval_count":7,"eval_count":3}""",
+                    )
+                }
+            }
+
+            var coreChat: EmbeddedCoreModelChatPort? = null
+            try {
+                runBlocking { history.create(conversationId, "Synthetic Core Chat") }
+                val catalogNow = Instant.parse("2026-11-29T12:00:00Z")
+                val modelId = "fixture/core-chat-v1"
+                val descriptor = ModelDescriptor(
+                    modelId, "fixture", "Core Chat Fixture", Knowledge.Known(8192), Knowledge.Known(512),
+                    ModelCapabilities(setOf("text/plain")), ModelPricing(Knowledge.UNKNOWN, Knowledge.UNKNOWN),
+                    ModelAvailability.AVAILABLE, authorized = true,
+                    lastVerifiedAt = catalogNow.minusSeconds(30).toString(),
+                    source = "fictional synthetic loopback fixture", verificationStatus = ModelVerificationStatus.TEST_FIXTURE,
+                )
+                val catalog = FakeModelCatalog(listOf(descriptor), clock = { catalogNow })
+                val routed = RoutedModelChatPort(
+                    UsageControlledModelChatPort(
+                        MockHttpChatPort(server.url("/api/chat"), clientCertificates), usage,
+                        attributionResolver = CatalogUsageAttributionResolver(catalog, clock = { catalogNow }),
+                    ),
+                    AdaptiveModelRouter(catalog),
+                ) {
+                    ModelRoutingPolicy(
+                        mode = ModelSelectionMode.MANUAL,
+                        manualModelId = modelId,
+                        allowedProviderIds = setOf("fixture"),
+                    )
+                }
+                coreChat = EmbeddedCoreChatComposition.create(context, routed)
+                val viewModel = ChatViewModel(
+                    coreChat,
+                    history,
+                    usage,
+                    initialConversation = Conversation(conversationId),
+                )
+                viewModel.updateInput("synthetic history question")
+                viewModel.sendMessage()
+
+                runBlocking {
+                    withTimeout(30_000) {
+                        viewModel.state.first { !it.isLoading && it.conversation.messages.any { message -> message.role == MessageRole.ASSISTANT } }
+                    }
+                    val saved = history.get(conversationId)!!
+                    assertEquals(listOf("COMPLETED", "COMPLETED"), saved.messages.map { it.status })
+                    assertEquals(listOf("synthetic history question", "synthetic core chat reply"), saved.messages.map { it.text })
+                    assertTrue(coreHealthyAtDispatch.get())
+                    assertEquals(1, server.requestCount)
+                    assertEquals(1L, usage.snapshot().dailyRequests)
+                    val ledger = database.usageDao().ledger(saved.messages.first().id)!!
+                    assertEquals("SETTLED", ledger.usageStatus)
+                    assertEquals(7L, ledger.providerInputTokens)
+                    assertEquals(3L, ledger.providerOutputTokens)
+                }
+            } finally {
+                coreChat?.let { runBlocking { it.close() } }
+                server.shutdown()
+                database.close()
+                java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
+            }
+        }
+}

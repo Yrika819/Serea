@@ -5,6 +5,8 @@
 //! DTO yet, so this module does not introduce one. It is not a production
 //! adapter and must only receive synthetic fixture values.
 
+use std::fs;
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serea_protocol::{Clock, EpochMillis};
@@ -25,6 +27,7 @@ pub struct DevMemoryAdapter {
     database_path: PathBuf,
     ledger_path: PathBuf,
     checkpoint_path: PathBuf,
+    queue_path: PathBuf,
 }
 
 /// The original completed Chat result and best-effort synthetic Memory result.
@@ -55,12 +58,14 @@ impl DevMemoryAdapter {
         let database_path = database_path.as_ref().to_path_buf();
         let ledger_path = ledger_path.as_ref().to_path_buf();
         let checkpoint_path = checkpoint_path.as_ref().to_path_buf();
+        let queue_path = completion_queue_path(&database_path);
         let connection = P7DevConnection::open(&database_path, &ledger_path, &checkpoint_path)?;
         Ok(Self {
             connection,
             database_path,
             ledger_path,
             checkpoint_path,
+            queue_path,
         })
     }
 
@@ -76,6 +81,7 @@ impl DevMemoryAdapter {
             database_path: self.database_path.clone(),
             ledger_path: self.ledger_path.clone(),
             checkpoint_path: self.checkpoint_path.clone(),
+            queue_path: self.queue_path.clone(),
         })
     }
 
@@ -115,6 +121,50 @@ impl DevMemoryAdapter {
         }
     }
 
+    /// Durably queues an explicitly completed synthetic fixture conversation.
+    ///
+    /// Re-queueing the same content is idempotent. This method cannot accept
+    /// ordinary Chat data because it retains the P7 development fixture type.
+    pub fn queue_completed(&self, conversation: &P7DevCompletedConversation) -> io::Result<String> {
+        let request_id = stable_extraction_request_id(conversation);
+        let mut queued = read_completion_queue(&self.queue_path)?;
+        if !queued
+            .iter()
+            .any(|item| stable_extraction_request_id(item) == request_id)
+        {
+            queued.push(conversation.clone());
+            write_completion_queue(&self.queue_path, &queued)?;
+        }
+        Ok(request_id)
+    }
+
+    /// Processes durably queued completed synthetic conversations.
+    ///
+    /// Successful extraction attempts are removed; failures remain queued for
+    /// retry after transient storage or clock failures.
+    ///
+    /// The file replacement supports recovery after process restart, but queue
+    /// access is not synchronized across concurrent adapter instances; callers
+    /// must provide a single writer.
+    pub fn process_pending(&self, clock: &dyn Clock) -> io::Result<Vec<CompletedChatMemory<()>>> {
+        let queued = read_completion_queue(&self.queue_path)?;
+        if queued.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::with_capacity(queued.len());
+        let mut retry = Vec::new();
+        for conversation in &queued {
+            let result = self.extract_completed((), conversation, clock);
+            if result.extraction.is_err() {
+                retry.push(conversation.clone());
+            }
+            results.push(result);
+        }
+        write_completion_queue(&self.queue_path, &retry)?;
+        Ok(results)
+    }
+
     /// Retrieves bounded lexical results from the existing synthetic fixture.
     pub fn retrieve(
         &self,
@@ -135,6 +185,160 @@ impl DevMemoryAdapter {
     ) -> Result<P7DevForgetStatus, LedgerError> {
         self.connection.forget(operation_id, memory_id)
     }
+}
+
+fn completion_queue_path(database_path: &Path) -> PathBuf {
+    let mut path = database_path.as_os_str().to_os_string();
+    path.push(".completed-chat-queue");
+    PathBuf::from(path)
+}
+
+fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversation>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(path)?;
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let mut magic = [0; 8];
+    cursor.read_exact(&mut magic)?;
+    if &magic != b"SEREAQC1" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid synthetic completion queue header",
+        ));
+    }
+    let count = read_u64(&mut cursor)?;
+    if count > (bytes.len() / 16) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid synthetic completion queue entry count",
+        ));
+    }
+    let mut queued = Vec::new();
+    for _ in 0..count {
+        let conversation_id = read_string(&mut cursor)?;
+        let turn_count = read_u64(&mut cursor)?;
+        if turn_count > (bytes.len() / 18) as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid synthetic completion queue turn count",
+            ));
+        }
+        let mut turns = Vec::new();
+        for _ in 0..turn_count {
+            let turn_id = read_string(&mut cursor)?;
+            let role = match read_byte(&mut cursor)? {
+                0 => serea_storage::P7DevTurnRole::User,
+                1 => serea_storage::P7DevTurnRole::Assistant,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid turn role",
+                    ));
+                }
+            };
+            let class = match read_byte(&mut cursor)? {
+                0 => P7DevTurnClass::Public,
+                1 => P7DevTurnClass::Personal,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid turn class",
+                    ));
+                }
+            };
+            let text = read_string(&mut cursor)?;
+            turns.push(serea_storage::P7DevTurn {
+                turn_id,
+                role,
+                class,
+                text,
+            });
+        }
+        queued.push(P7DevCompletedConversation {
+            conversation_id,
+            turns,
+        });
+    }
+    if cursor.position() != bytes.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing data in synthetic completion queue",
+        ));
+    }
+    Ok(queued)
+}
+
+fn write_completion_queue(path: &Path, queued: &[P7DevCompletedConversation]) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"SEREAQC1");
+    write_u64(&mut bytes, queued.len() as u64);
+    for conversation in queued {
+        write_string(&mut bytes, &conversation.conversation_id)?;
+        write_u64(&mut bytes, conversation.turns.len() as u64);
+        for turn in &conversation.turns {
+            write_string(&mut bytes, &turn.turn_id)?;
+            bytes.push(match turn.role {
+                serea_storage::P7DevTurnRole::User => 0,
+                serea_storage::P7DevTurnRole::Assistant => 1,
+            });
+            bytes.push(match turn.class {
+                P7DevTurnClass::Public => 0,
+                P7DevTurnClass::Personal => 1,
+            });
+            write_string(&mut bytes, &turn.text)?;
+        }
+    }
+
+    let mut temporary_path = path.as_os_str().to_os_string();
+    temporary_path.push(".tmp");
+    let temporary_path = PathBuf::from(temporary_path);
+    let mut file = fs::File::create(&temporary_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(temporary_path, path)
+}
+
+fn write_u64(bytes: &mut Vec<u8>, value: u64) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u64(cursor: &mut Cursor<&[u8]>) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    cursor.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_byte(cursor: &mut Cursor<&[u8]>) -> io::Result<u8> {
+    let mut byte = [0];
+    cursor.read_exact(&mut byte)?;
+    Ok(byte[0])
+}
+
+fn write_string(bytes: &mut Vec<u8>, value: &str) -> io::Result<()> {
+    write_u64(
+        bytes,
+        u64::try_from(value.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string too large"))?,
+    );
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn read_string(cursor: &mut Cursor<&[u8]>) -> io::Result<String> {
+    let length = usize::try_from(read_u64(cursor)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "string length overflow"))?;
+    let position = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+    let remaining = cursor.get_ref().len().saturating_sub(position);
+    if length > remaining {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "synthetic completion queue string exceeds remaining data",
+        ));
+    }
+    let mut bytes = vec![0; length];
+    cursor.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn stable_extraction_request_id(conversation: &P7DevCompletedConversation) -> String {

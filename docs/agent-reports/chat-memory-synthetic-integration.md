@@ -17,7 +17,7 @@ This continuation builds synthetic-only development paths on PR #278, which rema
 - `android-common check` — PASS; shared SDK/AVD volume UUID and configured worktree output location verified. Gradle logged `SEREA_LOCAL_BUILD_DIR=/Volumes/Tahoe - Data/Users/yuta/DevelopmentStorage/AndroidBuild/serea-v13-s1-01b-core-r-b72097e7e5f54a4a`.
 - `android-common run ... ./gradlew ... -PsereaEmbeddedCore=true -PsereaEmbeddedCoreSyntheticMemoryIntegrationDev=true :app:compileIsolatedAndroidTestKotlin` — BUILD SUCCESSFUL for x86_64 and arm64 Rust, UniFFI generation, and Android test compilation. An earlier attempt with the CI-signing property was rejected by the existing safety guard before build; rerun without that property succeeded. No local instrumentation/emulator run.
 - `cargo fmt --all -- --check` — PASS.
-- `cargo test -p serea-core --features p7-memory-integration-dev --test dev_memory_external` — PASS (4 tests: queue limits, exclusive writer lock, restart/dedup/transient retry/Forget refusal, external fixture boundary).
+- `cargo test -p serea-core --features p7-memory-integration-dev` — PASS (4 queue-boundary tests plus the crate's other feature-enabled tests: restart/dedup/transient retry/Forget refusal, queue limits and writer exclusivity).
 - `cargo check -p serea-android-bridge --features chat-memory-synthetic-integration-dev` — PASS.
 - Cloud/Core artifact/result-decision, runner fence, exact-method/test-only bridge Python tests — PASS (7 + 3); shell syntax and `git diff --check` — PASS.
 - GitHub source-matched build/runtime matrix, same-SHA required checks, APK candidate review, and independent review are pending until the Draft PR receives the new commit.

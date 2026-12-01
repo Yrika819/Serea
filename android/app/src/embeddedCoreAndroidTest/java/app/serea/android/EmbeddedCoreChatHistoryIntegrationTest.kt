@@ -136,6 +136,24 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val requestId = processedRequestId
                     assertTrue(requestId.startsWith("core-p7-dev-"))
                     assertTrue(memoryBody.contains("Kyoto"))
+                    val memoryContext = checkNotNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto"))
+                    assertEquals(DataClassification.PERSONAL, memoryContext.classification)
+                    assertEquals(DataOrigin.UNKNOWN, memoryContext.origin)
+                    assertEquals(setOf(DataOrigin.UNKNOWN), memoryContext.sourceLineage)
+                    assertEquals(memoryId, memoryContext.sourceMessageId)
+                    assertTrue(memoryContext.text.contains("Kyoto"))
+                    val egress = ChatEgressGate.evaluate(EgressContract(
+                        conversationId = "synthetic-chat-followup", currentMessageId = "synthetic-followup-send",
+                        origin = DataOrigin.USER_AUTHORED, classification = DataClassification.PUBLIC,
+                        destination = ChatEgressGate.LOCAL_DEMO_DESTINATION, plannedBody = "Synthetic follow-up",
+                        context = listOf(memoryContext), preparation = PayloadPreparation.RAW,
+                        explicitSendIntentAtMillis = null, expiresAtMillis = null,
+                        selectedModelId = ChatEgressGate.LOCAL_DEMO_MODEL_ID, target = EgressTarget.LOCAL_DEMO,
+                        plannedBodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+                    ), 0L)
+                    assertEquals(EgressContractDecision.ORIGIN_DENIED, egress.decision)
+                    assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "not-synthetic", "Kyoto") }.isFailure)
+                    assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "unapproved") }.isFailure)
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-second", "ciphertext", 1, 1, "fixture"),
@@ -169,6 +187,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val deletion = SyntheticMemoryDeletionCoordinator(database)
                     deletion.begin("synthetic-chat-second", 700L)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
+                    assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto") }.isFailure)
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 701L }).processOne(reopenedHandle, "synthetic-blocked-by-deletion", 100L))
                     database.close()
                     database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
@@ -176,6 +195,8 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
                     assertTrue(SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
                     assertTrue(!outbox.hasUnresolvedSyntheticDeletion())
+                    assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
+                    assertTrue(checkNotNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto")).text.contains("Kyoto"))
                     val deletedRetry = runCatching { syntheticMemoryQueueCompletedChat(reopenedHandle, "synthetic-chat-second", "b1", "b2") }.exceptionOrNull()
                     assertTrue(deletedRetry is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     assertTrue(!SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))

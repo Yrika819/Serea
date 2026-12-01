@@ -156,6 +156,105 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
 }
 
 #[test]
+fn android_fixture_results_follow_request_provenance_across_existing_and_pending_memories() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let first = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.0, first_id);
+    let second_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    let third_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-third".into(), "c1".into(), "c2".into())
+        .unwrap();
+    let second = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    let third = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.0, second_id);
+    assert_eq!(third.0, third_id);
+    assert_ne!(first.1, second.1);
+    assert_ne!(second.1, third.1);
+    let reopened = adapter.reopen().unwrap();
+    let entries = reopened
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap()
+        .entries;
+    for (request, memory, _) in [&first, &second, &third] {
+        let entry = entries
+            .iter()
+            .find(|entry| &entry.record.memory_id == memory)
+            .unwrap();
+        assert_eq!(
+            entry.provenance.source_task_id.as_deref(),
+            Some(format!("{request}:{memory}").as_str())
+        );
+    }
+    assert!(
+        reopened
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn android_fixture_forget_is_idempotent_per_target_and_distinct_across_targets() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let first = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    let second = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.1, second.1);
+    assert!(adapter.forget_android_synthetic_fixture(&first.1).unwrap());
+    assert!(adapter.forget_android_synthetic_fixture(&first.1).unwrap());
+    assert!(adapter.forget_android_synthetic_fixture(&second.1).unwrap());
+    let reopened = adapter.reopen().unwrap();
+    assert!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
 fn completion_queue_enforces_exclusive_single_writer_lock() {
     use std::fs::OpenOptions;
 

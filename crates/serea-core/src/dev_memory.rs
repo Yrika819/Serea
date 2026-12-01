@@ -210,41 +210,67 @@ impl DevMemoryAdapter {
         &self,
         clock: &dyn Clock,
     ) -> io::Result<Option<(String, String, String)>> {
-        let processed = self.process_pending(clock)?;
+        let _lock = lock_completion_queue(&self.queue_path)?;
+        let mut queued = read_completion_queue(&self.queue_path)?;
+        let Some(conversation) = queued.first() else {
+            return Ok(None);
+        };
+        let result = self.extract_completed((), conversation, clock);
+        match &result.extraction {
+            Err(error) if is_transient_extraction_error(error) => {
+                return Err(io::Error::other("synthetic extraction requires retry"));
+            }
+            Err(_) | Ok(0) => {
+                queued.remove(0);
+                write_completion_queue(&self.queue_path, &queued)?;
+                return Ok(None);
+            }
+            Ok(_) => {}
+        }
         let now = clock
             .now_ms()
             .map_err(|_| io::Error::other("clock unavailable"))?;
         let page = self
             .retrieve(P7DevTurnClass::Personal, "Kyoto", now, 4096)
             .map_err(|_| io::Error::other("memory retrieval failed"))?;
-        Ok(page.entries.first().map(|entry| {
-            let request_id = processed
-                .iter()
-                .find_map(|result| {
-                    result
-                        .extraction
-                        .as_ref()
-                        .ok()
-                        .map(|_| result.extraction_request_id.clone())
-                })
-                .unwrap_or_default();
-            (
-                request_id,
-                entry.record.memory_id.clone(),
-                entry.record.body.clone(),
-            )
-        }))
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.provenance.source_task_id.as_deref()
+                    == Some(
+                        format!(
+                            "{}:{}",
+                            result.extraction_request_id, entry.record.memory_id
+                        )
+                        .as_str(),
+                    )
+            })
+            .ok_or_else(|| io::Error::other("processed fixture absent from bounded retrieval"))?;
+        let found = (
+            result.extraction_request_id,
+            entry.record.memory_id.clone(),
+            entry.record.body.clone(),
+        );
+        queued.remove(0);
+        write_completion_queue(&self.queue_path, &queued)?;
+        Ok(Some(found))
     }
 
     /// Forget an Android synthetic fixture using the integration's stable operation identity.
     pub fn forget_android_synthetic_fixture(&self, memory_id: &str) -> Result<bool, LedgerError> {
-        self.forget("synthetic-android-integration-forget-v1", memory_id)
-            .map(|status| {
-                matches!(
-                    status,
-                    P7DevForgetStatus::Completed | P7DevForgetStatus::AlreadyCompleted
-                )
-            })
+        let digest = Sha256::digest(memory_id.as_bytes());
+        let encoded = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let operation_id = format!("android-forget-v2-{encoded}");
+        self.forget(&operation_id, memory_id).map(|status| {
+            matches!(
+                status,
+                P7DevForgetStatus::Completed | P7DevForgetStatus::AlreadyCompleted
+            )
+        })
     }
 
     /// Queue an explicitly completed P7 development fixture with stable extraction identity.

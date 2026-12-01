@@ -197,8 +197,13 @@ jobs:
         include:
           - case_name: fixed-cloud-probe
             test_method: app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage
+            mode: instrumentation
           - case_name: joined-chat-memory
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: instrumentation
+          - case_name: native-memory-process-death
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: native-memory-process-death
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -277,6 +282,7 @@ jobs:
         env:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
           SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
+          SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
           SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
         timeout-minutes: 45
         with:
@@ -468,6 +474,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p android_instrumentation_results_tests.py
       - name: Android emulator campaign script regression tests
         run: python3 -m unittest discover -s tests -p android_emulator_workflow_tests.py
+      - name: Synthetic native process-death guard regression tests
+        run: python3 -m unittest discover -s tools/tests -p test_synthetic_native_process_death_wiring.py
       - name: Android unit JUnit verifier regression tests
         run: python3 -m unittest discover -s tests -p android_unit_junit_results_tests.py
       - name: Verify full Android unit JUnit evidence

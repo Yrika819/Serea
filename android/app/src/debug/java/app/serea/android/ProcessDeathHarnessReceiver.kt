@@ -106,10 +106,17 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                             }
                             "task-prepare" -> prepareTasks(context)
                             "task-verify" -> verifyTasks(context)
+                            "native-memory-seed", "native-memory-verify" -> {
+                                operation = phase
+                                // This class exists only in the opt-in synthetic Embedded Core source set.
+                                val harness = Class.forName("app.serea.android.SyntheticNativeProcessDeathHarness")
+                                harness.getMethod("run", Context::class.java, String::class.java, String::class.java, String::class.java)
+                                    .invoke(null, context, phase, token, requestId)
+                            }
                             else -> error("Unknown harness phase")
                     }
                 }
-                if (phase == "verify-empty") consumeProcessDeathAuthorization(context, token)
+                if (phase == "verify-empty" || phase == "native-memory-verify") consumeProcessDeathAuthorization(context, token)
                 Log.i(TAG, "PASS:$token:$phase:$requestId")
             } catch (error: Throwable) {
                 // Keep logs useful without printing fixture values or exception messages.
@@ -134,6 +141,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val expectedPackage = when (phase) {
             "campaign-seed-and-claim" -> PERSONAL_BETA_PACKAGE
             "seed-sentinel", "verify-sentinel" -> DEBUG_DEMO_PACKAGE
+            "native-memory-seed", "native-memory-verify" -> ISOLATED_PACKAGE
             "campaign-seed", "process-death-seed", "campaign-consume", "prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify" -> ISOLATED_PACKAGE
             else -> error("Unknown harness phase")
         }
@@ -547,7 +555,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         private const val PROCESS_DEATH_AUTHORIZATION = "serea-process-death-authorization"
         private const val DEBUG_SENTINEL_AUTHORIZATION = "serea-debug-sentinel-authorization"
         private const val LOCAL_MODEL_CONSENT_MARKER = "g10-a-test-consent-id"
-        private val DESTRUCTIVE_PHASES = setOf("prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify")
+        private val DESTRUCTIVE_PHASES = setOf("prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify", "native-memory-seed", "native-memory-verify")
         private const val TASK_COMPLETED_ID = "00000000-0000-0000-0000-000000000026"
         private const val TASK_TODO_ID = "00000000-0000-0000-0000-000000000035"
         private const val TASK_DELETED_ID = "00000000-0000-0000-0000-000000000099"

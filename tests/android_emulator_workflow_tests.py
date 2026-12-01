@@ -2129,7 +2129,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         receiver = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text(encoding="utf-8")
         harness = (ROOT / "tools/run_android_process_death_harness.sh").read_text(encoding="utf-8")
         self.assertIn('if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox', receiver)
-        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) verifySyntheticOutbox', receiver)
+        self.assertRegex(receiver, r'if \(context\.packageName == ISOLATED_PACKAGE\)\s*\{\s*stage\("verify synthetic outbox recovery"\)\s*verifySyntheticOutbox\(context, token\)\s*\}')
         prepare = receiver.split('private suspend fun prepareSyntheticOutbox(', 1)[1].split('private suspend fun verifySyntheticOutbox(', 1)[0]
         verify = receiver.split('private suspend fun verifySyntheticOutbox(', 1)[1].split('private suspend fun prepareTasks(', 1)[0]
         self.assertIn('recordSyntheticCompletions = true', prepare)

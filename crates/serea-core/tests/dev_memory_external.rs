@@ -216,6 +216,54 @@ fn android_fixture_results_follow_request_provenance_across_existing_and_pending
 }
 
 #[test]
+fn android_fixture_recovers_when_save_precedes_queue_acknowledgement() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let request = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let saved = P7DevCompletedConversation {
+        conversation_id: "synthetic-chat-first".into(),
+        turns: vec![
+            P7DevTurn {
+                turn_id: "a1".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic fixture preference: remember Kyoto as the test destination."
+                    .into(),
+            },
+            P7DevTurn {
+                turn_id: "a2".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic fixture acknowledged Kyoto.".into(),
+            },
+        ],
+    };
+    assert_eq!(
+        adapter
+            .on_chat_result(Ok::<_, ()>(()), &saved, &clock)
+            .unwrap()
+            .extraction
+            .unwrap(),
+        1
+    );
+    let result = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.0, request);
+    assert!(
+        adapter
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn android_fixture_forget_is_idempotent_per_target_and_distinct_across_targets() {
     let scratch = Scratch::new();
     let clock = TestClock::at_epoch();

@@ -65,11 +65,19 @@ class CompletedTurnOutboxTest {
             assertEquals(2, retry.attempts)
             assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-1", 20, CompletedTurnOutcome.SUCCESS))
             assertTrue(recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-2", 21, CompletedTurnOutcome.RETRY))
-            val finalClaim = recovered.claimCompletedTurn("synthetic-lease-3", 22, 30)!!
+            assertEquals(null, recovered.claimCompletedTurn("synthetic-lease-3", 2020, 3000))
+            val finalClaim = recovered.claimCompletedTurn("synthetic-lease-3", 2021, 3000)!!
             assertEquals(3, finalClaim.attempts)
-            recovered.deleteConversationAndMessages("synthetic-c1", 24)
-            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-3", 25, CompletedTurnOutcome.SUCCESS))
+            recovered.deleteConversationAndMessages("synthetic-c1", 2024)
+            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-3", 2025, CompletedTurnOutcome.SUCCESS))
             assertTrue(recovered.pendingCompletedTurns().isEmpty())
+            recovered.insertCompletedTurn(CompletedTurnOutboxRow("synthetic-u2", "synthetic-c2", "synthetic-a2"))
+            repeat(5) { attempt ->
+                val now = 10_000L + attempt * 10L
+                assertEquals(attempt + 1, recovered.claimCompletedTurn("expiry-$attempt", now, now + 5)!!.attempts)
+            }
+            assertEquals(null, recovered.claimCompletedTurn("expiry-limit", 10_050, 10_060))
+            assertEquals("REJECTED", recovered.completedTurn("synthetic-u2")!!.state)
         } finally {
             db.close()
             context.deleteDatabase(name)

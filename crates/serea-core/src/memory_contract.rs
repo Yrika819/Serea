@@ -4,6 +4,7 @@
 //! evidence that any Memory was admitted. No storage or provider is activated.
 //! Hosts must authenticate the owner and validate source lineage independently.
 
+use serea_protocol::DataClass;
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 
@@ -92,4 +93,82 @@ impl fmt::Debug for MemoryOperationIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("MemoryOperationIdentity([REDACTED])")
     }
+}
+
+/// Reported origin of one source. This value is metadata, not authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemorySourceOrigin {
+    /// Text authored by the user, after trusted host verification.
+    UserAuthored,
+    /// Model-generated output. Excluded by this initial conservative policy.
+    ModelOutput,
+    /// Google-origin content; no automatic Memory admission is authorized.
+    GoogleOrigin,
+    /// Source attribution is absent or unverified.
+    Unknown,
+}
+
+/// Caller-supplied metadata. The host must independently verify its truth and
+/// bind it to an authenticated owner and the actual durable source before use.
+/// An unknown classification cannot be represented by the frozen `DataClass`;
+/// the host must reject it rather than coerce it to an eligible class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemorySourceMetadata {
+    /// Sensitivity assigned by the trusted source classification boundary.
+    pub classification: DataClass,
+    /// Attributed origin; this value is not itself evidence of authorship.
+    pub origin: MemorySourceOrigin,
+}
+
+/// Content-free rejection reason for a proposed Memory source lineage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemorySourceError {
+    /// Lineage was empty or exceeded the bounded contract size.
+    InvalidLineage,
+    /// At least one source was not eligible for this conservative policy.
+    Ineligible,
+}
+
+impl fmt::Display for MemorySourceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidLineage => "invalid memory source lineage",
+            Self::Ineligible => "memory source is not eligible",
+        })
+    }
+}
+
+impl std::error::Error for MemorySourceError {}
+
+/// Assess a bounded, already verified source lineage without reading content.
+///
+/// This conservative first policy permits only user-authored PUBLIC/PERSONAL
+/// sources; it rejects an entire mixed lineage if any source is ineligible.
+/// It does not prove origin, authorize an owner, grant storage/egress, invoke an
+/// extractor, or activate Memory. Production authority must be checked by a
+/// separate host boundary. The 64-source ceiling is an implementation bound,
+/// not an Owner-approved retention or capacity guarantee.
+///
+/// # Errors
+/// Returns an error for empty or oversized lineage, or for any source outside
+/// the conservative origin/classification allowlist.
+pub fn assess_memory_source_lineage(
+    sources: &[MemorySourceMetadata],
+) -> Result<DataClass, MemorySourceError> {
+    if sources.is_empty() || sources.len() > 64 {
+        return Err(MemorySourceError::InvalidLineage);
+    }
+    let mut classification = DataClass::Public;
+    for source in sources {
+        if source.origin != MemorySourceOrigin::UserAuthored
+            || !matches!(
+                source.classification,
+                DataClass::Public | DataClass::Personal
+            )
+        {
+            return Err(MemorySourceError::Ineligible);
+        }
+        classification = DataClass::compose(classification, source.classification);
+    }
+    Ok(classification)
 }

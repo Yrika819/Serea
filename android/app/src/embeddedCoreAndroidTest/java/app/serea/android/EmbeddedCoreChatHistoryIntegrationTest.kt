@@ -97,7 +97,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     completedTurnObserver = CompletedTurnObserver { turn ->
                         try {
                             queuedRequestId.set(syntheticMemoryQueueCompletedChat(
-                                turn.conversationId, turn.userMessageId, turn.assistantMessageId,
+                                checkNotNull(coreChat).syntheticFixtureHandle(), turn.conversationId, turn.userMessageId, turn.assistantMessageId,
                             ))
                         } catch (failure: Throwable) {
                             observerFailure.set(failure)
@@ -136,18 +136,18 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     coreChat = null
                     val reopened = EmbeddedCoreAdapter(context)
                     reopenedCore = reopened
-                    reopened.initialize().get(10, TimeUnit.SECONDS)
+                    val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    val retrieved = syntheticMemoryProcessAndFindFixture()
+                    val retrieved = syntheticMemoryProcessAndFindFixture(reopenedHandle)
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     assertEquals(requestId, processedRequestId)
                     assertTrue(memoryBody.contains("Kyoto"))
-                    assertTrue(syntheticMemoryForgetFixture(memoryId))
+                    assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
                     val replayRequestId = syntheticMemoryQueueCompletedChat(
-                        conversationId, saved.messages[0].id, saved.messages[1].id,
+                        reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,
                     )
                     assertEquals(requestId, replayRequestId)
-                    assertTrue(syntheticMemoryProcessAndFindFixture().isEmpty())
+                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle).isEmpty())
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

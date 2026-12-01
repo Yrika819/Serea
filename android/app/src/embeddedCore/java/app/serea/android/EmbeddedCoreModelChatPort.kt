@@ -37,7 +37,7 @@ internal class EmbeddedCoreModelChatPort(
     private val providerPort: ModelChatPort = MockModelChatPort(),
 ) : ModelChatPort {
     private val lifecycle = Mutex()
-    private var lease: SyntheticCoreLease? = null
+    @Volatile private var lease: SyntheticCoreLease? = null
 
     override suspend fun send(request: ModelChatRequest): ModelChatResponse {
         ensureCoreReady()
@@ -51,6 +51,9 @@ internal class EmbeddedCoreModelChatPort(
             return port.send(request)
         }
     }
+
+    /** Development fixture callers must retain this exact Core generation. */
+    internal fun syntheticFixtureHandle(): ULong = checkNotNull(lease).handle
 
     /** Explicit owner cleanup; failure retains the lease so a caller may retry. */
     suspend fun close() = lifecycle.withLock {

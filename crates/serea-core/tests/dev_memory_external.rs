@@ -216,6 +216,33 @@ fn android_fixture_results_follow_request_provenance_across_existing_and_pending
 }
 
 #[test]
+fn android_fixture_finds_each_request_beyond_retrieval_page_budget() {
+    let scratch = Scratch::new();
+    let mut clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    for index in 0..25 {
+        if index == 19 {
+            clock
+                .advance(std::time::Duration::from_secs(86_400))
+                .unwrap();
+        }
+        let request = adapter
+            .queue_android_synthetic_fixture(
+                format!("synthetic-chat-{index}"),
+                format!("{index:02x}a"),
+                format!("{index:02x}b"),
+            )
+            .unwrap();
+        let found = adapter
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.0, request);
+    }
+}
+
+#[test]
 fn android_fixture_recovers_when_save_precedes_queue_acknowledgement() {
     let scratch = Scratch::new();
     let clock = TestClock::at_epoch();

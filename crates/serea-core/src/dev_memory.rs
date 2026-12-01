@@ -220,7 +220,7 @@ impl DevMemoryAdapter {
             Err(error) if is_transient_extraction_error(error) => {
                 return Err(io::Error::other("synthetic extraction requires retry"));
             }
-            Err(_) | Ok(0) => {
+            Err(_) => {
                 queued.remove(0);
                 write_completion_queue(&self.queue_path, &queued)?;
                 return Ok(None);
@@ -230,28 +230,21 @@ impl DevMemoryAdapter {
         let now = clock
             .now_ms()
             .map_err(|_| io::Error::other("clock unavailable"))?;
-        let page = self
-            .retrieve(P7DevTurnClass::Personal, "Kyoto", now, 4096)
+        let found = self
+            .connection
+            .find_extraction_result(&result.extraction_request_id, now)
             .map_err(|_| io::Error::other("memory retrieval failed"))?;
-        let entry = page
-            .entries
-            .iter()
-            .find(|entry| {
-                entry.provenance.source_task_id.as_deref()
-                    == Some(
-                        format!(
-                            "{}:{}",
-                            result.extraction_request_id, entry.record.memory_id
-                        )
-                        .as_str(),
-                    )
-            })
-            .ok_or_else(|| io::Error::other("processed fixture absent from bounded retrieval"))?;
-        let found = (
-            result.extraction_request_id,
-            entry.record.memory_id.clone(),
-            entry.record.body.clone(),
-        );
+        let Some((memory_id, body)) = found else {
+            if result.extraction == Ok(0) {
+                queued.remove(0);
+                write_completion_queue(&self.queue_path, &queued)?;
+                return Ok(None);
+            }
+            return Err(io::Error::other(
+                "processed fixture absent from exact lookup",
+            ));
+        };
+        let found = (result.extraction_request_id, memory_id, body);
         queued.remove(0);
         write_completion_queue(&self.queue_path, &queued)?;
         Ok(Some(found))

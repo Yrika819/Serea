@@ -166,6 +166,25 @@ impl P7DevConnection {
         )
     }
 
+    /// Look up an active synthetic extraction result using exact request provenance.
+    pub fn find_extraction_result(
+        &self,
+        request_id: &str,
+        now: EpochMillis,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let mut stmt = tx.inner.prepare(
+                "SELECT m.memory_id,m.body FROM p7_memory_items m JOIN p7_memory_provenance p ON p.owner_id=m.owner_id AND p.memory_id=m.memory_id WHERE m.owner_id=?1 AND m.active=1 AND m.expires_at_ms>?2 AND m.class_rank<=?3 AND p.source_class_rank<=?3 AND p.source_task_id=?4 || ':' || m.memory_id LIMIT 2",
+            )?;
+            let mut rows = stmt.query(params![OWNER, now.get(), MemoryClass::Personal.rank(), request_id])?;
+            let Some(row) = rows.next()? else { return Ok(None); };
+            let found = (row.get(0)?, row.get(1)?);
+            if rows.next()?.is_some() { return Err(StoreError::ConstraintViolation); }
+            Ok(Some(found))
+        })
+    }
+
     /// Exercise the existing synthetic authenticated Forget state machine.
     pub fn forget(
         &self,

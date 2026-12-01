@@ -778,7 +778,13 @@ fn full_android_fixture_queue_is_retryable_not_invalid_input() {
                 format!("{index:02x}a"),
                 format!("{index:02x}b"),
             )
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "queue fill failed at index {index}: kind={:?} os={:?} detail={error}",
+                    error.kind(),
+                    error.raw_os_error()
+                )
+            });
     }
     let error = adapter
         .queue_android_synthetic_fixture("synthetic-chat-overflow".into(), "a1".into(), "a2".into())

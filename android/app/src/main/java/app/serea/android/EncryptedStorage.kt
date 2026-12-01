@@ -119,6 +119,15 @@ data class MessageRow(
     @ColumnInfo(defaultValue = "'UNKNOWN'") val encryptedSourceLineage: String = LEGACY_SOURCE_LINEAGE,
 )
 
+// Disabled unless an explicit synthetic test composition opts in. No message content is copied.
+@Entity(tableName = "completed_turn_outbox")
+data class CompletedTurnOutboxRow(
+    @PrimaryKey val userMessageId: String,
+    val conversationId: String,
+    val assistantMessageId: String,
+    val state: String = "PENDING",
+)
+
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
 
 @Dao
@@ -146,8 +155,16 @@ interface HistoryDao {
         putConversation(conversation)
         putMessage(message)
     }
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCompletedTurn(row: CompletedTurnOutboxRow)
+    @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' ORDER BY userMessageId LIMIT 64")
+    suspend fun pendingCompletedTurns(): List<CompletedTurnOutboxRow>
+    @Query("DELETE FROM completed_turn_outbox WHERE conversationId = :conversationId")
+    suspend fun deleteCompletedTurns(conversationId: String)
+    @Query("DELETE FROM completed_turn_outbox")
+    suspend fun deleteAllCompletedTurns()
     @Transaction
-    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow) {
+    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow, recordCompletion: Boolean = false) {
         val conversation = conversation(assistant.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
         val userMessage = messages(assistant.conversationId).firstOrNull { it.id == userMessageId }
@@ -162,22 +179,27 @@ interface HistoryDao {
             "Pending message state changed before completion"
         }
         putConversation(conversation.copy(updatedAt = maxOf(conversation.updatedAt, assistant.createdAt)))
+        if (recordCompletion) {
+            insertCompletedTurn(CompletedTurnOutboxRow(userMessageId, assistant.conversationId, assistant.id))
+        }
     }
     @Query("UPDATE conversations SET deletedAt = :at, updatedAt = :at WHERE id = :id") suspend fun deleteConversation(id: String, at: Long)
     @Query("DELETE FROM conversations") suspend fun deleteAllConversations()
     @Query("DELETE FROM messages WHERE conversationId = :id") suspend fun deleteMessages(id: String)
     @Query("DELETE FROM messages") suspend fun deleteAllMessages()
     @Transaction suspend fun deleteConversationAndMessages(id: String, at: Long) {
+        deleteCompletedTurns(id)
         deleteConversation(id, at)
         deleteMessages(id)
     }
     @Transaction suspend fun deleteAllHistory() {
+        deleteAllCompletedTurns()
         deleteAllMessages()
         deleteAllConversations()
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 5, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 6, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -186,7 +208,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build().also { instance = it }
         }
 
@@ -208,6 +230,11 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
                 database.execSQL("CREATE INDEX IF NOT EXISTS index_model_usage_ledger_dayKey_providerId_modelId ON model_usage_ledger(dayKey, providerId, modelId)")
                 database.execSQL("CREATE INDEX IF NOT EXISTS index_model_usage_ledger_monthKey_providerId_modelId ON model_usage_ledger(monthKey, providerId, modelId)")
                 database.execSQL("INSERT INTO model_usage_ledger (requestId, modelId, providerId, createdAt, dayKey, monthKey, estimatedInputTokens, reservedOutputTokens, providerInputTokens, providerOutputTokens, usageStatus, costStatus, estimatedCost, currency, pricingSource, pricingVerifiedAt, inputPricePerMillion, outputPricePerMillion, pricingEffectiveAt, pricingRevision, reservationState, settledAt, uncertainOutcomeReason, modelAttributionStatus) SELECT requestId, 'UNKNOWN', 'UNKNOWN', 0, dayKey, monthKey, CASE WHEN state = 'SETTLED' THEN 0 ELSE inputTokens END, CASE WHEN state = 'SETTLED' THEN 0 ELSE outputTokens END, CASE WHEN state = 'SETTLED' THEN inputTokens ELSE NULL END, CASE WHEN state = 'SETTLED' THEN outputTokens ELSE NULL END, state, 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, state, NULL, CASE WHEN state IN ('OUTCOME_UNKNOWN', 'USAGE_UNKNOWN') THEN 'Migrated pre-ledger uncertain reservation.' ELSE NULL END, 'UNKNOWN' FROM usage_reservations")
+            }
+        }
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(userMessageId))")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {
@@ -239,7 +266,11 @@ internal interface ConversationHistoryPort {
     suspend fun deleteAll()
 }
 
-internal class ConversationRepository(private val dao: HistoryDao, private val cipher: KeystoreAesGcm) : ConversationHistoryPort {
+internal class ConversationRepository(
+    private val dao: HistoryDao,
+    private val cipher: KeystoreAesGcm,
+    private val recordSyntheticCompletions: Boolean = false,
+) : ConversationHistoryPort {
     suspend fun create(id: String, title: String, modelId: String = "demo-local", now: Long = System.currentTimeMillis()) {
         dao.putConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
     }
@@ -268,7 +299,7 @@ internal class ConversationRepository(private val dao: HistoryDao, private val c
             encrypt(assistant.text, "message:${assistant.id}:body"), assistant.classification.name,
             assistant.createdAt, assistant.status, origin = assistant.origin.name,
             encryptedSourceLineage = encrypt(encodeSourceLineage(assistant.sourceLineage), "message:${assistant.id}:lineage"),
-        ))
+        ), recordCompletion = recordSyntheticCompletions)
     }
     override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
         require(status in setOf("COMPLETED", "FAILED", "OUTCOME_UNKNOWN"))

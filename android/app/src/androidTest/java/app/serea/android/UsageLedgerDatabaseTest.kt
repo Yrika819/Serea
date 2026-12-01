@@ -522,9 +522,9 @@ class UsageLedgerDatabaseTest {
 
             val migrated = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
                 .addMigrations(SereaHistoryDatabase.MIGRATION_1_2, SereaHistoryDatabase.MIGRATION_2_3,
-                    SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5)
+                    SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5, SereaHistoryDatabase.MIGRATION_5_6)
                 .allowMainThreadQueries().build()
-            assertEquals(5, migrated.openHelper.writableDatabase.version)
+            assertEquals(6, migrated.openHelper.writableDatabase.version)
             assertNotNull(migrated.historyDao().conversation("conversation"))
             val savedBody = migrated.openHelper.readableDatabase.query("SELECT encryptedBody FROM messages WHERE id = 'message'")
             assertTrue(savedBody.moveToFirst())
@@ -616,7 +616,7 @@ class UsageLedgerDatabaseTest {
 
         val failedDatabase = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
             .addMigrations(SereaHistoryDatabase.MIGRATION_1_2, SereaHistoryDatabase.MIGRATION_2_3,
-                SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5)
+                SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5, SereaHistoryDatabase.MIGRATION_5_6)
             .allowMainThreadQueries().build()
         try {
             assertThrows(Exception::class.java) { failedDatabase.openHelper.writableDatabase }

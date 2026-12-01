@@ -196,6 +196,50 @@ impl DevMemoryAdapter {
         user_message_id: String,
         assistant_message_id: String,
     ) -> io::Result<String> {
+        self.queue_android_fixture_parts(
+            conversation_id,
+            user_message_id,
+            assistant_message_id,
+            "Synthetic fixture preference: remember Kyoto as the test destination.",
+            "Synthetic fixture acknowledged Kyoto.",
+        )
+    }
+
+    /// Development-only extraction from an exact allowlist of synthetic user turns.
+    /// It is not a production API and cannot accept arbitrary conversation text.
+    pub fn queue_android_synthetic_text_fixture(
+        &self,
+        conversation_id: String,
+        user_message_id: String,
+        assistant_message_id: String,
+        user_text: String,
+    ) -> io::Result<String> {
+        if !matches!(
+            user_text.as_str(),
+            "Synthetic preference: Kyoto" | "Synthetic preference: Lisbon"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-allowlisted synthetic fixture text",
+            ));
+        }
+        self.queue_android_fixture_parts(
+            conversation_id,
+            user_message_id,
+            assistant_message_id,
+            &user_text,
+            "Synthetic fixture acknowledged.",
+        )
+    }
+
+    fn queue_android_fixture_parts(
+        &self,
+        conversation_id: String,
+        user_message_id: String,
+        assistant_message_id: String,
+        user_text: &str,
+        assistant_text: &str,
+    ) -> io::Result<String> {
         if !conversation_id.starts_with("synthetic-chat-")
             || conversation_id.len() > 96
             || !conversation_id
@@ -223,21 +267,20 @@ impl DevMemoryAdapter {
                     turn_id: user_message_id,
                     role: serea_storage::P7DevTurnRole::User,
                     class: serea_storage::P7DevTurnClass::Personal,
-                    text: "Synthetic fixture preference: remember Kyoto as the test destination."
-                        .into(),
+                    text: user_text.into(),
                 },
                 serea_storage::P7DevTurn {
                     turn_id: assistant_message_id,
                     role: serea_storage::P7DevTurnRole::Assistant,
                     class: serea_storage::P7DevTurnClass::Personal,
-                    text: "Synthetic fixture acknowledged Kyoto.".into(),
+                    text: assistant_text.into(),
                 },
             ],
         };
         self.queue_completed(&conversation)
     }
 
-    /// Process and retrieve the fixed Android integration fixture without accepting user text.
+    /// Process and retrieve one Android integration fixture by its queue identity.
     pub fn process_android_synthetic_fixture(
         &self,
         clock: &dyn Clock,

@@ -4,7 +4,7 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import uniffi.serea_android_bridge.BridgeException
 import uniffi.serea_android_bridge.syntheticMemoryProcessAndFindFixture
-import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChat
+import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChatText
 
 /**
  * One explicitly invoked synthetic fixture attempt, not a production worker or scheduler.
@@ -13,6 +13,7 @@ import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChat
  */
 internal class SyntheticMemoryOutboxWorker(
     private val database: SereaHistoryDatabase,
+    private val cipher: KeystoreAesGcm = KeystoreAesGcm("serea-history-v1"),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? {
@@ -31,18 +32,34 @@ internal class SyntheticMemoryOutboxWorker(
             if (live != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
             val messages = dao.messages(event.conversationId)
+            val user = messages.singleOrNull { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" && it.classification == "PUBLIC" }
             val valid = event.conversationId.startsWith("synthetic-chat-") &&
-                conversation != null && conversation.deletedAt == null &&
-                messages.any { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" } &&
+                conversation != null && conversation.deletedAt == null && user != null &&
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
                 val finished = clock()
                 if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, CompletedTurnOutcome.REJECT)
                 return@withTransaction null
             }
+            // Only the two literal synthetic fixtures may cross the native boundary.
+            // Never forward arbitrary decrypted Chat content through this development API.
+            var decryptionFailed = false
+            val userText = try {
+                val clear = cipher.decrypt(checkNotNull(user).encryptedBody, "message:${user.id}".toByteArray(Charsets.UTF_8))
+                try { clear.toString(Charsets.UTF_8) } finally { clear.fill(0) }
+            } catch (_: HistoryUnavailableException) {
+                decryptionFailed = true
+                null
+            }
+            if (userText != "Synthetic preference: Kyoto" && userText != "Synthetic preference: Lisbon") {
+                val finished = clock()
+                val outcome = if (decryptionFailed) CompletedTurnOutcome.RETRY else CompletedTurnOutcome.REJECT
+                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, outcome)
+                return@withTransaction null
+            }
             var permanentlyRejected = false
             val result = try {
-                val expected = syntheticMemoryQueueCompletedChat(handle, event.conversationId, event.userMessageId, event.assistantMessageId)
+                val expected = syntheticMemoryQueueCompletedChatText(handle, event.conversationId, event.userMessageId, event.assistantMessageId, userText)
                 val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
                 retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
             } catch (cancelled: CancellationException) {

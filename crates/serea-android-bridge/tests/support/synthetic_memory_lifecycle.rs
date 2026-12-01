@@ -22,6 +22,27 @@ fn memory_operation_holds_owner_lock_until_completion() {
         Ok(())
     })
     .unwrap();
+    let request = synthetic_memory_queue_completed_chat_text(
+        handle,
+        "synthetic-chat-text".into(),
+        "aa".into(),
+        "bb".into(),
+        "Synthetic preference: Lisbon".into(),
+    )
+    .unwrap();
+    let result = synthetic_memory_process_and_find_fixture(handle, request.clone()).unwrap();
+    assert_eq!(result.split('|').next(), Some(request.as_str()));
+    assert!(result.contains("Lisbon"));
+    assert!(matches!(
+        synthetic_memory_queue_completed_chat_text(
+            handle,
+            "synthetic-chat-text".into(),
+            "aa".into(),
+            "bb".into(),
+            "unapproved data".into()
+        ),
+        Err(BridgeError::InvalidSyntheticInput)
+    ));
     synthetic_memory_delete_conversation(handle, "synthetic-chat-deleted".into()).unwrap();
     assert!(matches!(
         synthetic_memory_queue_completed_chat(

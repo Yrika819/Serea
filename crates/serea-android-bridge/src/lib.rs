@@ -240,6 +240,32 @@ pub fn synthetic_memory_queue_completed_chat(
     })
 }
 
+/// Test-only content-derived extraction. Only two hardcoded synthetic user turns are accepted.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_queue_completed_chat_text(
+    handle: u64,
+    conversation_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+    user_text: String,
+) -> Result<String, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .queue_android_synthetic_text_fixture(
+                conversation_id,
+                user_message_id,
+                assistant_message_id,
+                user_text,
+            )
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
+                std::io::ErrorKind::PermissionDenied => BridgeError::SyntheticConversationDeleted,
+                _ => BridgeError::StorageUnavailable,
+            })
+    })
+}
+
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_process_and_find_fixture(

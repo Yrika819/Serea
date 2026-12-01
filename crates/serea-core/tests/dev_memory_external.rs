@@ -511,6 +511,50 @@ fn android_fixture_results_follow_request_provenance_across_existing_and_pending
 }
 
 #[test]
+fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_other_data() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = adapter
+        .queue_android_synthetic_text_fixture(
+            "synthetic-chat-a".into(),
+            "a1".into(),
+            "a2".into(),
+            "Synthetic preference: Kyoto".into(),
+        )
+        .unwrap();
+    let second = adapter
+        .queue_android_synthetic_text_fixture(
+            "synthetic-chat-b".into(),
+            "b1".into(),
+            "b2".into(),
+            "Synthetic preference: Lisbon".into(),
+        )
+        .unwrap();
+    let second_memory = adapter
+        .process_android_synthetic_fixture_for(&second, &clock)
+        .unwrap()
+        .unwrap();
+    let first_memory = adapter
+        .process_android_synthetic_fixture_for(&first, &clock)
+        .unwrap()
+        .unwrap();
+    assert!(first_memory.2.contains("Kyoto"));
+    assert!(second_memory.2.contains("Lisbon"));
+    assert_ne!(first_memory.1, second_memory.1);
+    let denied = adapter
+        .queue_android_synthetic_text_fixture(
+            "synthetic-chat-c".into(),
+            "c1".into(),
+            "c2".into(),
+            "personal or unapproved content".into(),
+        )
+        .unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn android_fixture_selects_only_requested_identity_even_when_order_is_reversed() {
     let scratch = Scratch::new();
     let clock = TestClock::at_epoch();

@@ -15,6 +15,62 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+// `File::try_lock` turns a contended platform lock into a bare WouldBlock.
+// Other tests spawn subprocesses; an inherited descriptor may briefly retain
+// the lock between fork and exec. Retry only that bare error, never a logical
+// queue-full error carrying its own message. The bound preserves failure for
+// sustained contention and does not change production locking behavior.
+fn retry_transient_queue_lock<T>(
+    mut action: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    for attempt in 0..=50 {
+        match action() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && error.get_ref().is_none()
+                    && error.raw_os_error().is_none()
+                    && attempt < 50 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the last attempt always returns")
+}
+
+#[test]
+fn transient_lock_retry_is_bounded_and_never_retries_queue_full() {
+    let mut calls = 0;
+    let result = retry_transient_queue_lock(|| {
+        calls += 1;
+        if calls < 3 {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(result.unwrap(), 7);
+    assert_eq!(calls, 3);
+    let mut full_calls = 0;
+    let result: std::io::Result<()> = retry_transient_queue_lock(|| {
+        full_calls += 1;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "synthetic queue full",
+        ))
+    });
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(full_calls, 1);
+    let mut lock_calls = 0;
+    let result: std::io::Result<()> = retry_transient_queue_lock(|| {
+        lock_calls += 1;
+        Err(std::io::ErrorKind::WouldBlock.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(lock_calls, 51);
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -404,11 +460,15 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
     );
 
     let recovered = reopened.reopen().unwrap();
-    let processed = recovered.process_pending(&clock).unwrap();
+    let processed = retry_transient_queue_lock(|| recovered.process_pending(&clock)).unwrap();
     assert_eq!(processed.len(), 1);
     assert_eq!(processed[0].extraction.as_ref().unwrap(), &1);
     assert_eq!(processed[0].extraction_request_id, request_id);
-    assert!(recovered.process_pending(&clock).unwrap().is_empty());
+    assert!(
+        retry_transient_queue_lock(|| recovered.process_pending(&clock))
+            .unwrap()
+            .is_empty()
+    );
 
     let found = recovered
         .retrieve(
@@ -816,19 +876,20 @@ fn full_android_fixture_queue_is_retryable_not_invalid_input() {
     let adapter =
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     for index in 0..64 {
-        adapter
-            .queue_android_synthetic_fixture(
+        retry_transient_queue_lock(|| {
+            adapter.queue_android_synthetic_fixture(
                 format!("synthetic-chat-{index}"),
                 format!("{index:02x}a"),
                 format!("{index:02x}b"),
             )
-            .unwrap_or_else(|error| {
-                panic!(
-                    "queue fill failed at index {index}: kind={:?} os={:?} detail={error}",
-                    error.kind(),
-                    error.raw_os_error()
-                )
-            });
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "queue fill failed at index {index}: kind={:?} os={:?} detail={error}",
+                error.kind(),
+                error.raw_os_error()
+            )
+        });
     }
     let error = adapter
         .queue_android_synthetic_fixture("synthetic-chat-overflow".into(), "a1".into(), "a2".into())

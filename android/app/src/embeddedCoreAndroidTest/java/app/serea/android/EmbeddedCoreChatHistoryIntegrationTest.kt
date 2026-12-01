@@ -125,14 +125,42 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    val retrieved = checkNotNull(SyntheticMemoryOutboxWorker(database).processOne(reopenedHandle, "synthetic-joined-lease", 100, 200))
+                    val secondExpected = syntheticMemoryQueueCompletedChat(reopenedHandle, "synthetic-chat-second", "b1", "b2")
+                    val retrieved = checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 100L }).processOne(reopenedHandle, "synthetic-joined-lease", 100L))
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     val requestId = processedRequestId
                     assertTrue(requestId.startsWith("core-p7-dev-"))
                     assertTrue(memoryBody.contains("Kyoto"))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
+                    outbox.createConversationWithFirstMessage(
+                        ConversationRow("synthetic-chat-second", "ciphertext", 1, 1, "fixture"),
+                        MessageRow("b1", "synthetic-chat-second", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+                    )
+                    outbox.completePendingTurn("b1", MessageRow("b2", "synthetic-chat-second", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    val times = ArrayDeque(listOf(300L, 401L))
+                    assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { times.removeFirst() }).processOne(reopenedHandle, "synthetic-expired", 100L))
+                    assertEquals("IN_FLIGHT", outbox.completedTurn("b1")!!.state)
+                    val retried = checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 402L }).processOne(reopenedHandle, "synthetic-retry", 100L))
+                    assertEquals(secondExpected, retried.substringBefore('|'))
+                    assertEquals("COMPLETED", outbox.completedTurn("b1")!!.state)
+                    outbox.createConversationWithFirstMessage(
+                        ConversationRow("synthetic-chat-third", "ciphertext", 1, 1, "fixture"),
+                        MessageRow("c1", "synthetic-chat-third", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+                    )
+                    outbox.completePendingTurn("c1", MessageRow("c2", "synthetic-chat-third", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    var calls = 0
+                    val cancelled = try {
+                        SyntheticMemoryOutboxWorker(database, clock = {
+                            if (calls++ == 0) 500L else throw kotlinx.coroutines.CancellationException("synthetic cancellation")
+                        }).processOne(reopenedHandle, "synthetic-cancelled", 100L)
+                        false
+                    } catch (_: kotlinx.coroutines.CancellationException) { true }
+                    assertTrue(cancelled)
+                    assertEquals("PENDING", outbox.completedTurn("c1")!!.state)
+                    assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 501L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
+                    assertEquals("COMPLETED", outbox.completedTurn("c1")!!.state)
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
-                    assertEquals(null, SyntheticMemoryOutboxWorker(database).processOne(reopenedHandle, "synthetic-rejected-lease", 102, 200))
+                    assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
                     val replayRequestId = syntheticMemoryQueueCompletedChat(

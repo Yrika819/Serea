@@ -1,6 +1,8 @@
 package app.serea.android
 
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import uniffi.serea_android_bridge.BridgeException
 import uniffi.serea_android_bridge.syntheticMemoryProcessAndFindFixture
 import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChat
 
@@ -9,11 +11,17 @@ import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChat
  * The Room transaction serializes history deletion with the active JNI call in this
  * process, but does not make Room and Rust storage crash-atomic. Do not enable for real data.
  */
-internal class SyntheticMemoryOutboxWorker(private val database: SereaHistoryDatabase) {
-    suspend fun processOne(handle: ULong, token: String, now: Long, leaseUntil: Long): String? =
+internal class SyntheticMemoryOutboxWorker(
+    private val database: SereaHistoryDatabase,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? =
         database.withTransaction {
+            require(leaseDurationMs > 0)
+            val started = clock()
+            require(started >= 0 && started <= Long.MAX_VALUE - leaseDurationMs)
             val dao = database.historyDao()
-            val event = dao.claimCompletedTurn(token, now, leaseUntil) ?: return@withTransaction null
+            val event = dao.claimCompletedTurn(token, started, started + leaseDurationMs) ?: return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
             val messages = dao.messages(event.conversationId)
             val valid = event.conversationId.startsWith("synthetic-chat-") &&
@@ -21,21 +29,25 @@ internal class SyntheticMemoryOutboxWorker(private val database: SereaHistoryDat
                 messages.any { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" } &&
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
-                check(dao.finishCompletedTurn(event.userMessageId, token, now, CompletedTurnOutcome.REJECT))
+                val finished = clock()
+                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, finished, CompletedTurnOutcome.REJECT)
                 return@withTransaction null
             }
-            try {
+            val result = try {
                 val expected = syntheticMemoryQueueCompletedChat(handle, event.conversationId, event.userMessageId, event.assistantMessageId)
-                val result = syntheticMemoryProcessAndFindFixture(handle)
-                if (result.substringBefore('|') != expected || result.count { it == '|' } < 2) {
-                    check(dao.finishCompletedTurn(event.userMessageId, token, now, CompletedTurnOutcome.RETRY))
-                    return@withTransaction null
-                }
-                check(dao.finishCompletedTurn(event.userMessageId, token, now, CompletedTurnOutcome.SUCCESS))
-                result
-            } catch (failure: Exception) {
-                check(dao.finishCompletedTurn(event.userMessageId, token, now, CompletedTurnOutcome.RETRY))
+                val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
+                retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: BridgeException) {
+                // The bridge currently conflates transient and permanent native errors.
+                // Retry is bounded; only validated missing history is rejected above.
                 null
             }
+            val finished = clock()
+            if (finished < started) return@withTransaction null
+            val outcome = if (result == null) CompletedTurnOutcome.RETRY else CompletedTurnOutcome.SUCCESS
+            if (!dao.finishCompletedTurn(event.userMessageId, token, finished, outcome)) return@withTransaction null
+            result
         }
 }

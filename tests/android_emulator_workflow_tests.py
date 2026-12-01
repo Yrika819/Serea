@@ -2125,6 +2125,22 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         self.assertNotIn("listFiles().isNullOrEmpty()", runner)
         self.assertLess(seed.index("preferences.all.isEmpty()"), seed.index("repository.list()"))
 
+    def test_synthetic_outbox_recovery_runs_across_isolated_process_death(self) -> None:
+        receiver = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text(encoding="utf-8")
+        harness = (ROOT / "tools/run_android_process_death_harness.sh").read_text(encoding="utf-8")
+        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox', receiver)
+        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) verifySyntheticOutbox', receiver)
+        prepare = receiver.split('private suspend fun prepareSyntheticOutbox(', 1)[1].split('private suspend fun verifySyntheticOutbox(', 1)[0]
+        verify = receiver.split('private suspend fun verifySyntheticOutbox(', 1)[1].split('private suspend fun prepareTasks(', 1)[0]
+        self.assertIn('recordSyntheticCompletions = true', prepare)
+        self.assertIn('claimCompletedTurn', prepare)
+        self.assertIn('completedTurn', verify)
+        self.assertIn('claimCompletedTurn', verify)
+        self.assertIn('first.attempts == 1', verify)
+        self.assertIn('retry.attempts == 2', verify)
+        self.assertLess(harness.index('phase prepare'), harness.index('adb shell am force-stop "$package"'))
+        self.assertLess(harness.index('adb shell am force-stop "$package"'), harness.index('phase verify'))
+
     def test_lifecycle_summary_keeps_last_started_and_finished_tests_distinct(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "logcat.txt"

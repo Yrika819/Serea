@@ -418,6 +418,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         UsageRepository(database.usageDao()) { base }.reserve("process-death-usage-$token", 30)
         // A database read completes before the external force-stop boundary.
         check(repository.get("process-death-complete")?.messages?.size == 2)
+        if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox(context, token, base)
     }
 
     private suspend fun verify(context: Context, repository: ConversationRepository, token: String) {
@@ -438,8 +439,48 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val usage = UsageRepository(SereaHistoryDatabase.open(context).usageDao())
         check(usage.snapshot().uncertainRequests >= 1)
         check(SereaHistoryDatabase.open(context).usageDao().reservation("process-death-usage-$token")?.state == "OUTCOME_UNKNOWN")
+        if (context.packageName == ISOLATED_PACKAGE) verifySyntheticOutbox(context, token)
     }
 
+    private fun syntheticOutboxIds(token: String): Triple<String, String, String> {
+        val suffix = java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8)).toString()
+        return Triple("synthetic-chat-process-$suffix", "process-outbox-user-$suffix", "process-outbox-assistant-$suffix")
+    }
+
+    private suspend fun prepareSyntheticOutbox(context: Context, token: String, base: Long) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val (conversationId, userId, assistantId) = syntheticOutboxIds(token)
+        val database = SereaHistoryDatabase.open(context)
+        val dao = database.historyDao()
+        check(dao.conversation(conversationId) == null && dao.completedTurn(userId) == null)
+        val history = ConversationRepository(dao, KeystoreAesGcm("serea-history-v1"), recordSyntheticCompletions = true)
+        history.createWithFirstMessage(conversationId, "Synthetic outbox process death", StoredMessage(
+            userId, conversationId, MessageRole.USER, "Synthetic process-death prompt", DataClassification.PUBLIC,
+            base + 40, "PENDING", DataOrigin.USER_AUTHORED,
+        ))
+        history.completeTurn(userId, StoredMessage(
+            assistantId, conversationId, MessageRole.ASSISTANT, "Synthetic process-death answer", DataClassification.PUBLIC,
+            base + 41, "COMPLETED", DataOrigin.MODEL_OUTPUT,
+        ))
+        val first = checkNotNull(dao.claimCompletedTurn("synthetic-process-lease", 10L, 20L))
+        check(first.userMessageId == userId && first.assistantMessageId == assistantId && first.attempts == 1)
+    }
+
+    private suspend fun verifySyntheticOutbox(context: Context, token: String) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val (conversationId, userId, assistantId) = syntheticOutboxIds(token)
+        val database = SereaHistoryDatabase.open(context)
+        val dao = database.historyDao()
+        val first = checkNotNull(dao.completedTurn(userId))
+        check(first.conversationId == conversationId && first.assistantMessageId == assistantId)
+        check(first.state == "IN_FLIGHT" && first.attempts == 1)
+        val history = ConversationRepository(dao, KeystoreAesGcm("serea-history-v1"))
+        check(checkNotNull(history.get(conversationId)).messages.map { it.id } == listOf(userId, assistantId))
+        val retry = checkNotNull(dao.claimCompletedTurn("synthetic-process-lease-retry", 20L, 30L))
+        check(retry.userMessageId == userId && retry.attempts == 2)
+        check(!dao.finishCompletedTurn(userId, "synthetic-process-lease", first.attempts, 21L, CompletedTurnOutcome.SUCCESS))
+        check(dao.finishCompletedTurn(userId, "synthetic-process-lease-retry", retry.attempts, 21L, CompletedTurnOutcome.SUCCESS))
+    }
 
     private suspend fun prepareTasks(context: Context) {
         val database = tasksDatabase(context)

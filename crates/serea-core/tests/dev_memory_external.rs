@@ -70,6 +70,83 @@ fn conversation() -> P7DevCompletedConversation {
 }
 
 #[test]
+fn synthetic_process_exit_after_save_before_queue_ack_recovers_without_duplicate() {
+    const CHILD: &str = "SEREA_SYNTHETIC_QUEUE_CRASH_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let adapter = DevMemoryAdapter::open(
+            path.join("memory.sqlite"),
+            path.join("forget.ledger"),
+            path.join("checkpoint"),
+        )
+        .unwrap();
+        let turn = conversation();
+        adapter.queue_completed(&turn).unwrap();
+        assert_eq!(
+            adapter
+                .on_chat_result(Ok::<_, ()>(()), &turn, &TestClock::at_epoch())
+                .unwrap()
+                .extraction
+                .unwrap(),
+            1
+        );
+        // Simulate process loss after the Rust save, before queued work is acknowledged.
+        std::process::exit(73);
+    }
+    let scratch = Scratch::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("synthetic_process_exit_after_save_before_queue_ack_recovers_without_duplicate")
+        .arg("--nocapture")
+        .env(CHILD, &scratch.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let clock = TestClock::at_epoch();
+    let recovered = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    let replay = recovered.process_pending(&clock).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(replay[0].extraction.is_ok());
+    assert!(recovered.process_pending(&clock).unwrap().is_empty());
+    let found = recovered
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(found.entries.len(), 1);
+    let memory_id = found.entries[0].record.memory_id.clone();
+    assert_eq!(
+        recovered
+            .forget("synthetic-crash-forget", &memory_id)
+            .unwrap(),
+        P7DevForgetStatus::Completed
+    );
+    recovered.queue_completed(&conversation()).unwrap();
+    recovered.process_pending(&clock).unwrap();
+    let reopened = recovered.reopen().unwrap();
+    assert!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
 fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
     let scratch = Scratch::new();
     let clock = TestClock::at_epoch();

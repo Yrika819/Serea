@@ -117,6 +117,9 @@ data class MessageRow(
     @ColumnInfo(defaultValue = "'UNKNOWN'") val origin: String = "UNKNOWN",
     /** Ciphertext containing the immutable message source lineage; UNKNOWN marks pre-lineage rows. */
     @ColumnInfo(defaultValue = "'UNKNOWN'") val encryptedSourceLineage: String = LEGACY_SOURCE_LINEAGE,
+    // Synthetic-only durable overflow identity, written atomically with completed Chat.
+    val syntheticMemoryAssistantId: String? = null,
+    val syntheticMemoryState: String? = null,
 )
 
 // Disabled unless an explicit synthetic test composition opts in. No message content is copied.
@@ -174,6 +177,24 @@ interface HistoryDao {
     }
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertCompletedTurn(row: CompletedTurnOutboxRow)
+    @Query("SELECT COUNT(*) FROM completed_turn_outbox WHERE state IN ('PENDING', 'IN_FLIGHT')")
+    suspend fun activeSyntheticOutboxCount(): Int
+    @Query("UPDATE messages SET syntheticMemoryAssistantId = :assistantId, syntheticMemoryState = 'PENDING' WHERE id = :userId AND conversationId = :conversationId AND role = 'USER' AND status = 'COMPLETED' AND syntheticMemoryAssistantId IS NULL")
+    suspend fun markSyntheticMemoryPending(userId: String, conversationId: String, assistantId: String): Int
+    @Query("UPDATE messages SET syntheticMemoryState = :state WHERE id = :userId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemoryState = 'PENDING'")
+    suspend fun finishSyntheticMemoryMarker(userId: String, assistantId: String, state: String): Int
+    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED' WHERE syntheticMemoryState = 'PENDING' AND id IN (SELECT userMessageId FROM completed_turn_outbox WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)))")
+    suspend fun rejectExhaustedSyntheticMarkers(now: Long)
+    @Query("SELECT m.id AS userMessageId, m.conversationId AS conversationId, m.syntheticMemoryAssistantId AS assistantMessageId, 'PENDING' AS state, 0 AS attempts, 0 AS nextAttemptAtMs, NULL AS leaseToken, NULL AS leaseUntilMs FROM messages m JOIN conversations c ON c.id = m.conversationId WHERE m.role = 'USER' AND m.status = 'COMPLETED' AND m.syntheticMemoryState = 'PENDING' AND m.syntheticMemoryAssistantId IS NOT NULL AND c.deletedAt IS NULL AND NOT EXISTS (SELECT 1 FROM completed_turn_outbox o WHERE o.userMessageId = m.id) ORDER BY m.createdAt, m.id LIMIT :limit")
+    suspend fun deferredSyntheticCompletions(limit: Int): List<CompletedTurnOutboxRow>
+    @Transaction
+    suspend fun refillSyntheticOutbox(): Int {
+        val slots = (64 - activeSyntheticOutboxCount()).coerceAtLeast(0)
+        if (slots == 0) return 0
+        val deferred = deferredSyntheticCompletions(slots)
+        deferred.forEach { insertCompletedTurn(it) }
+        return deferred.size
+    }
     @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' ORDER BY userMessageId LIMIT 64")
     suspend fun pendingCompletedTurns(): List<CompletedTurnOutboxRow>
     @Query("UPDATE completed_turn_outbox SET state = 'REJECTED', leaseToken = NULL, leaseUntilMs = NULL WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
@@ -185,7 +206,9 @@ interface HistoryDao {
     @Transaction
     suspend fun claimCompletedTurn(token: String, now: Long, until: Long): CompletedTurnOutboxRow? {
         require(token.isNotBlank() && until > now)
+        rejectExhaustedSyntheticMarkers(now)
         rejectExhaustedCompletedTurns(now)
+        refillSyntheticOutbox()
         val next = nextClaimableCompletedTurn(now) ?: return null
         if (claimCompletedTurnRow(next.userMessageId, token, now, until) != 1) return null
         return next.copy(state = "IN_FLIGHT", attempts = next.attempts + 1, leaseToken = token, leaseUntilMs = until)
@@ -205,7 +228,9 @@ interface HistoryDao {
         }
         val delay = if (retry) 1_000L shl (row.attempts - 1).coerceIn(0, 4) else 0L
         val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
-        return finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
+        val updated = finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
+        if (updated && state != "PENDING") finishSyntheticMemoryMarker(id, row.assistantMessageId, state)
+        return updated
     }
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertSyntheticDeletion(row: SyntheticMemoryDeletionRow): Long
@@ -245,7 +270,11 @@ interface HistoryDao {
         }
         putConversation(conversation.copy(updatedAt = maxOf(conversation.updatedAt, assistant.createdAt)))
         if (recordCompletion) {
-            insertCompletedTurn(CompletedTurnOutboxRow(userMessageId, assistant.conversationId, assistant.id))
+            check(completedTurn(userMessageId) == null) { "Synthetic completion already exists" }
+            check(markSyntheticMemoryPending(userMessageId, assistant.conversationId, assistant.id) == 1) {
+                "Synthetic completion identity unavailable"
+            }
+            refillSyntheticOutbox()
         }
     }
     @Query("UPDATE conversations SET deletedAt = :at, updatedAt = :at WHERE id = :id") suspend fun deleteConversation(id: String, at: Long)
@@ -299,6 +328,8 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         }
         internal val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryAssistantId TEXT")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryState TEXT")
                 database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(userMessageId))")
                 database.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_deletions (conversationId TEXT NOT NULL, requestedAt INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversationId))")
             }

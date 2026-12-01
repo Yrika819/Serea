@@ -101,6 +101,40 @@ class CompletedTurnOutboxTest {
             }.isFailure)
             assertEquals(null, db.historyDao().conversation("synthetic-chat-delete"))
             assertTrue(runCatching { db.historyDao().beginSyntheticDeletion("not-synthetic", 42) }.isFailure)
+            val capacity = db.historyDao()
+            repeat(66) { index ->
+                val suffix = index.toString().padStart(3, '0')
+                val conversationId = "synthetic-chat-capacity-$suffix"
+                val userId = "capacity-user-$suffix"
+                capacity.createConversationWithFirstMessage(
+                    ConversationRow(conversationId, "ciphertext", 50L + index, 50L + index, "fixture"),
+                    MessageRow(userId, conversationId, "USER", "ciphertext", "PUBLIC", 100L + index, "PENDING"),
+                )
+                capacity.completePendingTurn(userId, MessageRow("capacity-assistant-$suffix", conversationId, "ASSISTANT", "ciphertext", "PUBLIC", 200L + index, "COMPLETED"), recordCompletion = true)
+            }
+            assertEquals(64, capacity.activeSyntheticOutboxCount())
+            assertEquals("COMPLETED", capacity.messageStatus("capacity-user-064", "synthetic-chat-capacity-064"))
+            assertEquals("capacity-assistant-064", capacity.messages("synthetic-chat-capacity-064").single { it.id == "capacity-user-064" }.syntheticMemoryAssistantId)
+            assertEquals(null, capacity.completedTurn("capacity-user-064"))
+            capacity.deleteConversationAndMessages("synthetic-chat-capacity-065", 999L)
+            db.close()
+            db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
+            val afterRestart = db.historyDao()
+            val claimed = checkNotNull(afterRestart.claimCompletedTurn("capacity-lease", 40_000L, 41_000L))
+            assertTrue(afterRestart.finishCompletedTurn(claimed.userMessageId, "capacity-lease", claimed.attempts, 40_001L, CompletedTurnOutcome.SUCCESS))
+            assertEquals(1, afterRestart.refillSyntheticOutbox())
+            assertEquals(64, afterRestart.activeSyntheticOutboxCount())
+            assertEquals("capacity-assistant-064", checkNotNull(afterRestart.completedTurn("capacity-user-064")).assistantMessageId)
+            assertEquals(null, afterRestart.completedTurn("capacity-user-065"))
+            repeat(5) { attempt ->
+                val now = 50_000L + attempt * 10L
+                val expired = checkNotNull(afterRestart.claimCompletedTurn("capacity-expiry-$attempt", now, now + 5L))
+                assertEquals("capacity-user-001", expired.userMessageId)
+                assertEquals(attempt + 1, expired.attempts)
+            }
+            assertEquals("capacity-user-002", checkNotNull(afterRestart.claimCompletedTurn("capacity-next", 50_050L, 50_060L)).userMessageId)
+            assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("capacity-user-001")).state)
+            assertEquals("REJECTED", afterRestart.messages("synthetic-chat-capacity-001").single { it.id == "capacity-user-001" }.syntheticMemoryState)
         } finally {
             db.close()
             context.deleteDatabase(name)

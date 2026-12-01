@@ -137,7 +137,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         MessageRow("b1", "synthetic-chat-second", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("b1", MessageRow("b2", "synthetic-chat-second", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
-                    val times = ArrayDeque(listOf(300L, 401L))
+                    val times = ArrayDeque(listOf(300L, 300L, 401L))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { times.removeFirst() }).processOne(reopenedHandle, "synthetic-expired", 100L))
                     assertEquals("IN_FLIGHT", outbox.completedTurn("b1")!!.state)
                     val retried = checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 402L }).processOne(reopenedHandle, "synthetic-retry", 100L))
@@ -151,13 +151,14 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     var calls = 0
                     val cancelled = try {
                         SyntheticMemoryOutboxWorker(database, clock = {
-                            if (calls++ == 0) 500L else throw kotlinx.coroutines.CancellationException("synthetic cancellation")
+                            if (calls++ < 2) 500L else throw kotlinx.coroutines.CancellationException("synthetic cancellation")
                         }).processOne(reopenedHandle, "synthetic-cancelled", 100L)
                         false
                     } catch (_: kotlinx.coroutines.CancellationException) { true }
                     assertTrue(cancelled)
-                    assertEquals("PENDING", outbox.completedTurn("c1")!!.state)
-                    assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 501L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
+                    assertEquals("IN_FLIGHT", outbox.completedTurn("c1")!!.state)
+                    assertEquals(1, outbox.completedTurn("c1")!!.attempts)
+                    assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, clock = { 601L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
                     assertEquals("COMPLETED", outbox.completedTurn("c1")!!.state)
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))

@@ -15,13 +15,19 @@ internal class SyntheticMemoryOutboxWorker(
     private val database: SereaHistoryDatabase,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? =
-        database.withTransaction {
-            require(leaseDurationMs > 0)
-            val started = clock()
-            require(started >= 0 && started <= Long.MAX_VALUE - leaseDurationMs)
-            val dao = database.historyDao()
-            val event = dao.claimCompletedTurn(token, started, started + leaseDurationMs) ?: return@withTransaction null
+    suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? {
+        require(leaseDurationMs > 0)
+        val started = clock()
+        require(started >= 0 && started <= Long.MAX_VALUE - leaseDurationMs)
+        val expires = started + leaseDurationMs
+        val dao = database.historyDao()
+        // Commit the claim before work, so cancellation cannot roll back its attempt count.
+        val event = dao.claimCompletedTurn(token, started, expires) ?: return null
+        return database.withTransaction {
+            val current = clock()
+            if (current < started || current >= expires) return@withTransaction null
+            val live = dao.completedTurn(event.userMessageId)
+            if (live != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
             val messages = dao.messages(event.conversationId)
             val valid = event.conversationId.startsWith("synthetic-chat-") &&
@@ -57,4 +63,5 @@ internal class SyntheticMemoryOutboxWorker(
             if (!dao.finishCompletedTurn(event.userMessageId, token, finished, outcome)) return@withTransaction null
             result
         }
+    }
 }

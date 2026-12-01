@@ -211,7 +211,8 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val raceWorker = SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 900L }, afterNative = {
                         val deletionJob = CoroutineScope(Dispatchers.IO).async {
                             val raceDeletion = SyntheticMemoryDeletionCoordinator(database)
-                            raceDeletion.begin("synthetic-chat-race", 901L)
+                            ConversationRepository(outbox, KeystoreAesGcm(alias), recordSyntheticCompletions = true)
+                                .delete("synthetic-chat-race", 901L)
                             raceDeletion.recoverOne(reopenedHandle)
                         }
                         try {

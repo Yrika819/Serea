@@ -157,6 +157,13 @@ interface HistoryDao {
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
     @Query("SELECT * FROM messages WHERE id = :id") suspend fun message(id: String): MessageRow?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putConversation(row: ConversationRow)
+    @Transaction
+    suspend fun createConversation(row: ConversationRow) {
+        if (row.id.startsWith("synthetic-chat-")) {
+            check(!syntheticDeletionExists(row.id)) { "Synthetic conversation is deleted" }
+        }
+        putConversation(row)
+    }
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putMessage(row: MessageRow)
     @Query("UPDATE messages SET status = :status WHERE id = :messageId AND conversationId = :conversationId AND status = 'PENDING'")
     suspend fun transitionPendingMessage(messageId: String, conversationId: String, status: String): Int
@@ -316,6 +323,20 @@ interface HistoryDao {
         deleteAllMessages()
         deleteAllConversations()
     }
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE conversationId = :id AND syntheticMemoryAssistantId IS NOT NULL UNION ALL SELECT 1 FROM completed_turn_outbox WHERE conversationId = :id)")
+    suspend fun hasSyntheticMemoryWork(id: String): Boolean
+    @Transaction suspend fun deleteHistoryWithSyntheticFence(id: String, at: Long, syntheticOptIn: Boolean) {
+        if (id.startsWith("synthetic-chat-") && (syntheticOptIn || hasSyntheticMemoryWork(id))) {
+            beginSyntheticDeletion(id, at)
+        } else {
+            deleteConversationAndMessages(id, at)
+        }
+    }
+    @Transaction suspend fun deleteAllHistoryWithSyntheticFences(at: Long, syntheticOptIn: Boolean) {
+        conversations().filter { it.id.startsWith("synthetic-chat-") }
+            .forEach { if (syntheticOptIn || hasSyntheticMemoryWork(it.id)) beginSyntheticDeletion(it.id, at) }
+        deleteAllHistory()
+    }
 }
 
 @Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, SyntheticMemoryDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 6, exportSchema = true)
@@ -396,7 +417,7 @@ internal class ConversationRepository(
     private val recordSyntheticCompletions: Boolean = false,
 ) : ConversationHistoryPort {
     suspend fun create(id: String, title: String, modelId: String = "demo-local", now: Long = System.currentTimeMillis()) {
-        dao.putConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
+        dao.createConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
     }
     override suspend fun list(): List<StoredConversation> = dao.conversations().map { load(it) }
     override suspend fun get(id: String): StoredConversation? = dao.conversation(id)?.let { load(it) }
@@ -431,9 +452,11 @@ internal class ConversationRepository(
         return updated == 1 || dao.messageStatus(messageId, conversationId) == status
     }
     override suspend fun delete(id: String, now: Long) {
-        dao.deleteConversationAndMessages(id, now)
+        dao.deleteHistoryWithSyntheticFence(id, now, recordSyntheticCompletions)
     }
-    override suspend fun deleteAll() { dao.deleteAllHistory() }
+    override suspend fun deleteAll() {
+        dao.deleteAllHistoryWithSyntheticFences(System.currentTimeMillis(), recordSyntheticCompletions)
+    }
     private suspend fun load(row: ConversationRow): StoredConversation = StoredConversation(
         row.id, decrypt(row.encryptedTitle, "conversation:${row.id}:title"), row.createdAt, row.updatedAt, row.modelId,
         dao.messages(row.id).map { message ->

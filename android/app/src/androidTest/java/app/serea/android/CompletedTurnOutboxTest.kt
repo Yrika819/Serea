@@ -165,6 +165,33 @@ class CompletedTurnOutboxTest {
             assertEquals(null, afterRestart.claimCompletedTurn("corrupt-lease", 90_000L, 90_100L))
             assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("corrupt-user")).state)
             assertEquals("PENDING", afterRestart.messages("synthetic-chat-corrupt").single { it.id == "corrupt-user" }.syntheticMemoryState)
+            val repository = ConversationRepository(afterRestart, KeystoreAesGcm("synthetic-repository-delete-${UUID.randomUUID()}"), recordSyntheticCompletions = true)
+            repository.create("synthetic-chat-repository-delete", "synthetic", now = 1)
+            repository.delete("synthetic-chat-repository-delete", now = 2)
+            assertTrue(afterRestart.syntheticDeletionExists("synthetic-chat-repository-delete"))
+            assertTrue(runCatching { repository.create("synthetic-chat-repository-delete", "synthetic", now = 3) }.isFailure)
+            repository.create("synthetic-chat-repository-all-1", "synthetic", now = 4)
+            repository.create("synthetic-chat-repository-all-2", "synthetic", now = 5)
+            repository.deleteAll()
+            assertTrue(afterRestart.syntheticDeletionExists("synthetic-chat-repository-all-1"))
+            assertTrue(afterRestart.syntheticDeletionExists("synthetic-chat-repository-all-2"))
+            assertTrue(afterRestart.conversations().isEmpty())
+            afterRestart.createConversationWithFirstMessage(
+                ConversationRow("synthetic-chat-restart-delete", "ciphertext", 1, 1, "fixture"),
+                MessageRow("restart-user", "synthetic-chat-restart-delete", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            afterRestart.completePendingTurn("restart-user", MessageRow("restart-assistant", "synthetic-chat-restart-delete", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+            val defaultRepository = ConversationRepository(afterRestart, KeystoreAesGcm("synthetic-repository-restart-${UUID.randomUUID()}"))
+            defaultRepository.delete("synthetic-chat-restart-delete", now = 4)
+            assertTrue(afterRestart.syntheticDeletionExists("synthetic-chat-restart-delete"))
+            afterRestart.createConversationWithFirstMessage(
+                ConversationRow("synthetic-chat-restart-all", "ciphertext", 5, 5, "fixture"),
+                MessageRow("restart-all-user", "synthetic-chat-restart-all", "USER", "ciphertext", "PUBLIC", 6, "PENDING"),
+            )
+            afterRestart.completePendingTurn("restart-all-user", MessageRow("restart-all-assistant", "synthetic-chat-restart-all", "ASSISTANT", "ciphertext", "PUBLIC", 7, "COMPLETED"), recordCompletion = true)
+            defaultRepository.deleteAll()
+            assertTrue(afterRestart.syntheticDeletionExists("synthetic-chat-restart-all"))
+            assertTrue(afterRestart.conversations().isEmpty())
         } finally {
             db.close()
             context.deleteDatabase(name)

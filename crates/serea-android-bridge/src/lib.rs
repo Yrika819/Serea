@@ -236,10 +236,13 @@ pub fn synthetic_memory_queue_completed_chat(
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
-pub fn synthetic_memory_process_and_find_fixture(handle: u64) -> Result<String, BridgeError> {
+pub fn synthetic_memory_process_and_find_fixture(
+    handle: u64,
+    request_id: String,
+) -> Result<String, BridgeError> {
     with_development_memory_adapter(handle, |adapter| {
         Ok(adapter
-            .process_android_synthetic_fixture(&WallClock)
+            .process_android_synthetic_fixture_for(&request_id, &WallClock)
             .map_err(|_| BridgeError::StorageUnavailable)?
             .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
             .unwrap_or_default())

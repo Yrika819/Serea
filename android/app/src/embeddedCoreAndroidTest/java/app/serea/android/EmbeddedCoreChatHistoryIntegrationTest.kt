@@ -138,7 +138,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    val retrieved = syntheticMemoryProcessAndFindFixture(reopenedHandle)
+                    val retrieved = syntheticMemoryProcessAndFindFixture(reopenedHandle, requestId)
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     assertEquals(requestId, processedRequestId)
                     assertTrue(memoryBody.contains("Kyoto"))
@@ -147,7 +147,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,
                     )
                     assertEquals(requestId, replayRequestId)
-                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle).isEmpty())
+                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle, requestId).isEmpty())
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

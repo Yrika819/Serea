@@ -27,7 +27,7 @@ fn memory_operation_holds_owner_lock_until_completion() {
         Err(BridgeError::InvalidHandle)
     ));
     assert!(matches!(
-        synthetic_memory_process_and_find_fixture(handle),
+        synthetic_memory_process_and_find_fixture(handle, "synthetic-request".into()),
         Err(BridgeError::InvalidHandle)
     ));
     assert!(matches!(
@@ -35,7 +35,7 @@ fn memory_operation_holds_owner_lock_until_completion() {
         Err(BridgeError::InvalidHandle)
     ));
     assert!(
-        synthetic_memory_process_and_find_fixture(replacement)
+        synthetic_memory_process_and_find_fixture(replacement, "synthetic-request".into())
             .unwrap()
             .is_empty()
     );

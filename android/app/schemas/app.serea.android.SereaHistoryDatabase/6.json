@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 6,
-    "identityHash": "c70e069db9e067306c9492134ad2c93a",
+    "identityHash": "f920ceb575b2a6bca265e4545c976f81",
     "entities": [
       {
         "tableName": "conversations",
@@ -53,7 +53,7 @@
       },
       {
         "tableName": "messages",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `role` TEXT NOT NULL, `encryptedBody` TEXT NOT NULL, `classification` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `status` TEXT NOT NULL, `inputTokens` INTEGER, `outputTokens` INTEGER, `origin` TEXT NOT NULL DEFAULT 'UNKNOWN', `encryptedSourceLineage` TEXT NOT NULL DEFAULT 'UNKNOWN', `syntheticMemoryAssistantId` TEXT, `syntheticMemoryState` TEXT, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `role` TEXT NOT NULL, `encryptedBody` TEXT NOT NULL, `classification` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `status` TEXT NOT NULL, `inputTokens` INTEGER, `outputTokens` INTEGER, `origin` TEXT NOT NULL DEFAULT 'UNKNOWN', `encryptedSourceLineage` TEXT NOT NULL DEFAULT 'UNKNOWN', `syntheticMemoryAssistantId` TEXT, `syntheticMemoryState` TEXT, `syntheticMemoryAttempts` INTEGER, `syntheticMemoryNextAttemptAtMs` INTEGER, PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -130,6 +130,16 @@
             "fieldPath": "syntheticMemoryState",
             "columnName": "syntheticMemoryState",
             "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "syntheticMemoryAttempts",
+            "columnName": "syntheticMemoryAttempts",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "syntheticMemoryNextAttemptAtMs",
+            "columnName": "syntheticMemoryNextAttemptAtMs",
+            "affinity": "INTEGER"
           }
         ],
         "primaryKey": {
@@ -543,7 +553,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'c70e069db9e067306c9492134ad2c93a')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f920ceb575b2a6bca265e4545c976f81')"
     ]
   }
 }

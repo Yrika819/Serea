@@ -120,6 +120,8 @@ data class MessageRow(
     // Synthetic-only durable overflow identity, written atomically with completed Chat.
     val syntheticMemoryAssistantId: String? = null,
     val syntheticMemoryState: String? = null,
+    val syntheticMemoryAttempts: Int? = null,
+    val syntheticMemoryNextAttemptAtMs: Long? = null,
 )
 
 // Disabled unless an explicit synthetic test composition opts in. No message content is copied.
@@ -152,6 +154,7 @@ interface HistoryDao {
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
+    @Query("SELECT * FROM messages WHERE id = :id") suspend fun message(id: String): MessageRow?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putConversation(row: ConversationRow)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putMessage(row: MessageRow)
     @Query("UPDATE messages SET status = :status WHERE id = :messageId AND conversationId = :conversationId AND status = 'PENDING'")
@@ -162,13 +165,23 @@ interface HistoryDao {
     suspend fun putMessageIfConversationIsActive(row: MessageRow) {
         val conversation = conversation(row.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
-        putMessage(row)
+        val existing = message(row.id)
+        require(existing == null || existing.conversationId == row.conversationId) { "Message belongs to another conversation" }
+        // Upserting Chat content must not erase a pending or compacted synthetic receipt.
+        val preserved = if (existing?.syntheticMemoryAssistantId != null) row.copy(
+            syntheticMemoryAssistantId = existing.syntheticMemoryAssistantId,
+            syntheticMemoryState = existing.syntheticMemoryState,
+            syntheticMemoryAttempts = existing.syntheticMemoryAttempts,
+            syntheticMemoryNextAttemptAtMs = existing.syntheticMemoryNextAttemptAtMs,
+        ) else row
+        putMessage(preserved)
         putConversation(conversation.copy(updatedAt = maxOf(conversation.updatedAt, row.createdAt)))
     }
     @Transaction
     suspend fun createConversationWithFirstMessage(conversation: ConversationRow, message: MessageRow) {
         require(conversation.id == message.conversationId)
         require(message.role == MessageRole.USER.name && message.status == "PENDING")
+        check(message(message.id)?.syntheticMemoryAssistantId == null) { "Message identity already has a synthetic receipt" }
         if (conversation.id.startsWith("synthetic-chat-")) {
             check(!syntheticDeletionExists(conversation.id)) { "Synthetic conversation is deleted" }
         }
@@ -181,10 +194,16 @@ interface HistoryDao {
     suspend fun activeSyntheticOutboxCount(): Int
     @Query("UPDATE messages SET syntheticMemoryAssistantId = :assistantId, syntheticMemoryState = 'PENDING' WHERE id = :userId AND conversationId = :conversationId AND role = 'USER' AND status = 'COMPLETED' AND syntheticMemoryAssistantId IS NULL")
     suspend fun markSyntheticMemoryPending(userId: String, conversationId: String, assistantId: String): Int
-    @Query("UPDATE messages SET syntheticMemoryState = :state WHERE id = :userId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemoryState = 'PENDING'")
-    suspend fun finishSyntheticMemoryMarker(userId: String, assistantId: String, state: String): Int
-    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED' WHERE syntheticMemoryState = 'PENDING' AND id IN (SELECT userMessageId FROM completed_turn_outbox WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)))")
+    @Query("UPDATE messages SET syntheticMemoryState = :state, syntheticMemoryAttempts = :attempts, syntheticMemoryNextAttemptAtMs = :nextAttemptAtMs WHERE id = :userId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemoryState = 'PENDING'")
+    suspend fun finishSyntheticMemoryMarker(userId: String, assistantId: String, state: String, attempts: Int, nextAttemptAtMs: Long): Int
+    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED', syntheticMemoryAttempts = (SELECT attempts FROM completed_turn_outbox WHERE userMessageId = messages.id), syntheticMemoryNextAttemptAtMs = :now WHERE syntheticMemoryState = 'PENDING' AND id IN (SELECT userMessageId FROM completed_turn_outbox WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)))")
     suspend fun rejectExhaustedSyntheticMarkers(now: Long)
+    // Only remove duplicate terminal rows when the message retains every outbox field.
+    // Rows with missing/mismatched evidence are deliberately kept, not repaired or discarded.
+    @Query("SELECT COUNT(*) FROM completed_turn_outbox o JOIN messages m ON m.id = o.userMessageId WHERE o.state IN ('COMPLETED', 'REJECTED') AND o.conversationId = m.conversationId AND o.assistantMessageId = m.syntheticMemoryAssistantId AND o.state = m.syntheticMemoryState AND o.attempts = m.syntheticMemoryAttempts AND o.nextAttemptAtMs = m.syntheticMemoryNextAttemptAtMs AND o.leaseToken IS NULL AND o.leaseUntilMs IS NULL")
+    suspend fun recoverableSyntheticTerminalOutboxCount(): Int
+    @Query("DELETE FROM completed_turn_outbox WHERE userMessageId IN (SELECT o.userMessageId FROM completed_turn_outbox o JOIN messages m ON m.id = o.userMessageId WHERE o.state IN ('COMPLETED', 'REJECTED') AND o.conversationId = m.conversationId AND o.assistantMessageId = m.syntheticMemoryAssistantId AND o.state = m.syntheticMemoryState AND o.attempts = m.syntheticMemoryAttempts AND o.nextAttemptAtMs = m.syntheticMemoryNextAttemptAtMs AND o.leaseToken IS NULL AND o.leaseUntilMs IS NULL ORDER BY o.nextAttemptAtMs DESC, o.userMessageId DESC LIMIT -1 OFFSET 64)")
+    suspend fun compactRecoverableSyntheticTerminals(): Int
     @Query("SELECT m.id AS userMessageId, m.conversationId AS conversationId, m.syntheticMemoryAssistantId AS assistantMessageId, 'PENDING' AS state, 0 AS attempts, 0 AS nextAttemptAtMs, NULL AS leaseToken, NULL AS leaseUntilMs FROM messages m JOIN conversations c ON c.id = m.conversationId WHERE m.role = 'USER' AND m.status = 'COMPLETED' AND m.syntheticMemoryState = 'PENDING' AND m.syntheticMemoryAssistantId IS NOT NULL AND c.deletedAt IS NULL AND NOT EXISTS (SELECT 1 FROM completed_turn_outbox o WHERE o.userMessageId = m.id) ORDER BY m.createdAt, m.id LIMIT :limit")
     suspend fun deferredSyntheticCompletions(limit: Int): List<CompletedTurnOutboxRow>
     @Transaction
@@ -197,7 +216,7 @@ interface HistoryDao {
     }
     @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' ORDER BY userMessageId LIMIT 64")
     suspend fun pendingCompletedTurns(): List<CompletedTurnOutboxRow>
-    @Query("UPDATE completed_turn_outbox SET state = 'REJECTED', leaseToken = NULL, leaseUntilMs = NULL WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
+    @Query("UPDATE completed_turn_outbox SET state = 'REJECTED', nextAttemptAtMs = :now, leaseToken = NULL, leaseUntilMs = NULL WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
     suspend fun rejectExhaustedCompletedTurns(now: Long)
     @Query("SELECT * FROM completed_turn_outbox WHERE attempts < 5 AND ((state = 'PENDING' AND nextAttemptAtMs <= :now) OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)) ORDER BY userMessageId LIMIT 1")
     suspend fun nextClaimableCompletedTurn(now: Long): CompletedTurnOutboxRow?
@@ -208,6 +227,7 @@ interface HistoryDao {
         require(token.isNotBlank() && until > now)
         rejectExhaustedSyntheticMarkers(now)
         rejectExhaustedCompletedTurns(now)
+        compactRecoverableSyntheticTerminals()
         refillSyntheticOutbox()
         val next = nextClaimableCompletedTurn(now) ?: return null
         if (claimCompletedTurnRow(next.userMessageId, token, now, until) != 1) return null
@@ -229,7 +249,10 @@ interface HistoryDao {
         val delay = if (retry) 1_000L shl (row.attempts - 1).coerceIn(0, 4) else 0L
         val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
         val updated = finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
-        if (updated && state != "PENDING") finishSyntheticMemoryMarker(id, row.assistantMessageId, state)
+        if (updated && state != "PENDING") {
+            finishSyntheticMemoryMarker(id, row.assistantMessageId, state, row.attempts, next)
+            compactRecoverableSyntheticTerminals()
+        }
         return updated
     }
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -264,6 +287,7 @@ interface HistoryDao {
         }
         require(assistant.role == MessageRole.ASSISTANT.name && assistant.status == "COMPLETED")
         require(assistant.id != userMessageId)
+        check(message(assistant.id)?.syntheticMemoryAssistantId == null) { "Message identity already has a synthetic receipt" }
         putMessage(assistant)
         check(transitionPendingMessage(userMessageId, assistant.conversationId, "COMPLETED") == 1) {
             "Pending message state changed before completion"
@@ -330,6 +354,8 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
             override fun migrate(database: SupportSQLiteDatabase) {
                 database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryAssistantId TEXT")
                 database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryState TEXT")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryAttempts INTEGER")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryNextAttemptAtMs INTEGER")
                 database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(userMessageId))")
                 database.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_deletions (conversationId TEXT NOT NULL, requestedAt INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversationId))")
             }

@@ -135,6 +135,27 @@ class CompletedTurnOutboxTest {
             assertEquals("capacity-user-002", checkNotNull(afterRestart.claimCompletedTurn("capacity-next", 50_050L, 50_060L)).userMessageId)
             assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("capacity-user-001")).state)
             assertEquals("REJECTED", afterRestart.messages("synthetic-chat-capacity-001").single { it.id == "capacity-user-001" }.syntheticMemoryState)
+            repeat(63) { index ->
+                val now = 60_000L + index * 10L
+                val next = checkNotNull(afterRestart.claimCompletedTurn("capacity-finish-$index", now, now + 5L))
+                assertTrue(afterRestart.finishCompletedTurn(next.userMessageId, "capacity-finish-$index", next.attempts, now + 1L, CompletedTurnOutcome.SUCCESS))
+            }
+            assertEquals(0, afterRestart.activeSyntheticOutboxCount())
+            assertEquals(64, afterRestart.recoverableSyntheticTerminalOutboxCount())
+            assertEquals(null, afterRestart.completedTurn("capacity-user-000"))
+            val archived = afterRestart.messages("synthetic-chat-capacity-000").single { it.id == "capacity-user-000" }
+            assertEquals("capacity-assistant-000", archived.syntheticMemoryAssistantId)
+            assertEquals("COMPLETED", archived.syntheticMemoryState)
+            assertEquals(1, archived.syntheticMemoryAttempts)
+            assertEquals(40_001L, archived.syntheticMemoryNextAttemptAtMs)
+            afterRestart.putMessageIfConversationIsActive(archived.copy(encryptedBody = "replacement", syntheticMemoryAssistantId = null, syntheticMemoryState = null, syntheticMemoryAttempts = null, syntheticMemoryNextAttemptAtMs = null))
+            val replaced = afterRestart.messages("synthetic-chat-capacity-000").single { it.id == "capacity-user-000" }
+            assertEquals(archived.syntheticMemoryAssistantId, replaced.syntheticMemoryAssistantId)
+            assertEquals(archived.syntheticMemoryState, replaced.syntheticMemoryState)
+            assertEquals(archived.syntheticMemoryAttempts, replaced.syntheticMemoryAttempts)
+            assertEquals(archived.syntheticMemoryNextAttemptAtMs, replaced.syntheticMemoryNextAttemptAtMs)
+            // A terminal row without a matching durable marker is never silently discarded.
+            assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("synthetic-u2")).state)
         } finally {
             db.close()
             context.deleteDatabase(name)

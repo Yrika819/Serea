@@ -40,6 +40,7 @@ pub enum BridgeError {
     AlreadyInitialized,
     InvalidHandle,
     StorageUnavailable,
+    InvalidSyntheticInput,
     RecoveryFailed,
     Internal,
 }
@@ -230,7 +231,13 @@ pub fn synthetic_memory_queue_completed_chat(
     with_development_memory_adapter(handle, |adapter| {
         adapter
             .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
-            .map_err(|_| BridgeError::StorageUnavailable)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidInput {
+                    BridgeError::InvalidSyntheticInput
+                } else {
+                    BridgeError::StorageUnavailable
+                }
+            })
     })
 }
 

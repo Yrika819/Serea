@@ -33,20 +33,27 @@ internal class SyntheticMemoryOutboxWorker(
                 if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, finished, CompletedTurnOutcome.REJECT)
                 return@withTransaction null
             }
+            var permanentlyRejected = false
             val result = try {
                 val expected = syntheticMemoryQueueCompletedChat(handle, event.conversationId, event.userMessageId, event.assistantMessageId)
                 val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
                 retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: BridgeException.InvalidSyntheticInput) {
+                permanentlyRejected = true
+                null
             } catch (_: BridgeException) {
-                // The bridge currently conflates transient and permanent native errors.
-                // Retry is bounded; only validated missing history is rejected above.
+                // Unknown native/storage failures remain bounded retries.
                 null
             }
             val finished = clock()
             if (finished < started) return@withTransaction null
-            val outcome = if (result == null) CompletedTurnOutcome.RETRY else CompletedTurnOutcome.SUCCESS
+            val outcome = when {
+                permanentlyRejected -> CompletedTurnOutcome.REJECT
+                result == null -> CompletedTurnOutcome.RETRY
+                else -> CompletedTurnOutcome.SUCCESS
+            }
             if (!dao.finishCompletedTurn(event.userMessageId, token, finished, outcome)) return@withTransaction null
             result
         }

@@ -297,7 +297,7 @@ impl DevMemoryAdapter {
         {
             if queued.len() >= MAX_QUEUE_ENTRIES {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                    io::ErrorKind::WouldBlock,
                     "synthetic completion queue is full",
                 ));
             }

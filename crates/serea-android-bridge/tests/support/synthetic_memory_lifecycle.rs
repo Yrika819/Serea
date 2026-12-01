@@ -5,6 +5,15 @@ fn memory_operation_holds_owner_lock_until_completion() {
     let dir = std::env::temp_dir().join(format!("serea-memory-owner-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let handle = initialize(dir.join("core.db").to_string_lossy().into_owned()).unwrap();
+    assert!(matches!(
+        synthetic_memory_queue_completed_chat(
+            handle,
+            "synthetic-chat-invalid".into(),
+            "not-hex".into(),
+            "a2".into()
+        ),
+        Err(BridgeError::InvalidSyntheticInput)
+    ));
     with_development_memory_adapter(handle, |_| {
         assert!(matches!(
             STATE.try_lock(),

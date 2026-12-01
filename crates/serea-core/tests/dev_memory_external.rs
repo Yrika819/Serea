@@ -472,6 +472,26 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
 }
 
 #[test]
+fn full_android_fixture_queue_is_retryable_not_invalid_input() {
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    for index in 0..64 {
+        adapter
+            .queue_android_synthetic_fixture(
+                format!("synthetic-chat-{index}"),
+                format!("{index:02x}a"),
+                format!("{index:02x}b"),
+            )
+            .unwrap();
+    }
+    let error = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-overflow".into(), "a1".into(), "a2".into())
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
 fn completion_queue_enforces_exclusive_single_writer_lock() {
     use std::fs::OpenOptions;
 

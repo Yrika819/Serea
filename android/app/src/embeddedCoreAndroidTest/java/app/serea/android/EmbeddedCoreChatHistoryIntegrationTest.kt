@@ -162,6 +162,13 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
+                    outbox.createConversationWithFirstMessage(
+                        ConversationRow("synthetic-chat-invalid", "ciphertext", 1, 1, "fixture"),
+                        MessageRow("not-hex", "synthetic-chat-invalid", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+                    )
+                    outbox.completePendingTurn("not-hex", MessageRow("d2", "synthetic-chat-invalid", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 103L }).processOne(reopenedHandle, "synthetic-invalid-lease", 97L))
+                    assertEquals("REJECTED", outbox.completedTurn("not-hex")!!.state)
                     assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
                     val replayRequestId = syntheticMemoryQueueCompletedChat(
                         reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,

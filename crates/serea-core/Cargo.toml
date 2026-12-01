@@ -11,7 +11,7 @@ publish.workspace = true
 default = []
 # Synthetic-only Core adapter for the isolated P7 development fixture. This
 # remains opt-in and inherits the storage crate's debug-build-only boundary.
-p7-memory-integration-dev = ["serea-storage/p7-integration-dev", "dep:sha2"]
+p7-memory-integration-dev = ["serea-storage/p7-integration-dev"]
 
 [dependencies]
 serea-protocol = { workspace = true }
@@ -19,7 +19,7 @@ serea-storage = { workspace = true }
 serea-event-bus = { workspace = true }
 serea-task-engine = { workspace = true }
 serea-scheduler = { workspace = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 serea-testkit = { workspace = true }

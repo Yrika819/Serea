@@ -134,7 +134,30 @@ impl DevMemoryAdapter {
         clock: &dyn Clock,
     ) -> Result<CompletedChatMemory<R>, E> {
         let chat_result = chat_result?;
-        Ok(self.extract_completed(chat_result, conversation, clock))
+        let extraction_request_id = stable_extraction_request_id(conversation);
+        let extraction = match lock_completion_queue(&self.queue_path) {
+            Err(_) => Err(P7DevExtractionError::StorageFailed),
+            Ok(_lock) if !matches!(self.connection.pending_conversation_deletion(), Ok(false)) => {
+                Err(P7DevExtractionError::StorageFailed)
+            }
+            Ok(_lock) => match self
+                .connection
+                .conversation_deleted(&conversation.conversation_id)
+            {
+                Ok(false) => self.connection.extract_and_save_completed(
+                    conversation,
+                    &extraction_request_id,
+                    clock,
+                ),
+                Ok(true) => Err(P7DevExtractionError::StaleGeneration),
+                Err(_) => Err(P7DevExtractionError::StorageFailed),
+            },
+        };
+        Ok(CompletedChatMemory {
+            chat_result,
+            extraction_request_id,
+            extraction,
+        })
     }
 
     fn extract_completed<R>(
@@ -144,9 +167,18 @@ impl DevMemoryAdapter {
         clock: &dyn Clock,
     ) -> CompletedChatMemory<R> {
         let extraction_request_id = stable_extraction_request_id(conversation);
-        let extraction =
-            self.connection
-                .extract_and_save_completed(conversation, &extraction_request_id, clock);
+        let extraction = match self
+            .connection
+            .conversation_deleted(&conversation.conversation_id)
+        {
+            Ok(false) => self.connection.extract_and_save_completed(
+                conversation,
+                &extraction_request_id,
+                clock,
+            ),
+            Ok(true) => Err(P7DevExtractionError::StaleGeneration),
+            Err(_) => Err(P7DevExtractionError::StorageFailed),
+        };
         CompletedChatMemory {
             chat_result,
             extraction_request_id,
@@ -228,6 +260,9 @@ impl DevMemoryAdapter {
         clock: &dyn Clock,
     ) -> io::Result<Option<(String, String, String)>> {
         let _lock = lock_completion_queue(&self.queue_path)?;
+        if !matches!(self.connection.pending_conversation_deletion(), Ok(false)) {
+            return Err(io::Error::other("synthetic deletion pending"));
+        }
         let mut queued = read_completion_queue(&self.queue_path)?;
         let Some(index) = queued.iter().position(|conversation| {
             request_id.is_none_or(|id| stable_extraction_request_id(conversation) == id)
@@ -289,6 +324,19 @@ impl DevMemoryAdapter {
     pub fn queue_completed(&self, conversation: &P7DevCompletedConversation) -> io::Result<String> {
         let _lock = lock_completion_queue(&self.queue_path)?;
         validate_fixture_size(conversation)?;
+        match self
+            .connection
+            .conversation_deleted(&conversation.conversation_id)
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic conversation deleted",
+                ));
+            }
+            Err(_) => return Err(io::Error::other("synthetic deletion barrier unavailable")),
+        }
         let request_id = stable_extraction_request_id(conversation);
         let mut queued = read_completion_queue(&self.queue_path)?;
         if !queued
@@ -316,6 +364,9 @@ impl DevMemoryAdapter {
     /// lock serializes open, enqueue, process, and Forget across adapter instances.
     pub fn process_pending(&self, clock: &dyn Clock) -> io::Result<Vec<CompletedChatMemory<()>>> {
         let _lock = lock_completion_queue(&self.queue_path)?;
+        if !matches!(self.connection.pending_conversation_deletion(), Ok(false)) {
+            return Err(io::Error::other("synthetic deletion pending"));
+        }
         let queued = read_completion_queue(&self.queue_path)?;
         if queued.is_empty() {
             return Ok(Vec::new());
@@ -338,6 +389,47 @@ impl DevMemoryAdapter {
         Ok(results)
     }
 
+    /// Persist and complete a synthetic-only conversation deletion. All adapter operations
+    /// share the queue lock; a crash leaves PENDING and blocks fixture retrieval until retry.
+    pub fn delete_synthetic_conversation(
+        &self,
+        conversation_id: &str,
+        _clock: &dyn Clock,
+    ) -> io::Result<()> {
+        if conversation_id.is_empty() || conversation_id.len() > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid synthetic conversation identity",
+            ));
+        }
+        let _lock = lock_completion_queue(&self.queue_path)?;
+        self.connection
+            .begin_conversation_deletion(conversation_id)
+            .map_err(|_| io::Error::other("deletion intent unavailable"))?;
+        for memory_id in self
+            .connection
+            .conversation_memory_ids(conversation_id)
+            .map_err(|_| io::Error::other("deletion provenance unavailable"))?
+        {
+            let digest = Sha256::digest(memory_id.as_bytes());
+            let encoded = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let operation_id = format!("android-forget-v2-{encoded}");
+            match self.connection.forget(&operation_id, &memory_id) {
+                Ok(P7DevForgetStatus::Completed | P7DevForgetStatus::AlreadyCompleted) => {}
+                _ => return Err(io::Error::other("synthetic forget pending")),
+            }
+        }
+        let mut queued = read_completion_queue(&self.queue_path)?;
+        queued.retain(|item| item.conversation_id != conversation_id);
+        write_completion_queue(&self.queue_path, &queued)?;
+        self.connection
+            .complete_conversation_deletion(conversation_id)
+            .map_err(|_| io::Error::other("deletion completion unavailable"))
+    }
+
     /// Retrieves bounded lexical results from the existing synthetic fixture.
     pub fn retrieve(
         &self,
@@ -346,6 +438,11 @@ impl DevMemoryAdapter {
         now: EpochMillis,
         context_budget_bytes: usize,
     ) -> Result<MemoryRetrievalPage, serea_storage::StoreError> {
+        let _lock =
+            lock_completion_queue(&self.queue_path).map_err(|_| serea_storage::StoreError::Busy)?;
+        if self.connection.pending_conversation_deletion()? {
+            return Err(serea_storage::StoreError::LeaseFenced);
+        }
         self.connection
             .retrieve(class, query, now, context_budget_bytes)
     }

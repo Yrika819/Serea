@@ -5,8 +5,8 @@
 use serea_core::dev_memory::DevMemoryAdapter;
 use serea_protocol::{Clock, EpochMillis};
 use serea_storage::{
-    MemoryClass, P7DevCompletedConversation, P7DevExtractionError, P7DevForgetStatus, P7DevTurn,
-    P7DevTurnClass, P7DevTurnRole,
+    MemoryClass, P7DevCompletedConversation, P7DevConnection, P7DevExtractionError,
+    P7DevForgetStatus, P7DevTurn, P7DevTurnClass, P7DevTurnRole,
 };
 use serea_testkit::TestClock;
 use std::fs;
@@ -134,6 +134,224 @@ fn synthetic_process_exit_after_save_before_queue_ack_recovers_without_duplicate
     let reopened = recovered.reopen().unwrap();
     assert!(
         reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
+    const CHILD: &str = "SEREA_SYNTHETIC_DELETION_CRASH_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let adapter = DevMemoryAdapter::open(
+            path.join("memory.sqlite"),
+            path.join("forget.ledger"),
+            path.join("checkpoint"),
+        )
+        .unwrap();
+        adapter.queue_completed(&conversation()).unwrap();
+        adapter.process_pending(&TestClock::at_epoch()).unwrap();
+        drop(adapter);
+        let storage = P7DevConnection::reopen(
+            &path.join("memory.sqlite"),
+            &path.join("forget.ledger"),
+            &path.join("checkpoint"),
+        )
+        .unwrap();
+        storage
+            .begin_conversation_deletion(&conversation().conversation_id)
+            .unwrap();
+        std::process::exit(74);
+    }
+    let scratch = Scratch::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery")
+        .arg("--nocapture")
+        .env(CHILD, &scratch.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(74));
+    let clock = TestClock::at_epoch();
+    let recovered = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap_err(),
+        serea_storage::StoreError::LeaseFenced
+    );
+    recovered
+        .delete_synthetic_conversation(&conversation().conversation_id, &clock)
+        .unwrap();
+    assert!(
+        recovered
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = conversation();
+    let mut second = conversation();
+    second.conversation_id = "synthetic-external-core-chat-2".into();
+    second.turns[0].turn_id = "synthetic-external-core-turn-2".into();
+    second.turns[0].text = "Synthetic unrelated preference for Lisbon".into();
+    adapter.queue_completed(&first).unwrap();
+    adapter.queue_completed(&second).unwrap();
+    assert_eq!(adapter.process_pending(&clock).unwrap().len(), 2);
+    adapter.queue_completed(&first).unwrap(); // Old queued replay exists when deletion starts.
+    adapter
+        .delete_synthetic_conversation(&first.conversation_id, &clock)
+        .unwrap();
+    drop(adapter);
+    let reopened = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    assert!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Lisbon",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened.queue_completed(&first).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let late = reopened
+        .on_chat_result(Ok::<_, ()>(()), &first, &clock)
+        .unwrap();
+    assert!(late.extraction.is_err());
+    assert!(reopened.process_pending(&clock).unwrap().is_empty());
+    reopened
+        .delete_synthetic_conversation(&first.conversation_id, &clock)
+        .unwrap();
+}
+
+#[test]
+fn incomplete_synthetic_deletion_blocks_all_retrieval_until_resumed() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = conversation();
+    adapter.queue_completed(&first).unwrap();
+    adapter.process_pending(&clock).unwrap();
+    let mut second = conversation();
+    second.conversation_id = "synthetic-unrelated-during-delete".into();
+    second.turns[0].turn_id = "synthetic-second-turn".into();
+    second.turns[0].text = "Synthetic marker for Oslo".into();
+    adapter.queue_completed(&second).unwrap();
+    drop(adapter);
+    let storage = P7DevConnection::reopen(
+        &scratch.database(),
+        &scratch.ledger(),
+        &scratch.checkpoint(),
+    )
+    .unwrap();
+    storage
+        .begin_conversation_deletion(&first.conversation_id)
+        .unwrap();
+    drop(storage);
+    let recovered = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap_err(),
+        serea_storage::StoreError::LeaseFenced
+    );
+    assert_eq!(
+        recovered.queue_completed(&first).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(recovered.process_pending(&clock).is_err());
+    assert!(
+        recovered
+            .on_chat_result(Ok::<_, ()>(()), &second, &clock)
+            .unwrap()
+            .extraction
+            .is_err()
+    );
+    recovered
+        .delete_synthetic_conversation(&first.conversation_id, &clock)
+        .unwrap();
+    assert_eq!(recovered.process_pending(&clock).unwrap().len(), 1);
+    assert_eq!(
+        recovered
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Oslo",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert!(
+        recovered
             .retrieve(
                 P7DevTurnClass::Personal,
                 "Kyoto",

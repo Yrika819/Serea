@@ -78,14 +78,75 @@ pub struct P7DevConnection {
 
 impl P7DevConnection {
     pub fn open(db: &Path, ledger: &Path, checkpoint: &Path) -> Result<Self, StoreError> {
-        Ok(Self {
-            coordinator: SyntheticCoordinator::open(db, ledger, checkpoint)?,
-        })
+        let coordinator = SyntheticCoordinator::open(db, ledger, checkpoint)?;
+        coordinator.store.transact(|tx| {
+            tx.inner.execute_batch("CREATE TABLE p7_dev_conversation_deletions (owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')), PRIMARY KEY(owner_id, conversation_id))")?;
+            Ok(())
+        })?;
+        Ok(Self { coordinator })
     }
 
     pub fn reopen(db: &Path, ledger: &Path, checkpoint: &Path) -> Result<Self, StoreError> {
-        Ok(Self {
-            coordinator: SyntheticCoordinator::reopen(db, ledger, checkpoint)?,
+        let coordinator = SyntheticCoordinator::reopen(db, ledger, checkpoint)?;
+        coordinator.store.transact(|tx| {
+            // An absent barrier table is not evidence that no deletion was requested.
+            tx.inner.query_row(
+                "SELECT count(*) FROM p7_dev_conversation_deletions",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(())
+        })?;
+        Ok(Self { coordinator })
+    }
+
+    /// Synthetic-only deletion journal. PENDING blocks all fixture retrieval until resumed.
+    pub fn begin_conversation_deletion(&self, conversation_id: &str) -> Result<(), StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            tx.inner.execute("INSERT INTO p7_dev_conversation_deletions(owner_id,conversation_id,state) VALUES(?1,?2,'PENDING') ON CONFLICT(owner_id,conversation_id) DO UPDATE SET state='PENDING'", params![OWNER, conversation_id])?;
+            Ok(())
+        })
+    }
+
+    pub fn conversation_deleted(&self, conversation_id: &str) -> Result<bool, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            Ok(tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2)", params![OWNER, conversation_id], |row| row.get(0))?)
+        })
+    }
+
+    pub fn pending_conversation_deletion(&self) -> Result<bool, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            Ok(tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')", [OWNER], |row| row.get(0))?)
+        })
+    }
+
+    pub fn conversation_memory_ids(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let prefix = format!(
+            "p7-conversation-v1|{}:{}",
+            conversation_id.len(),
+            conversation_id
+        );
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let mut stmt = tx.inner.prepare("SELECT m.memory_id FROM p7_memory_items m JOIN p7_memory_provenance p ON p.owner_id=m.owner_id AND p.memory_id=m.memory_id WHERE m.owner_id=?1 AND substr(p.source_id,1,length(?2))=?2 AND (length(p.source_id)=length(?2) OR substr(p.source_id,length(?2)+1,1)='|') LIMIT 1001")?;
+            let rows = stmt.query_map(params![OWNER, prefix], |row| row.get(0))?;
+            let values = rows.collect::<Result<Vec<String>, _>>()?;
+            if values.len() > 1000 { return Err(StoreError::ConstraintViolation); }
+            Ok(values)
+        })
+    }
+
+    pub fn complete_conversation_deletion(&self, conversation_id: &str) -> Result<(), StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            if tx.inner.execute("UPDATE p7_dev_conversation_deletions SET state='COMPLETE' WHERE owner_id=?1 AND conversation_id=?2 AND state='PENDING'", params![OWNER, conversation_id])? > 1 { return Err(StoreError::ConstraintViolation); }
+            Ok(())
         })
     }
 
@@ -152,6 +213,9 @@ impl P7DevConnection {
         now: EpochMillis,
         context_budget_bytes: usize,
     ) -> Result<MemoryRetrievalPage, StoreError> {
+        if self.pending_conversation_deletion()? {
+            return Err(StoreError::LeaseFenced);
+        }
         self.coordinator.memory.retrieve_context(
             &self.coordinator.store,
             match class {
@@ -174,6 +238,8 @@ impl P7DevConnection {
     ) -> Result<Option<(String, String)>, StoreError> {
         self.coordinator.store.transact(|tx| {
             super::ensure_ready(tx, OWNER)?;
+            let pending: bool = tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')", [OWNER], |row| row.get(0))?;
+            if pending { return Err(StoreError::LeaseFenced); }
             let mut stmt = tx.inner.prepare(
                 "SELECT m.memory_id,m.body FROM p7_memory_items m JOIN p7_memory_provenance p ON p.owner_id=m.owner_id AND p.memory_id=m.memory_id WHERE m.owner_id=?1 AND m.active=1 AND m.expires_at_ms>?2 AND m.class_rank<=?3 AND p.source_class_rank<=?3 AND p.source_task_id=?4 || ':' || m.memory_id LIMIT 2",
             )?;

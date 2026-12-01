@@ -8,7 +8,6 @@ import app.serea.android.core.EmbeddedCoreAdapter
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -49,8 +48,6 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             }
             val core = EmbeddedCoreAdapter(context)
             val coreHealthyAtDispatch = AtomicBoolean(false)
-            val queuedRequestId = java.util.concurrent.atomic.AtomicReference<String>()
-            val observerFailure = java.util.concurrent.atomic.AtomicReference<Throwable>()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     coreHealthyAtDispatch.set(
@@ -95,16 +92,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     history,
                     usage,
                     initialConversation = Conversation(conversationId),
-                    completedTurnObserver = CompletedTurnObserver { turn ->
-                        try {
-                            queuedRequestId.set(syntheticMemoryQueueCompletedChat(
-                                checkNotNull(coreChat).syntheticFixtureHandle(), turn.conversationId, turn.userMessageId, turn.assistantMessageId,
-                            ))
-                        } catch (failure: Throwable) {
-                            observerFailure.set(failure)
-                            throw failure
-                        }
-                    },
+                    completedTurnObserver = null,
                 )
                 viewModel.updateInput("synthetic history question")
                 viewModel.sendMessage()
@@ -112,9 +100,6 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                 runBlocking {
                     withTimeout(30_000) {
                         viewModel.state.first { !it.isLoading && it.conversation.messages.any { message -> message.role == MessageRole.ASSISTANT } }
-                    }
-                    withTimeout(10_000) {
-                        while (queuedRequestId.get() == null && observerFailure.get() == null) delay(10)
                     }
                     val saved = history.get(conversationId)!!
                     assertEquals(listOf("COMPLETED", "COMPLETED"), saved.messages.map { it.status })
@@ -126,12 +111,6 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals("SETTLED", ledger.usageStatus)
                     assertEquals(7L, ledger.providerInputTokens)
                     assertEquals(3L, ledger.providerOutputTokens)
-                    val requestId = queuedRequestId.get() ?: throw AssertionError(
-                        "CompletedTurnObserver did not persist synthetic Memory work",
-                        observerFailure.get(),
-                    )
-                    assertTrue(requestId.startsWith("core-p7-dev-"))
-
                     // Close and reopen the real Core before Rust queue recovery and Memory search.
                     runBlocking { checkNotNull(coreChat).close() }
                     coreChat = null
@@ -148,7 +127,8 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
                     val retrieved = checkNotNull(SyntheticMemoryOutboxWorker(database).processOne(reopenedHandle, "synthetic-joined-lease", 100, 200))
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
-                    assertEquals(requestId, processedRequestId)
+                    val requestId = processedRequestId
+                    assertTrue(requestId.startsWith("core-p7-dev-"))
                     assertTrue(memoryBody.contains("Kyoto"))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))

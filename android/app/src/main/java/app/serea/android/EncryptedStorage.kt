@@ -195,9 +195,9 @@ interface HistoryDao {
     suspend fun activeSyntheticOutboxCount(): Int
     @Query("UPDATE messages SET syntheticMemoryAssistantId = :assistantId, syntheticMemoryState = 'PENDING' WHERE id = :userId AND conversationId = :conversationId AND role = 'USER' AND status = 'COMPLETED' AND syntheticMemoryAssistantId IS NULL")
     suspend fun markSyntheticMemoryPending(userId: String, conversationId: String, assistantId: String): Int
-    @Query("UPDATE messages SET syntheticMemoryState = :state, syntheticMemoryAttempts = :attempts, syntheticMemoryNextAttemptAtMs = :nextAttemptAtMs WHERE id = :userId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemoryState = 'PENDING'")
-    suspend fun finishSyntheticMemoryMarker(userId: String, assistantId: String, state: String, attempts: Int, nextAttemptAtMs: Long): Int
-    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED', syntheticMemoryAttempts = (SELECT attempts FROM completed_turn_outbox WHERE userMessageId = messages.id), syntheticMemoryNextAttemptAtMs = :now WHERE syntheticMemoryState = 'PENDING' AND id IN (SELECT userMessageId FROM completed_turn_outbox WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)))")
+    @Query("UPDATE messages SET syntheticMemoryState = :state, syntheticMemoryAttempts = :attempts, syntheticMemoryNextAttemptAtMs = :nextAttemptAtMs WHERE id = :userId AND conversationId = :conversationId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemoryState = 'PENDING'")
+    suspend fun finishSyntheticMemoryMarker(userId: String, conversationId: String, assistantId: String, state: String, attempts: Int, nextAttemptAtMs: Long): Int
+    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED', syntheticMemoryAttempts = (SELECT attempts FROM completed_turn_outbox WHERE userMessageId = messages.id), syntheticMemoryNextAttemptAtMs = :now WHERE syntheticMemoryState = 'PENDING' AND EXISTS (SELECT 1 FROM completed_turn_outbox o WHERE o.userMessageId = messages.id AND o.conversationId = messages.conversationId AND o.assistantMessageId = messages.syntheticMemoryAssistantId AND o.attempts >= 5 AND (o.state = 'PENDING' OR (o.state = 'IN_FLIGHT' AND o.leaseUntilMs <= :now)))")
     suspend fun rejectExhaustedSyntheticMarkers(now: Long)
     // Only remove duplicate terminal rows when the message retains every outbox field.
     // Rows with missing/mismatched evidence are deliberately kept, not repaired or discarded.
@@ -251,7 +251,7 @@ interface HistoryDao {
         val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
         val updated = finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
         if (updated && state != "PENDING") {
-            finishSyntheticMemoryMarker(id, row.assistantMessageId, state, row.attempts, next)
+            finishSyntheticMemoryMarker(id, row.conversationId, row.assistantMessageId, state, row.attempts, next)
             compactRecoverableSyntheticTerminals()
         }
         return updated

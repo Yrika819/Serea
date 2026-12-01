@@ -156,6 +156,15 @@ class CompletedTurnOutboxTest {
             assertEquals(archived.syntheticMemoryNextAttemptAtMs, replaced.syntheticMemoryNextAttemptAtMs)
             // A terminal row without a matching durable marker is never silently discarded.
             assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("synthetic-u2")).state)
+            afterRestart.createConversationWithFirstMessage(
+                ConversationRow("synthetic-chat-corrupt", "ciphertext", 70, 70, "fixture"),
+                MessageRow("corrupt-user", "synthetic-chat-corrupt", "USER", "ciphertext", "PUBLIC", 71, "PENDING"),
+            )
+            afterRestart.completePendingTurn("corrupt-user", MessageRow("corrupt-assistant", "synthetic-chat-corrupt", "ASSISTANT", "ciphertext", "PUBLIC", 72, "COMPLETED"), recordCompletion = true)
+            db.openHelper.writableDatabase.execSQL("UPDATE completed_turn_outbox SET assistantMessageId = 'mismatched-assistant', attempts = 5 WHERE userMessageId = 'corrupt-user'")
+            assertEquals(null, afterRestart.claimCompletedTurn("corrupt-lease", 90_000L, 90_100L))
+            assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("corrupt-user")).state)
+            assertEquals("PENDING", afterRestart.messages("synthetic-chat-corrupt").single { it.id == "corrupt-user" }.syntheticMemoryState)
         } finally {
             db.close()
             context.deleteDatabase(name)

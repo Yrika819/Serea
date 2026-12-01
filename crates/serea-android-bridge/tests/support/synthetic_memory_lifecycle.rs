@@ -22,6 +22,16 @@ fn memory_operation_holds_owner_lock_until_completion() {
         Ok(())
     })
     .unwrap();
+    synthetic_memory_delete_conversation(handle, "synthetic-chat-deleted".into()).unwrap();
+    assert!(matches!(
+        synthetic_memory_queue_completed_chat(
+            handle,
+            "synthetic-chat-deleted".into(),
+            "a1".into(),
+            "a2".into()
+        ),
+        Err(BridgeError::SyntheticConversationDeleted)
+    ));
     close(handle).unwrap();
     let replacement =
         initialize(dir.join("replacement.db").to_string_lossy().into_owned()).unwrap();

@@ -79,6 +79,28 @@ class CompletedTurnOutboxTest {
             }
             assertEquals(null, recovered.claimCompletedTurn("expiry-limit", 10_050, 10_060))
             assertEquals("REJECTED", recovered.completedTurn("synthetic-u2")!!.state)
+            recovered.createConversationWithFirstMessage(
+                ConversationRow("synthetic-chat-delete", "ciphertext", 1, 1, "fixture"),
+                MessageRow("d1", "synthetic-chat-delete", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            recovered.completePendingTurn("d1", MessageRow("d2", "synthetic-chat-delete", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+            recovered.beginSyntheticDeletion("synthetic-chat-delete", 30)
+            assertEquals(null, recovered.conversation("synthetic-chat-delete"))
+            assertTrue(recovered.pendingCompletedTurns().isEmpty())
+            assertEquals(listOf("synthetic-chat-delete"), recovered.pendingSyntheticDeletions().map { it.conversationId })
+            db.close()
+            db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
+            assertEquals(listOf("synthetic-chat-delete"), db.historyDao().pendingSyntheticDeletions().map { it.conversationId })
+            assertTrue(db.historyDao().completeSyntheticDeletion("synthetic-chat-delete"))
+            assertTrue(db.historyDao().pendingSyntheticDeletions().isEmpty())
+            assertTrue(runCatching {
+                db.historyDao().createConversationWithFirstMessage(
+                    ConversationRow("synthetic-chat-delete", "ciphertext", 40, 40, "fixture"),
+                    MessageRow("d3", "synthetic-chat-delete", "USER", "ciphertext", "PUBLIC", 41, "PENDING"),
+                )
+            }.isFailure)
+            assertEquals(null, db.historyDao().conversation("synthetic-chat-delete"))
+            assertTrue(runCatching { db.historyDao().beginSyntheticDeletion("not-synthetic", 42) }.isFailure)
         } finally {
             db.close()
             context.deleteDatabase(name)

@@ -21,11 +21,12 @@ internal class SyntheticMemoryOutboxWorker(
         require(started >= 0 && started <= Long.MAX_VALUE - leaseDurationMs)
         val expires = started + leaseDurationMs
         val dao = database.historyDao()
+        if (dao.hasUnresolvedSyntheticDeletion()) return null
         // Commit the claim before work, so cancellation cannot roll back its attempt count.
         val event = dao.claimCompletedTurn(token, started, expires) ?: return null
         return database.withTransaction {
             val current = clock()
-            if (current < started || current >= expires) return@withTransaction null
+            if (current < started || current >= expires || dao.hasUnresolvedSyntheticDeletion()) return@withTransaction null
             val live = dao.completedTurn(event.userMessageId)
             if (live != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
@@ -47,6 +48,9 @@ internal class SyntheticMemoryOutboxWorker(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: BridgeException.InvalidSyntheticInput) {
+                permanentlyRejected = true
+                null
+            } catch (_: BridgeException.SyntheticConversationDeleted) {
                 permanentlyRejected = true
                 null
             } catch (_: BridgeException) {

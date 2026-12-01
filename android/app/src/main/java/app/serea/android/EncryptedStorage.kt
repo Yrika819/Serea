@@ -132,6 +132,14 @@ data class CompletedTurnOutboxRow(
     val leaseUntilMs: Long? = null,
 )
 
+// Development-only deletion intent; never written by the normal Chat composition.
+@Entity(tableName = "synthetic_memory_deletions")
+data class SyntheticMemoryDeletionRow(
+    @PrimaryKey val conversationId: String,
+    val requestedAt: Long,
+    val state: String = "PENDING",
+)
+
 enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
@@ -158,6 +166,9 @@ interface HistoryDao {
     suspend fun createConversationWithFirstMessage(conversation: ConversationRow, message: MessageRow) {
         require(conversation.id == message.conversationId)
         require(message.role == MessageRole.USER.name && message.status == "PENDING")
+        if (conversation.id.startsWith("synthetic-chat-")) {
+            check(!syntheticDeletionExists(conversation.id)) { "Synthetic conversation is deleted" }
+        }
         putConversation(conversation)
         putMessage(message)
     }
@@ -195,6 +206,23 @@ interface HistoryDao {
         val delay = if (retry) 1_000L shl (row.attempts - 1).coerceIn(0, 4) else 0L
         val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
         return finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
+    }
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyntheticDeletion(row: SyntheticMemoryDeletionRow): Long
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_deletions WHERE conversationId = :conversationId)")
+    suspend fun syntheticDeletionExists(conversationId: String): Boolean
+    @Query("SELECT * FROM synthetic_memory_deletions WHERE state = 'PENDING' ORDER BY requestedAt, conversationId LIMIT 64")
+    suspend fun pendingSyntheticDeletions(): List<SyntheticMemoryDeletionRow>
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_deletions WHERE state != 'COMPLETE')")
+    suspend fun hasUnresolvedSyntheticDeletion(): Boolean
+    @Query("UPDATE synthetic_memory_deletions SET state = 'COMPLETE' WHERE conversationId = :conversationId AND state = 'PENDING'")
+    suspend fun completeSyntheticDeletionRow(conversationId: String): Int
+    suspend fun completeSyntheticDeletion(conversationId: String): Boolean = completeSyntheticDeletionRow(conversationId) == 1
+    @Transaction
+    suspend fun beginSyntheticDeletion(conversationId: String, at: Long) {
+        require(conversationId.startsWith("synthetic-chat-") && conversationId.length <= 96 && conversationId.all { it.isLetterOrDigit() && it.code < 128 || it == '-' })
+        insertSyntheticDeletion(SyntheticMemoryDeletionRow(conversationId, at))
+        deleteConversationAndMessages(conversationId, at)
     }
     @Query("DELETE FROM completed_turn_outbox WHERE conversationId = :conversationId")
     suspend fun deleteCompletedTurns(conversationId: String)
@@ -236,7 +264,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 6, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, SyntheticMemoryDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 6, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -272,6 +300,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         internal val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(database: SupportSQLiteDatabase) {
                 database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(userMessageId))")
+                database.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_deletions (conversationId TEXT NOT NULL, requestedAt INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversationId))")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {

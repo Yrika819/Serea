@@ -1,0 +1,22 @@
+package app.serea.android
+
+import uniffi.serea_android_bridge.syntheticMemoryDeleteConversation
+
+/**
+ * Explicitly invoked development-fixture recovery; not a production deletion API.
+ * Room intent commits before native tombstoning. While pending, this fixture's worker
+ * refuses to dispatch. Repeating the native operation after a crash is idempotent.
+ */
+internal class SyntheticMemoryDeletionCoordinator(private val database: SereaHistoryDatabase) {
+    suspend fun begin(conversationId: String, now: Long) {
+        database.historyDao().beginSyntheticDeletion(conversationId, now)
+    }
+
+    suspend fun recoverOne(handle: ULong): Boolean {
+        val dao = database.historyDao()
+        val intent = dao.pendingSyntheticDeletions().firstOrNull() ?: return false
+        syntheticMemoryDeleteConversation(handle, intent.conversationId)
+        dao.completeSyntheticDeletion(intent.conversationId)
+        return true
+    }
+}

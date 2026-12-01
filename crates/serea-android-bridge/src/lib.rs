@@ -41,6 +41,7 @@ pub enum BridgeError {
     InvalidHandle,
     StorageUnavailable,
     InvalidSyntheticInput,
+    SyntheticConversationDeleted,
     RecoveryFailed,
     Internal,
 }
@@ -231,12 +232,10 @@ pub fn synthetic_memory_queue_completed_chat(
     with_development_memory_adapter(handle, |adapter| {
         adapter
             .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    BridgeError::InvalidSyntheticInput
-                } else {
-                    BridgeError::StorageUnavailable
-                }
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
+                std::io::ErrorKind::PermissionDenied => BridgeError::SyntheticConversationDeleted,
+                _ => BridgeError::StorageUnavailable,
             })
     })
 }
@@ -253,6 +252,28 @@ pub fn synthetic_memory_process_and_find_fixture(
             .map_err(|_| BridgeError::StorageUnavailable)?
             .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
             .unwrap_or_default())
+    })
+}
+
+/// Complete a synthetic-only conversation deletion. This does not persist Android's intent.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_delete_conversation(
+    handle: u64,
+    conversation_id: String,
+) -> Result<(), BridgeError> {
+    if !conversation_id.starts_with("synthetic-chat-")
+        || conversation_id.len() > 96
+        || !conversation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .delete_synthetic_conversation(&conversation_id, &WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)
     })
 }
 

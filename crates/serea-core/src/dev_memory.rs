@@ -473,6 +473,33 @@ impl DevMemoryAdapter {
             .map_err(|_| io::Error::other("deletion completion unavailable"))
     }
 
+    /// Return only the exact allowlisted note associated with a synthetic search term.
+    pub fn search_android_synthetic_text_fixture(
+        &self,
+        query: &str,
+        clock: &dyn Clock,
+    ) -> io::Result<String> {
+        if !matches!(query, "Kyoto" | "Lisbon") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-allowlisted synthetic query",
+            ));
+        }
+        let now = clock
+            .now_ms()
+            .map_err(|_| io::Error::other("clock unavailable"))?;
+        let page = self
+            .retrieve(P7DevTurnClass::Personal, query, now, 4096)
+            .map_err(|_| io::Error::other("synthetic retrieval unavailable"))?;
+        let expected = format!("Synthetic note: Synthetic preference: {query}");
+        Ok(page
+            .entries
+            .iter()
+            .find(|entry| entry.record.body == expected)
+            .map(|entry| format!("{}|{}", entry.record.memory_id, entry.record.body))
+            .unwrap_or_default())
+    }
+
     /// Retrieves bounded lexical results from the existing synthetic fixture.
     pub fn retrieve(
         &self,

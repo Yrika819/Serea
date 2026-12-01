@@ -33,6 +33,18 @@ fn memory_operation_holds_owner_lock_until_completion() {
     let result = synthetic_memory_process_and_find_fixture(handle, request.clone()).unwrap();
     assert_eq!(result.split('|').next(), Some(request.as_str()));
     assert!(result.contains("Lisbon"));
+    let searched = synthetic_memory_search_text_fixture(handle, "Lisbon".into()).unwrap();
+    assert!(searched.contains("Synthetic preference: Lisbon"));
+    assert!(matches!(
+        synthetic_memory_search_text_fixture(handle, "unapproved query".into()),
+        Err(BridgeError::InvalidSyntheticInput)
+    ));
+    synthetic_memory_delete_conversation(handle, "synthetic-chat-text".into()).unwrap();
+    assert!(
+        synthetic_memory_search_text_fixture(handle, "Lisbon".into())
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         synthetic_memory_queue_completed_chat_text(
             handle,

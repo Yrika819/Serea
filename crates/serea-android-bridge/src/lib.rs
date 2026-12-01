@@ -281,6 +281,23 @@ pub fn synthetic_memory_process_and_find_fixture(
     })
 }
 
+/// Search only allowlisted synthetic notes; never returns arbitrary Memory content.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_search_text_fixture(
+    handle: u64,
+    query: String,
+) -> Result<String, BridgeError> {
+    if !matches!(query.as_str(), "Kyoto" | "Lisbon") {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .search_android_synthetic_text_fixture(&query, &WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
 /// Complete a synthetic-only conversation deletion. This does not persist Android's intent.
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]

@@ -33,10 +33,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
     fun completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply() =
         synchronized(app.serea.android.core.EmbeddedCoreTestLock.monitor) {
             val context = ApplicationProvider.getApplicationContext<Context>()
-            val database = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+            val databaseName = "synthetic-joined-${java.util.UUID.randomUUID()}.db"
+            var database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
             val usage = UsageRepository(database.usageDao())
             val alias = "core-chat-history-${java.util.UUID.randomUUID()}"
-            val history = ConversationRepository(database.historyDao(), KeystoreAesGcm(alias))
+            val history = ConversationRepository(database.historyDao(), KeystoreAesGcm(alias), recordSyntheticCompletions = true)
             val conversationId = "synthetic-chat-core-${java.util.UUID.randomUUID()}"
             val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
             val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
@@ -134,14 +135,23 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     // Close and reopen the real Core before Rust queue recovery and Memory search.
                     runBlocking { checkNotNull(coreChat).close() }
                     coreChat = null
+                    database.close()
+                    database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+                    val outbox = database.historyDao()
+                    val event = checkNotNull(outbox.claimCompletedTurn("synthetic-joined-lease", 100, 200))
+                    assertEquals(conversationId, event.conversationId)
+                    assertEquals(saved.messages[0].id, event.userMessageId)
+                    assertEquals(saved.messages[1].id, event.assistantMessageId)
                     val reopened = EmbeddedCoreAdapter(context)
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
+                    assertEquals(requestId, syntheticMemoryQueueCompletedChat(reopenedHandle, event.conversationId, event.userMessageId, event.assistantMessageId))
                     val retrieved = syntheticMemoryProcessAndFindFixture(reopenedHandle)
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     assertEquals(requestId, processedRequestId)
                     assertTrue(memoryBody.contains("Kyoto"))
+                    assertTrue(outbox.finishCompletedTurn(event.userMessageId, "synthetic-joined-lease", 101, CompletedTurnOutcome.SUCCESS))
                     assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
                     val replayRequestId = syntheticMemoryQueueCompletedChat(
                         reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,
@@ -154,6 +164,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                 reopenedCore?.close()?.get(10, TimeUnit.SECONDS)
                 server.shutdown()
                 database.close()
+                context.deleteDatabase(databaseName)
                 java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
             }
         }

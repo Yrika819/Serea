@@ -139,7 +139,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,
                     )
                     assertEquals(requestId, replayRequestId)
-                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle).isEmpty())
+                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle, requestId).isEmpty())
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

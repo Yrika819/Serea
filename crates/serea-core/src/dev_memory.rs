@@ -210,18 +210,37 @@ impl DevMemoryAdapter {
         &self,
         clock: &dyn Clock,
     ) -> io::Result<Option<(String, String, String)>> {
+        self.process_android_fixture_selected(None, clock)
+    }
+
+    /// Process only the specified durable extraction request; other queue entries remain untouched.
+    pub fn process_android_synthetic_fixture_for(
+        &self,
+        request_id: &str,
+        clock: &dyn Clock,
+    ) -> io::Result<Option<(String, String, String)>> {
+        self.process_android_fixture_selected(Some(request_id), clock)
+    }
+
+    fn process_android_fixture_selected(
+        &self,
+        request_id: Option<&str>,
+        clock: &dyn Clock,
+    ) -> io::Result<Option<(String, String, String)>> {
         let _lock = lock_completion_queue(&self.queue_path)?;
         let mut queued = read_completion_queue(&self.queue_path)?;
-        let Some(conversation) = queued.first() else {
+        let Some(index) = queued.iter().position(|conversation| {
+            request_id.is_none_or(|id| stable_extraction_request_id(conversation) == id)
+        }) else {
             return Ok(None);
         };
-        let result = self.extract_completed((), conversation, clock);
+        let result = self.extract_completed((), &queued[index], clock);
         match &result.extraction {
             Err(error) if is_transient_extraction_error(error) => {
                 return Err(io::Error::other("synthetic extraction requires retry"));
             }
             Err(_) => {
-                queued.remove(0);
+                queued.remove(index);
                 write_completion_queue(&self.queue_path, &queued)?;
                 return Ok(None);
             }
@@ -236,7 +255,7 @@ impl DevMemoryAdapter {
             .map_err(|_| io::Error::other("memory retrieval failed"))?;
         let Some((memory_id, body)) = found else {
             if result.extraction == Ok(0) {
-                queued.remove(0);
+                queued.remove(index);
                 write_completion_queue(&self.queue_path, &queued)?;
                 return Ok(None);
             }
@@ -245,7 +264,7 @@ impl DevMemoryAdapter {
             ));
         };
         let found = (result.extraction_request_id, memory_id, body);
-        queued.remove(0);
+        queued.remove(index);
         write_completion_queue(&self.queue_path, &queued)?;
         Ok(Some(found))
     }

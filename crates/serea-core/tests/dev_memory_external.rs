@@ -216,6 +216,43 @@ fn android_fixture_results_follow_request_provenance_across_existing_and_pending
 }
 
 #[test]
+fn android_fixture_selects_only_requested_identity_even_when_order_is_reversed() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let second = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    assert!(
+        adapter
+            .process_android_synthetic_fixture_for("unknown-request", &clock)
+            .unwrap()
+            .is_none()
+    );
+    let second_result = adapter
+        .process_android_synthetic_fixture_for(&second, &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_result.0, second);
+    let first_result = adapter
+        .process_android_synthetic_fixture_for(&first, &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_result.0, first);
+    assert_ne!(first_result.1, second_result.1);
+    assert!(
+        adapter
+            .process_android_synthetic_fixture_for(&second, &clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn android_fixture_finds_each_request_beyond_retrieval_page_budget() {
     let scratch = Scratch::new();
     let mut clock = TestClock::at_epoch();

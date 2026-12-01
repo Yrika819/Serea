@@ -61,15 +61,16 @@ class CompletedTurnOutboxTest {
             db.close()
             db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
             val recovered = db.historyDao()
-            val retry = recovered.claimCompletedTurn("synthetic-lease-2", 20, 30)!!
+            val retry = recovered.claimCompletedTurn("synthetic-lease-1", 20, 30)!!
             assertEquals(2, retry.attempts)
-            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-1", 20, CompletedTurnOutcome.SUCCESS))
-            assertTrue(recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-2", 21, CompletedTurnOutcome.RETRY))
+            // Even accidental reuse of a lease token cannot let an older attempt acknowledge the new lease.
+            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-1", first.attempts, 20, CompletedTurnOutcome.SUCCESS))
+            assertTrue(recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-1", retry.attempts, 21, CompletedTurnOutcome.RETRY))
             assertEquals(null, recovered.claimCompletedTurn("synthetic-lease-3", 2020, 3000))
             val finalClaim = recovered.claimCompletedTurn("synthetic-lease-3", 2021, 3000)!!
             assertEquals(3, finalClaim.attempts)
             recovered.deleteConversationAndMessages("synthetic-c1", 2024)
-            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-3", 2025, CompletedTurnOutcome.SUCCESS))
+            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-3", finalClaim.attempts, 2025, CompletedTurnOutcome.SUCCESS))
             assertTrue(recovered.pendingCompletedTurns().isEmpty())
             recovered.insertCompletedTurn(CompletedTurnOutboxRow("synthetic-u2", "synthetic-c2", "synthetic-a2"))
             repeat(5) { attempt ->

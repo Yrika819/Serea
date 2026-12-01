@@ -36,7 +36,7 @@ internal class SyntheticMemoryOutboxWorker(
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
                 val finished = clock()
-                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, finished, CompletedTurnOutcome.REJECT)
+                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, CompletedTurnOutcome.REJECT)
                 return@withTransaction null
             }
             var permanentlyRejected = false
@@ -60,7 +60,7 @@ internal class SyntheticMemoryOutboxWorker(
                 result == null -> CompletedTurnOutcome.RETRY
                 else -> CompletedTurnOutcome.SUCCESS
             }
-            if (!dao.finishCompletedTurn(event.userMessageId, token, finished, outcome)) return@withTransaction null
+            if (!dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, outcome)) return@withTransaction null
             result
         }
     }

@@ -181,10 +181,10 @@ interface HistoryDao {
     }
     @Query("SELECT * FROM completed_turn_outbox WHERE userMessageId = :id")
     suspend fun completedTurn(id: String): CompletedTurnOutboxRow?
-    @Query("UPDATE completed_turn_outbox SET state = :state, nextAttemptAtMs = :nextAttemptAtMs, leaseToken = NULL, leaseUntilMs = NULL WHERE userMessageId = :id AND state = 'IN_FLIGHT' AND leaseToken = :token AND leaseUntilMs > :now")
-    suspend fun finishCompletedTurnRow(id: String, token: String, now: Long, state: String, nextAttemptAtMs: Long): Int
+    @Query("UPDATE completed_turn_outbox SET state = :state, nextAttemptAtMs = :nextAttemptAtMs, leaseToken = NULL, leaseUntilMs = NULL WHERE userMessageId = :id AND state = 'IN_FLIGHT' AND leaseToken = :token AND attempts = :attempt AND leaseUntilMs > :now")
+    suspend fun finishCompletedTurnRow(id: String, token: String, attempt: Int, now: Long, state: String, nextAttemptAtMs: Long): Int
     @Transaction
-    suspend fun finishCompletedTurn(id: String, token: String, now: Long, outcome: CompletedTurnOutcome): Boolean {
+    suspend fun finishCompletedTurn(id: String, token: String, attempt: Int, now: Long, outcome: CompletedTurnOutcome): Boolean {
         val row = completedTurn(id) ?: return false
         val retry = outcome == CompletedTurnOutcome.RETRY && row.attempts < 5
         val state = when {
@@ -194,7 +194,7 @@ interface HistoryDao {
         }
         val delay = if (retry) 1_000L shl (row.attempts - 1).coerceIn(0, 4) else 0L
         val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
-        return finishCompletedTurnRow(id, token, now, state, next) == 1
+        return finishCompletedTurnRow(id, token, attempt, now, state, next) == 1
     }
     @Query("DELETE FROM completed_turn_outbox WHERE conversationId = :conversationId")
     suspend fun deleteCompletedTurns(conversationId: String)

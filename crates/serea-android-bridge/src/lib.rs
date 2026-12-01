@@ -197,12 +197,16 @@ pub fn schema_version(handle: u64) -> Result<u32, BridgeError> {
 }
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 fn with_development_memory_adapter<T>(
+    handle: u64,
     operation: impl FnOnce(&serea_core::dev_memory::DevMemoryAdapter) -> Result<T, BridgeError>,
 ) -> Result<T, BridgeError> {
-    // Keep the owning Core alive until the fixture operation has finished.
-    // This does not identify a stale caller after a later reinitialization.
+    // Validate the caller's exact Core generation and keep it alive through the operation.
     let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
-    let (_, _, _, path) = state.current.as_ref().ok_or(BridgeError::InvalidHandle)?;
+    let (_, _, _, path) = state
+        .current
+        .as_ref()
+        .filter(|(current, _, _, _)| *current == handle)
+        .ok_or(BridgeError::InvalidHandle)?;
     let database = format!("{path}.synthetic-memory-fixture.sqlite");
     let adapter = serea_core::dev_memory::DevMemoryAdapter::open_or_recover(
         &database,
@@ -218,11 +222,12 @@ fn with_development_memory_adapter<T>(
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_queue_completed_chat(
+    handle: u64,
     conversation_id: String,
     user_message_id: String,
     assistant_message_id: String,
 ) -> Result<String, BridgeError> {
-    with_development_memory_adapter(|adapter| {
+    with_development_memory_adapter(handle, |adapter| {
         adapter
             .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
             .map_err(|_| BridgeError::StorageUnavailable)
@@ -231,8 +236,8 @@ pub fn synthetic_memory_queue_completed_chat(
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
-pub fn synthetic_memory_process_and_find_fixture() -> Result<String, BridgeError> {
-    with_development_memory_adapter(|adapter| {
+pub fn synthetic_memory_process_and_find_fixture(handle: u64) -> Result<String, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
         Ok(adapter
             .process_android_synthetic_fixture(&WallClock)
             .map_err(|_| BridgeError::StorageUnavailable)?
@@ -243,8 +248,11 @@ pub fn synthetic_memory_process_and_find_fixture() -> Result<String, BridgeError
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
-pub fn synthetic_memory_forget_fixture(memory_id: String) -> Result<bool, BridgeError> {
-    with_development_memory_adapter(|adapter| {
+pub fn synthetic_memory_forget_fixture(
+    handle: u64,
+    memory_id: String,
+) -> Result<bool, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
         adapter
             .forget_android_synthetic_fixture(&memory_id)
             .map_err(|_| BridgeError::StorageUnavailable)

@@ -382,6 +382,7 @@ if (embeddedCoreOptIn) {
     val safePath = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:${System.getProperty("user.home")}/.cargo/bin"
     val ndkHome = providers.environmentVariable("ANDROID_NDK_HOME").orNull
         ?: "${System.getProperty("user.home")}/Library/Android/sdk/ndk/28.2.13676358"
+    val syntheticMemoryIntegrationDev = providers.gradleProperty("sereaEmbeddedCoreSyntheticMemoryIntegrationDev").orNull == "true"
     val cargoTargetOverride = providers.gradleProperty("sereaEmbeddedCoreCargoTargetDir").orNull?.let {
         File(it).canonicalFile.also { path ->
             check(path.isAbsolute) { "Embedded Core Cargo target directory must be absolute." }
@@ -403,6 +404,10 @@ if (embeddedCoreOptIn) {
         }
         val cargoArgs = mutableListOf("cargo", "ndk", "-t", "x86_64", "-t", "arm64-v8a", "-P", "26", "-o", buildDir.get().dir("jniLibs").asFile.absolutePath, "build", "-p", "serea-android-bridge", "--locked")
         if (offlineDiagnostic) cargoArgs.add("--offline")
+        if (syntheticMemoryIntegrationDev) {
+            check(!offlineDiagnostic) { "Synthetic Memory integration is unavailable in offline diagnostic builds." }
+            cargoArgs.addAll(listOf("--features", "chat-memory-synthetic-integration-dev"))
+        }
         commandLine(cargoArgs)
         if (offlineDiagnostic) {
             outputs.dir(buildDir.map { it.dir("jniLibs") })

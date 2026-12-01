@@ -90,7 +90,7 @@ impl UlidSource for Ids {
 }
 struct State {
     next: u64,
-    current: Option<(u64, Core, File)>,
+    current: Option<(u64, Core, File, String)>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     next: 1,
@@ -166,13 +166,17 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
         .map_err(|_| BridgeError::RecoveryFailed)?;
     let handle = state.next;
     state.next = handle.checked_add(1).ok_or(BridgeError::Internal)?;
-    state.current = Some((handle, core, ownership));
+    state.current = Some((handle, core, ownership, path));
     Ok(handle)
 }
 #[uniffi::export]
 pub fn get_status(handle: u64) -> Result<bool, BridgeError> {
     let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
-    if state.current.as_ref().is_some_and(|(h, _, _)| *h == handle) {
+    if state
+        .current
+        .as_ref()
+        .is_some_and(|(h, _, _, _)| *h == handle)
+    {
         #[cfg(feature = "s1b-diagnostic")]
         diagnostic_gate::checkpoint()?;
         Ok(true)
@@ -183,21 +187,96 @@ pub fn get_status(handle: u64) -> Result<bool, BridgeError> {
 #[uniffi::export]
 pub fn schema_version(handle: u64) -> Result<u32, BridgeError> {
     let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
-    let (_, core, _) = state
+    let (_, core, _, _) = state
         .current
         .as_ref()
-        .filter(|(h, _, _)| *h == handle)
+        .filter(|(h, _, _, _)| *h == handle)
         .ok_or(BridgeError::InvalidHandle)?;
     core.schema_version()
         .map_err(|_| BridgeError::StorageUnavailable)
 }
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn with_development_memory_adapter<T>(
+    handle: u64,
+    operation: impl FnOnce(&serea_core::dev_memory::DevMemoryAdapter) -> Result<T, BridgeError>,
+) -> Result<T, BridgeError> {
+    // Validate the caller's exact Core generation and keep it alive through the operation.
+    let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
+    let (_, _, _, path) = state
+        .current
+        .as_ref()
+        .filter(|(current, _, _, _)| *current == handle)
+        .ok_or(BridgeError::InvalidHandle)?;
+    let database = format!("{path}.synthetic-memory-fixture.sqlite");
+    let adapter = serea_core::dev_memory::DevMemoryAdapter::open_or_recover(
+        &database,
+        format!("{database}.forget-ledger"),
+        format!("{database}.checkpoint"),
+    )
+    .map_err(|_| BridgeError::StorageUnavailable)?;
+    operation(&adapter)
+}
+
+/// Enqueue a fixed synthetic Memory fixture for a committed Android Chat identity.
+/// Only identifiers cross this bridge; Chat text and response bodies are never accepted.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_queue_completed_chat(
+    handle: u64,
+    conversation_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+) -> Result<String, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_process_and_find_fixture(
+    handle: u64,
+    request_id: String,
+) -> Result<String, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
+        Ok(adapter
+            .process_android_synthetic_fixture_for(&request_id, &WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)?
+            .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
+            .unwrap_or_default())
+    })
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_forget_fixture(
+    handle: u64,
+    memory_id: String,
+) -> Result<bool, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .forget_android_synthetic_fixture(&memory_id)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+#[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
+#[path = "../tests/support/synthetic_memory_lifecycle.rs"]
+mod synthetic_memory_lifecycle_tests;
+
 #[uniffi::export]
 pub fn close(handle: u64) -> Result<(), BridgeError> {
     let mut state = STATE.lock().map_err(|_| BridgeError::Internal)?;
-    if state.current.as_ref().is_none_or(|(h, _, _)| *h != handle) {
+    if state
+        .current
+        .as_ref()
+        .is_none_or(|(h, _, _, _)| *h != handle)
+    {
         return Err(BridgeError::InvalidHandle);
     }
-    let (_, core, _ownership) = state.current.take().ok_or(BridgeError::Internal)?;
+    let (_, core, _ownership, _path) = state.current.take().ok_or(BridgeError::Internal)?;
     core.shutdown()
         .map_err(|_| BridgeError::StorageUnavailable)?;
     Ok(())

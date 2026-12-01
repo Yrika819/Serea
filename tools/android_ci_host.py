@@ -54,12 +54,16 @@ HTTPS_FAILURE_REASONS = {
 }
 
 APT_OPTIONS = (
-    "-o", "Acquire::Retries=1",
+    "-o", "Acquire::Retries=3",
     "-o", "Acquire::http::Timeout=12",
     "-o", "Acquire::https::Timeout=12",
 )
-# Index fetch warnings must fail the update instead of continuing with partial indexes.
-APT_UPDATE_STRICT_OPTIONS = ("-o", "APT::Update::Error-Mode=any")
+# Keep enabled package indexes fail-closed while avoiding optional command-name metadata;
+# this index is unrelated to package installation and has repeatedly flaked on CI runners.
+APT_UPDATE_STRICT_OPTIONS = (
+    "-o", "APT::Update::Error-Mode=any",
+    "-o", "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+)
 # Never follow a mirror redirect to another host; official sources only. The
 # generic keys are repeated per official host because APT resolves host-specific
 # Acquire settings before the generic ones.

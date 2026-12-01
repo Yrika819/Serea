@@ -28,7 +28,7 @@ class ChatViewModelTest {
     @get:Rule val instantTaskExecutorRule = InstantTaskExecutorRule()
     private val dispatcher = StandardTestDispatcher()
 
-    private class BlockingCompleteHistory : ConversationHistoryPort {
+    private class BlockingCompleteHistory(private val failCompleteTurn: Boolean = false) : ConversationHistoryPort {
         val completeStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val releaseComplete = kotlinx.coroutines.CompletableDeferred<Unit>()
         var persistedUser: StoredMessage? = null
@@ -45,6 +45,7 @@ class ChatViewModelTest {
             persistedUser = message
         }
         override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) {
+            if (failCompleteTurn) error("simulated completion persistence failure")
             completeStarted.complete(Unit)
             releaseComplete.await()
             persistedUser = persistedUser?.copy(status = "COMPLETED")
@@ -111,6 +112,106 @@ class ChatViewModelTest {
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
+
+    @Test fun completedTurnObserverRunsOnlyAfterHistoryCommit() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        runCurrent()
+        history.completeStarted.await()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(null, history.persistedAssistant)
+
+        history.releaseComplete.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, observed.size)
+        assertEquals(
+            CompletedTurnIdentity(
+                conversationId = vm.state.value.conversation.id,
+                userMessageId = checkNotNull(history.persistedUser).id,
+                assistantMessageId = checkNotNull(history.persistedAssistant).id,
+            ),
+            observed.single(),
+        )
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+    }
+
+    @Test fun completedTurnObserverSkipsTurnWhenConversationIsNoLongerSelected() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        runCurrent()
+        history.completeStarted.await()
+
+        vm.newConversation()
+        val selectedConversationId = vm.state.value.conversation.id
+        history.releaseComplete.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(selectedConversationId, vm.state.value.conversation.id)
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+    }
+
+    @Test fun completedTurnObserverIsNotInvokedWithoutHistoryRepository() = runTest(dispatcher) {
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+    }
+
+    @Test fun completedTurnObserverFailureDoesNotDowngradeChatCompletion() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory().apply { releaseComplete.complete(Unit) }
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { throw IllegalStateException("observer failure") },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+        assertEquals(null, vm.state.value.errorMessage)
+        assertFalse(vm.state.value.isLoading)
+    }
 
     @Test fun sendsUserMessageAndDemoReply() = runTest(dispatcher) {
         val vm = ChatViewModel(object : ModelChatPort {
@@ -422,17 +523,46 @@ class ChatViewModelTest {
     }
 
     @Test fun modelFailureIsShownAndLoadingEnds() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse = throw ModelChatFailure("offline")
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "model-failure"))
         vm.updateInput("hello")
         vm.sendMessage()
         advanceUntilIdle()
         assertFalse(vm.state.value.isLoading)
         assertTrue(vm.state.value.errorMessage!!.contains("offline"))
+        assertEquals("FAILED", vm.state.value.conversation.messages.last().status)
+        assertTrue(observed.isEmpty())
+    }
+
+    @Test fun usageLimitRefusalDoesNotNotifyObserver() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                    throw UsageLimitExceededException()
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "usage-limit-refusal"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertFalse(vm.state.value.isLoading)
+        assertEquals("FAILED", vm.state.value.conversation.messages.single().status)
+        assertTrue(vm.state.value.errorMessage!!.contains("Soft Limit"))
     }
 
     @Test fun timeoutEndsLoadingWithoutAutomaticRetry() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         var calls = 0
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse {
@@ -440,18 +570,23 @@ class ChatViewModelTest {
                 kotlinx.coroutines.delay(Long.MAX_VALUE)
                 return ModelChatResponse("unreachable")
             }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "timeout"))
         vm.updateInput("hello")
         vm.sendMessage()
+        runCurrent()
         advanceTimeBy(15_001)
         advanceUntilIdle()
         assertEquals(1, calls)
         assertFalse(vm.state.value.isLoading)
         assertTrue(vm.state.value.errorMessage!!.contains("timed out"))
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.last().status)
+        assertTrue(observed.isEmpty())
     }
 
     @Test fun explicitCancelStopsWaitingAndNeverRetries() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         var calls = 0
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse {
@@ -459,7 +594,8 @@ class ChatViewModelTest {
                 kotlinx.coroutines.delay(Long.MAX_VALUE)
                 return ModelChatResponse("late")
             }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "explicit-cancel"))
         vm.updateInput("hello")
         vm.sendMessage()
         runCurrent()
@@ -469,9 +605,33 @@ class ChatViewModelTest {
         assertFalse(vm.state.value.isLoading)
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.last().status)
         assertTrue(vm.state.value.errorMessage!!.contains("may still have completed remotely"))
+        assertTrue(observed.isEmpty())
+    }
+
+    @Test fun historyCompletionFailureDoesNotNotifyObserver() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory(failCompleteTurn = true)
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "completion-failure"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertFalse(vm.state.value.isLoading)
+        assertEquals("FAILED", vm.state.value.conversation.messages.single().status)
+        assertTrue(vm.state.value.errorMessage!!.contains("failed"))
     }
 
     @Test fun cancelledRequestCannotClearLoadingOrErrorForTheNextRequest() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory().apply { releaseComplete.complete(Unit) }
+        val observed = mutableListOf<CompletedTurnIdentity>()
         val firstStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val secondStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val firstReply = kotlinx.coroutines.CompletableDeferred<ModelChatResponse>()
@@ -487,7 +647,8 @@ class ChatViewModelTest {
                         secondReply.await()
                     }
                 }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "late-result"))
         vm.updateInput("first request")
         vm.sendMessage()
         runCurrent()
@@ -510,6 +671,7 @@ class ChatViewModelTest {
         assertEquals("OUTCOME_UNKNOWN", messages[0].status)
         assertEquals("PENDING", messages[1].status)
         assertTrue(messages.none { it.text == "late first reply" })
+        assertTrue(observed.isEmpty())
         assertTrue(vm.state.value.isLoading)
         assertEquals(null, vm.state.value.errorMessage)
 
@@ -521,6 +683,14 @@ class ChatViewModelTest {
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages[0].status)
         assertEquals("COMPLETED", vm.state.value.conversation.messages[1].status)
         assertEquals("second reply", vm.state.value.conversation.messages.last().text)
+        assertEquals(
+            listOf(CompletedTurnIdentity(
+                conversationId = vm.state.value.conversation.id,
+                userMessageId = vm.state.value.conversation.messages[1].id,
+                assistantMessageId = vm.state.value.conversation.messages.last().id,
+            )),
+            observed,
+        )
     }
 
     @Test fun lateDefiniteProviderFailureAfterCancellationKeepsOutcomeUnknown() = runTest(dispatcher) {

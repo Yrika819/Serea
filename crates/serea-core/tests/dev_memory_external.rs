@@ -3,6 +3,7 @@
 //! Verifies the opt-in adapter through the public crate dependency surface.
 
 use serea_core::dev_memory::DevMemoryAdapter;
+use serea_protocol::{Clock, EpochMillis};
 use serea_storage::{
     MemoryClass, P7DevCompletedConversation, P7DevExtractionError, P7DevForgetStatus, P7DevTurn,
     P7DevTurnClass, P7DevTurnRole,
@@ -44,6 +45,18 @@ impl Drop for Scratch {
     }
 }
 
+struct FailFirstClock(AtomicU64);
+
+impl Clock for FailFirstClock {
+    fn now_ms(&self) -> Result<EpochMillis, serea_protocol::ProtocolError> {
+        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            EpochMillis::new(i64::MAX)
+        } else {
+            EpochMillis::new(0)
+        }
+    }
+}
+
 fn conversation() -> P7DevCompletedConversation {
     P7DevCompletedConversation {
         conversation_id: "synthetic-external-core-chat-1".into(),
@@ -54,6 +67,334 @@ fn conversation() -> P7DevCompletedConversation {
             text: "Synthetic external crate memory marker in Kyoto".into(),
         }],
     }
+}
+
+#[test]
+fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let conversation = conversation();
+
+    let request_id = adapter.queue_completed(&conversation).unwrap();
+    assert_eq!(adapter.queue_completed(&conversation).unwrap(), request_id);
+    assert!(
+        adapter
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    drop(adapter);
+    let reopened = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    let failed_attempt = reopened
+        .process_pending(&FailFirstClock(AtomicU64::new(0)))
+        .unwrap();
+    assert_eq!(failed_attempt.len(), 1);
+    assert_eq!(
+        failed_attempt[0].extraction,
+        Err(P7DevExtractionError::StorageFailed)
+    );
+
+    let recovered = reopened.reopen().unwrap();
+    let processed = recovered.process_pending(&clock).unwrap();
+    assert_eq!(processed.len(), 1);
+    assert_eq!(processed[0].extraction.as_ref().unwrap(), &1);
+    assert_eq!(processed[0].extraction_request_id, request_id);
+    assert!(recovered.process_pending(&clock).unwrap().is_empty());
+
+    let found = recovered
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(found.entries.len(), 1);
+    let memory_id = found.entries[0].record.memory_id.clone();
+    assert_eq!(
+        recovered
+            .forget("synthetic-queued-forget-1", &memory_id)
+            .unwrap(),
+        P7DevForgetStatus::Completed
+    );
+
+    let after_forget = reopened.reopen().unwrap();
+    assert_eq!(
+        after_forget.queue_completed(&conversation).unwrap(),
+        request_id
+    );
+    let replay = after_forget.process_pending(&clock).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(replay[0].extraction.is_err());
+    assert!(after_forget.process_pending(&clock).unwrap().is_empty());
+    assert!(
+        after_forget
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn android_fixture_results_follow_request_provenance_across_existing_and_pending_memories() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let first = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.0, first_id);
+    let second_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    let third_id = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-third".into(), "c1".into(), "c2".into())
+        .unwrap();
+    let second = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    let third = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.0, second_id);
+    assert_eq!(third.0, third_id);
+    assert_ne!(first.1, second.1);
+    assert_ne!(second.1, third.1);
+    let reopened = adapter.reopen().unwrap();
+    let entries = reopened
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap()
+        .entries;
+    for (request, memory, _) in [&first, &second, &third] {
+        let entry = entries
+            .iter()
+            .find(|entry| &entry.record.memory_id == memory)
+            .unwrap();
+        assert_eq!(
+            entry.provenance.source_task_id.as_deref(),
+            Some(format!("{request}:{memory}").as_str())
+        );
+    }
+    assert!(
+        reopened
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn android_fixture_selects_only_requested_identity_even_when_order_is_reversed() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let second = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    assert!(
+        adapter
+            .process_android_synthetic_fixture_for("unknown-request", &clock)
+            .unwrap()
+            .is_none()
+    );
+    let second_result = adapter
+        .process_android_synthetic_fixture_for(&second, &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_result.0, second);
+    let first_result = adapter
+        .process_android_synthetic_fixture_for(&first, &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_result.0, first);
+    assert_ne!(first_result.1, second_result.1);
+    assert!(
+        adapter
+            .process_android_synthetic_fixture_for(&second, &clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn android_fixture_finds_each_request_beyond_retrieval_page_budget() {
+    let scratch = Scratch::new();
+    let mut clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    for index in 0..25 {
+        if index == 19 {
+            clock
+                .advance(std::time::Duration::from_secs(86_400))
+                .unwrap();
+        }
+        let request = adapter
+            .queue_android_synthetic_fixture(
+                format!("synthetic-chat-{index}"),
+                format!("{index:02x}a"),
+                format!("{index:02x}b"),
+            )
+            .unwrap();
+        let found = adapter
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.0, request);
+    }
+}
+
+#[test]
+fn android_fixture_recovers_when_save_precedes_queue_acknowledgement() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let request = adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let saved = P7DevCompletedConversation {
+        conversation_id: "synthetic-chat-first".into(),
+        turns: vec![
+            P7DevTurn {
+                turn_id: "a1".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic fixture preference: remember Kyoto as the test destination."
+                    .into(),
+            },
+            P7DevTurn {
+                turn_id: "a2".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic fixture acknowledged Kyoto.".into(),
+            },
+        ],
+    };
+    assert_eq!(
+        adapter
+            .on_chat_result(Ok::<_, ()>(()), &saved, &clock)
+            .unwrap()
+            .extraction
+            .unwrap(),
+        1
+    );
+    let result = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.0, request);
+    assert!(
+        adapter
+            .process_android_synthetic_fixture(&clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn android_fixture_forget_is_idempotent_per_target_and_distinct_across_targets() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    adapter
+        .queue_android_synthetic_fixture("synthetic-chat-first".into(), "a1".into(), "a2".into())
+        .unwrap();
+    let first = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    adapter
+        .queue_android_synthetic_fixture("synthetic-chat-second".into(), "b1".into(), "b2".into())
+        .unwrap();
+    let second = adapter
+        .process_android_synthetic_fixture(&clock)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.1, second.1);
+    assert!(adapter.forget_android_synthetic_fixture(&first.1).unwrap());
+    assert!(adapter.forget_android_synthetic_fixture(&first.1).unwrap());
+    assert!(adapter.forget_android_synthetic_fixture(&second.1).unwrap());
+    let reopened = adapter.reopen().unwrap();
+    assert!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Kyoto",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn completion_queue_enforces_exclusive_single_writer_lock() {
+    use std::fs::OpenOptions;
+
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let lock_path = format!("{}.completed-chat-queue.lock", scratch.database().display());
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(adapter.queue_completed(&conversation()).is_err());
+    drop(lock);
+    assert!(adapter.queue_completed(&conversation()).is_ok());
+}
+
+#[test]
+fn completion_queue_rejects_input_over_the_fixture_size_limit() {
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let mut conversation = conversation();
+    conversation.turns[0].text = "x".repeat(20_000);
+    assert!(adapter.queue_completed(&conversation).is_err());
 }
 
 #[test]

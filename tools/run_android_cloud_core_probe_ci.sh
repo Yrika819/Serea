@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-method='app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
+method="${SEREA_CLOUD_CORE_METHOD:?SEREA_CLOUD_CORE_METHOD must name one exact allowlisted test method}"
+case "$method" in
+  'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
+  'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply') ;;
+  *) echo 'Refusing a method outside the exact CI allowlist.' >&2; exit 2 ;;
+esac
 target_package='app.serea.android.isolated'
 test_package='app.serea.android.isolated.test'
 runner='app.serea.android.SereaIsolatedAndroidJUnitRunner'
@@ -94,15 +99,19 @@ for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != artifact["sha256"]:
         raise SystemExit(f"APK changed after provenance verification: {path.name}")
-if record["method"] != "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage":
-    raise SystemExit("Provenance method differs from the fixed Cloud/Core allowlist")
+expected = {
+    "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
+    "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
+}
+if set(record["methods"]) != expected:
+    raise SystemExit("Provenance methods differ from the exact Cloud/Core integration allowlist")
 PY
 cleanup_needed=1
 adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-target.txt"
 adb -s "$serial" install --no-streaming "$test_apk" | tee "$evidence/install-test.txt"
 [[ "$(adb -s "$serial" shell pm path "$target_package" | tr -d '\r')" == package:* ]]
 [[ "$(adb -s "$serial" shell pm path "$test_package" | tr -d '\r')" == package:* ]]
-campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s' "$method" | sha256sum | cut -c1-10)"
 EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
   > "$evidence/fresh-namespace-seed.txt" 2>&1
 set +e
@@ -112,12 +121,9 @@ adb -s "$serial" shell am instrument -w \
   -e class "$method" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
 instrumentation_status=$?
 set -e
-if [[ "$instrumentation_status" -ne 0 ]] ||
-   ! grep -Fq 'OK (1 test)' "$evidence/instrumentation.txt" ||
-   grep -Fq 'OK (0 tests)' "$evidence/instrumentation.txt" ||
-   grep -Fq 'FAILURES!!!' "$evidence/instrumentation.txt" ||
-   grep -Fq 'INSTRUMENTATION_FAILED' "$evidence/instrumentation.txt"; then
-  echo 'Exact Cloud/Core instrumentation did not report exactly one passing test.' >&2
+if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \
+  "$instrumentation_status" "$evidence/instrumentation.txt"; then
+  echo "Exact Cloud/Core instrumentation did not report exactly one passing test: $method" >&2
   exit 1
 fi
 for firewall in iptables ip6tables; do

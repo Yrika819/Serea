@@ -138,7 +138,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     database.close()
                     database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
                     val outbox = database.historyDao()
-                    val event = checkNotNull(outbox.claimCompletedTurn("synthetic-joined-lease", 100, 200))
+                    val event = outbox.pendingCompletedTurns().single()
                     assertEquals(conversationId, event.conversationId)
                     assertEquals(saved.messages[0].id, event.userMessageId)
                     assertEquals(saved.messages[1].id, event.assistantMessageId)
@@ -146,12 +146,14 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    assertEquals(requestId, syntheticMemoryQueueCompletedChat(reopenedHandle, event.conversationId, event.userMessageId, event.assistantMessageId))
-                    val retrieved = syntheticMemoryProcessAndFindFixture(reopenedHandle)
+                    val retrieved = checkNotNull(SyntheticMemoryOutboxWorker(database).processOne(reopenedHandle, "synthetic-joined-lease", 100, 200))
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     assertEquals(requestId, processedRequestId)
                     assertTrue(memoryBody.contains("Kyoto"))
-                    assertTrue(outbox.finishCompletedTurn(event.userMessageId, "synthetic-joined-lease", 101, CompletedTurnOutcome.SUCCESS))
+                    assertTrue(outbox.pendingCompletedTurns().isEmpty())
+                    outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
+                    assertEquals(null, SyntheticMemoryOutboxWorker(database).processOne(reopenedHandle, "synthetic-rejected-lease", 102, 200))
+                    assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
                     val replayRequestId = syntheticMemoryQueueCompletedChat(
                         reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id,

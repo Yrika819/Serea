@@ -326,6 +326,9 @@ android {
         if (embeddedCoreOptIn) {
             getByName("isolated") {
                 java.srcDir("src/embeddedCore/java")
+                if (providers.gradleProperty("sereaEmbeddedCoreSyntheticMemoryIntegrationDev").orNull == "true") {
+                    java.srcDir("src/syntheticMemoryIntegrationDev/java")
+                }
                 java.srcDir(layout.buildDirectory.dir("generated/embeddedCore/kotlin"))
                 jniLibs.srcDir(layout.buildDirectory.dir("generated/embeddedCore/jniLibs"))
             }

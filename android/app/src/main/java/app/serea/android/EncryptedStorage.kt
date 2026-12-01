@@ -148,6 +148,7 @@ data class SyntheticMemoryDeletionRow(
 enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
+internal fun historyMessageBodyAad(messageId: String): String = "message:$messageId:body"
 
 @Dao
 interface HistoryDao {
@@ -401,7 +402,7 @@ internal class ConversationRepository(
     override suspend fun get(id: String): StoredConversation? = dao.conversation(id)?.let { load(it) }
     override suspend fun addMessage(message: StoredMessage) {
         dao.putMessageIfConversationIsActive(MessageRow(message.id, message.conversationId, message.role.name,
-            encrypt(message.text, "message:${message.id}:body"), message.classification.name,
+            encrypt(message.text, historyMessageBodyAad(message.id)), message.classification.name,
             message.createdAt, message.status, origin = message.origin.name,
             encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage")))
     }
@@ -410,7 +411,7 @@ internal class ConversationRepository(
         val timestamp = message.createdAt
         dao.createConversationWithFirstMessage(
             ConversationRow(id, encrypt(title, "conversation:$id:title"), timestamp, timestamp, modelId),
-            MessageRow(message.id, id, message.role.name, encrypt(message.text, "message:${message.id}:body"),
+            MessageRow(message.id, id, message.role.name, encrypt(message.text, historyMessageBodyAad(message.id)),
                 message.classification.name, timestamp, message.status, origin = message.origin.name,
                 encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage")),
         )
@@ -419,7 +420,7 @@ internal class ConversationRepository(
         require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
         dao.completePendingTurn(userMessageId, MessageRow(
             assistant.id, assistant.conversationId, assistant.role.name,
-            encrypt(assistant.text, "message:${assistant.id}:body"), assistant.classification.name,
+            encrypt(assistant.text, historyMessageBodyAad(assistant.id)), assistant.classification.name,
             assistant.createdAt, assistant.status, origin = assistant.origin.name,
             encryptedSourceLineage = encrypt(encodeSourceLineage(assistant.sourceLineage), "message:${assistant.id}:lineage"),
         ), recordCompletion = recordSyntheticCompletions)
@@ -439,7 +440,7 @@ internal class ConversationRepository(
             try {
                 val origin = DataOrigin.valueOf(message.origin)
                 StoredMessage(message.id, message.conversationId, MessageRole.valueOf(message.role),
-                    decrypt(message.encryptedBody, "message:${message.id}:body"),
+                    decrypt(message.encryptedBody, historyMessageBodyAad(message.id)),
                     DataClassification.valueOf(message.classification), message.createdAt, message.status,
                     origin, decryptSourceLineage(message))
             } catch (error: Exception) {

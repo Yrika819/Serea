@@ -8,6 +8,9 @@ import app.serea.android.core.EmbeddedCoreAdapter
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -157,7 +160,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-second", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("b1", "synthetic-chat-second", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Lisbon".toByteArray(), "message:b1".toByteArray()), "PUBLIC", 2, "PENDING"),
+                        MessageRow("b1", "synthetic-chat-second", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Lisbon".toByteArray(), "message:b1:body".toByteArray()), "PUBLIC", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("b1", MessageRow("b2", "synthetic-chat-second", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
                     val times = ArrayDeque(listOf(300L, 300L, 401L))
@@ -169,7 +172,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals("COMPLETED", outbox.completedTurn("b1")!!.state)
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-third", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("c1", "synthetic-chat-third", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:c1".toByteArray()), "PUBLIC", 2, "PENDING"),
+                        MessageRow("c1", "synthetic-chat-third", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:c1:body".toByteArray()), "PUBLIC", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("c1", MessageRow("c2", "synthetic-chat-third", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
                     var calls = 0
@@ -200,26 +203,48 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val deletedRetry = runCatching { syntheticMemoryQueueCompletedChat(reopenedHandle, "synthetic-chat-second", "b1", "b2") }.exceptionOrNull()
                     assertTrue(deletedRetry is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     assertTrue(!SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
+                    outbox.createConversationWithFirstMessage(
+                        ConversationRow("synthetic-chat-race", "ciphertext", 1, 1, "fixture"),
+                        MessageRow("race-user", "synthetic-chat-race", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Lisbon".toByteArray(), "message:race-user:body".toByteArray()), "PUBLIC", 2, "PENDING"),
+                    )
+                    outbox.completePendingTurn("race-user", MessageRow("race-assistant", "synthetic-chat-race", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    val raceWorker = SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 900L }, afterNative = {
+                        val deletionJob = CoroutineScope(Dispatchers.IO).async {
+                            val raceDeletion = SyntheticMemoryDeletionCoordinator(database)
+                            raceDeletion.begin("synthetic-chat-race", 901L)
+                            raceDeletion.recoverOne(reopenedHandle)
+                        }
+                        try {
+                            assertTrue(withTimeout(15_000L) { deletionJob.await() })
+                        } finally {
+                            deletionJob.cancel()
+                        }
+                    })
+                    assertEquals(null, raceWorker.processOne(reopenedHandle, "synthetic-delete-race", 100L))
+                    assertEquals(null, outbox.conversation("synthetic-chat-race"))
+                    assertEquals(null, outbox.completedTurn("race-user"))
+                    assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
+                    assertTrue(runCatching { syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-race", "race-user", "race-assistant", "Synthetic preference: Lisbon") }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-invalid", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("not-hex", "synthetic-chat-invalid", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:not-hex".toByteArray()), "PUBLIC", 2, "PENDING"),
+                        MessageRow("not-hex", "synthetic-chat-invalid", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:not-hex:body".toByteArray()), "PUBLIC", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("not-hex", MessageRow("d2", "synthetic-chat-invalid", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 103L }).processOne(reopenedHandle, "synthetic-invalid-lease", 97L))
                     assertEquals("REJECTED", outbox.completedTurn("not-hex")!!.state)
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-unapproved", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("e1", "synthetic-chat-unapproved", "USER", KeystoreAesGcm(alias).encrypt("not allowlisted".toByteArray(), "message:e1".toByteArray()), "PUBLIC", 2, "PENDING"),
+                        MessageRow("e1", "synthetic-chat-unapproved", "USER", KeystoreAesGcm(alias).encrypt("not allowlisted".toByteArray(), "message:e1:body".toByteArray()), "PUBLIC", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("e1", MessageRow("e2", "synthetic-chat-unapproved", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 104L }).processOne(reopenedHandle, "synthetic-unapproved-lease", 96L))
                     assertEquals("REJECTED", outbox.completedTurn("e1")!!.state)
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-unknown", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("f1", "synthetic-chat-unknown", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:f1".toByteArray()), "UNKNOWN", 2, "PENDING"),
+                        MessageRow("f1", "synthetic-chat-unknown", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Kyoto".toByteArray(), "message:f1:body".toByteArray()), "UNKNOWN", 2, "PENDING"),
                     )
                     outbox.completePendingTurn("f1", MessageRow("f2", "synthetic-chat-unknown", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 105L }).processOne(reopenedHandle, "synthetic-unknown-lease", 95L))

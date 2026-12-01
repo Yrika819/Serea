@@ -8,13 +8,15 @@ import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChatText
 
 /**
  * One explicitly invoked synthetic fixture attempt, not a production worker or scheduler.
- * The Room transaction serializes history deletion with the active JNI call in this
- * process, but does not make Room and Rust storage crash-atomic. Do not enable for real data.
+ * Claim and ack commit separately; native work never holds a Room transaction. Pending
+ * Room deletion fences fixture reads while the native tombstone is being recovered.
+ * This is not a cross-store atomic transaction. Do not enable for real data.
  */
 internal class SyntheticMemoryOutboxWorker(
     private val database: SereaHistoryDatabase,
     private val cipher: KeystoreAesGcm = KeystoreAesGcm("serea-history-v1"),
     private val clock: () -> Long = System::currentTimeMillis,
+    private val afterNative: suspend () -> Unit = {},
 ) {
     suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? {
         require(leaseDurationMs > 0)
@@ -23,43 +25,41 @@ internal class SyntheticMemoryOutboxWorker(
         val expires = started + leaseDurationMs
         val dao = database.historyDao()
         if (dao.hasUnresolvedSyntheticDeletion()) return null
-        // Commit the claim before work, so cancellation cannot roll back its attempt count.
         val event = dao.claimCompletedTurn(token, started, expires) ?: return null
-        return database.withTransaction {
+        val user = database.withTransaction {
             val current = clock()
             if (current < started || current >= expires || dao.hasUnresolvedSyntheticDeletion()) return@withTransaction null
-            val live = dao.completedTurn(event.userMessageId)
-            if (live != event) return@withTransaction null
+            if (dao.completedTurn(event.userMessageId) != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
             val messages = dao.messages(event.conversationId)
-            val user = messages.singleOrNull { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" && it.classification == "PUBLIC" }
+            val candidate = messages.singleOrNull { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" && it.classification == "PUBLIC" }
             val valid = event.conversationId.startsWith("synthetic-chat-") &&
-                conversation != null && conversation.deletedAt == null && user != null &&
+                conversation != null && candidate != null &&
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
                 val finished = clock()
                 if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, CompletedTurnOutcome.REJECT)
                 return@withTransaction null
             }
-            // Only the two literal synthetic fixtures may cross the native boundary.
-            // Never forward arbitrary decrypted Chat content through this development API.
-            var decryptionFailed = false
-            val userText = try {
-                val clear = cipher.decrypt(checkNotNull(user).encryptedBody, "message:${user.id}".toByteArray(Charsets.UTF_8))
-                try { clear.toString(Charsets.UTF_8) } finally { clear.fill(0) }
-            } catch (_: HistoryUnavailableException) {
-                decryptionFailed = true
-                null
-            }
-            if (userText != "Synthetic preference: Kyoto" && userText != "Synthetic preference: Lisbon") {
-                val finished = clock()
-                val outcome = if (decryptionFailed) CompletedTurnOutcome.RETRY else CompletedTurnOutcome.REJECT
-                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, outcome)
-                return@withTransaction null
-            }
-            var permanentlyRejected = false
-            val result = try {
-                val expected = syntheticMemoryQueueCompletedChatText(handle, event.conversationId, event.userMessageId, event.assistantMessageId, userText)
+            candidate
+        } ?: return null
+
+        // Only the two literal synthetic fixtures may cross the native boundary.
+        var decryptionFailed = false
+        val userText = try {
+            val clear = cipher.decrypt(user.encryptedBody, historyMessageBodyAad(user.id).toByteArray(Charsets.UTF_8))
+            try { clear.toString(Charsets.UTF_8) } finally { clear.fill(0) }
+        } catch (_: HistoryUnavailableException) {
+            decryptionFailed = true
+            null
+        }
+        var permanentlyRejected = !decryptionFailed && userText != "Synthetic preference: Kyoto" && userText != "Synthetic preference: Lisbon"
+        val result = if (decryptionFailed || permanentlyRejected) null else {
+            // A committed deletion intent blocks dispatch; Rust also checks its own
+            // durable tombstone if deletion completes between this check and JNI.
+            if (dao.hasUnresolvedSyntheticDeletion()) return null
+            try {
+                val expected = syntheticMemoryQueueCompletedChatText(handle, event.conversationId, event.userMessageId, event.assistantMessageId, checkNotNull(userText))
                 val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
                 retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
             } catch (cancelled: CancellationException) {
@@ -71,11 +71,16 @@ internal class SyntheticMemoryOutboxWorker(
                 permanentlyRejected = true
                 null
             } catch (_: BridgeException) {
-                // Unknown native/storage failures remain bounded retries.
                 null
             }
+        }
+        if (result != null) afterNative()
+        return database.withTransaction {
             val finished = clock()
-            if (finished < started) return@withTransaction null
+            if (finished < started || dao.hasUnresolvedSyntheticDeletion() ||
+                dao.conversation(event.conversationId) == null || dao.completedTurn(event.userMessageId) != event) {
+                return@withTransaction null
+            }
             val outcome = when {
                 permanentlyRejected -> CompletedTurnOutcome.REJECT
                 result == null -> CompletedTurnOutcome.RETRY

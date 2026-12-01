@@ -303,6 +303,111 @@ fn android_fixture_forget_is_idempotent_per_target_and_distinct_across_targets()
 }
 
 #[test]
+fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() {
+    let scratch = Scratch::new();
+    let clock = TestClock::at_epoch();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let first = P7DevCompletedConversation {
+        conversation_id: "synthetic-conversation-one".into(),
+        turns: vec![P7DevTurn {
+            turn_id: "turn-one".into(),
+            role: P7DevTurnRole::User,
+            class: P7DevTurnClass::Personal,
+            text: "Synthetic preference: prefer cycling in Oslo".into(),
+        }],
+    };
+    let second = P7DevCompletedConversation {
+        conversation_id: "synthetic-conversation-two".into(),
+        turns: vec![P7DevTurn {
+            turn_id: "turn-two".into(),
+            role: P7DevTurnRole::User,
+            class: P7DevTurnClass::Personal,
+            text: "Synthetic preference: prefer painting in Lima".into(),
+        }],
+    };
+    let first_request = adapter.queue_completed(&first).unwrap();
+    let second_request = adapter.queue_completed(&second).unwrap();
+    let results = adapter.process_pending(&clock).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|result| result.extraction.as_ref() == Ok(&1))
+    );
+    drop(adapter);
+    let recovered = DevMemoryAdapter::open_or_recover(
+        scratch.database(),
+        scratch.ledger(),
+        scratch.checkpoint(),
+    )
+    .unwrap();
+    let first_page = recovered
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Oslo",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap();
+    let second_page = recovered
+        .retrieve(
+            P7DevTurnClass::Personal,
+            "Lima",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(first_page.entries.len(), 1);
+    assert_eq!(second_page.entries.len(), 1);
+    let first_entry = &first_page.entries[0];
+    let second_entry = &second_page.entries[0];
+    assert!(first_entry.record.body.contains("cycling in Oslo"));
+    assert!(second_entry.record.body.contains("painting in Lima"));
+    assert_eq!(
+        first_entry.provenance.source_task_id.as_deref(),
+        Some(format!("{}:{}", first_request, first_entry.record.memory_id).as_str())
+    );
+    assert_eq!(
+        second_entry.provenance.source_task_id.as_deref(),
+        Some(format!("{}:{}", second_request, second_entry.record.memory_id).as_str())
+    );
+    assert_ne!(first_entry.record.memory_id, second_entry.record.memory_id);
+    assert_eq!(
+        recovered
+            .forget("synthetic-forget-oslo", &first_entry.record.memory_id)
+            .unwrap(),
+        P7DevForgetStatus::Completed
+    );
+    let reopened = recovered.reopen().unwrap();
+    assert!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Oslo",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Personal,
+                "Lima",
+                clock.now_ms().unwrap(),
+                4096
+            )
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn completion_queue_enforces_exclusive_single_writer_lock() {
     use std::fs::OpenOptions;
 

@@ -89,7 +89,11 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                             "seed-sentinel" -> seedDebugSentinel(context, repository, token)
                             "verify-sentinel" -> verifyDebugSentinel(context, repository, token)
                             "prepare" -> { prepare(context, repository, token); prepareTasks(context) }
-                            "verify" -> { verify(context, repository, token); verifyTasks(context) }
+                            "verify" -> {
+                                verify(context, repository, token) { operation = it }
+                                operation = "verify tasks"
+                                verifyTasks(context)
+                            }
                             "delete-all" -> {
                                 repository.create("process-death-unrelated", "Unrelated history before Delete All")
                                 repository.deleteAll()
@@ -421,25 +425,32 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox(context, token, base)
     }
 
-    private suspend fun verify(context: Context, repository: ConversationRepository, token: String) {
+    private suspend fun verify(context: Context, repository: ConversationRepository, token: String, stage: (String) -> Unit) {
+        stage("verify completed history")
         val completed = checkNotNull(repository.get("process-death-complete"))
         check(completed.messages.map { it.id } == listOf("pd-user", "pd-assistant"))
         check(completed.messages.last().text == "completed answer")
+        stage("verify pending history")
         val pending = checkNotNull(repository.get("process-death-pending"))
         check(pending.messages.count { it.id == "pd-pending" } == 1)
         // MainActivity startup must have converted the orphan and never retried it.
         check(pending.messages.single().status == "OUTCOME_UNKNOWN")
         check(repository.get("process-death-deleted") == null)
+        stage("verify model selection")
         val selection = ModelSelectionSettings(context.getSharedPreferences("model_selection", Context.MODE_PRIVATE)).load()
         check(selection.mode == ModelSelectionMode.MANUAL)
         check(selection.autoPolicy == AutoRoutingPolicy.COST_PRIORITY)
         check(selection.manualModelId == "fixture/deleted-after-upgrade")
         check(selection.maxEstimatedCost == 0.25 && selection.budgetCurrencyCode == "USD")
         check(AdaptiveModelRouter(LocalModelCatalog()).select(RoutingRequest("hello"), selection).model == null)
+        stage("verify usage recovery")
         val usage = UsageRepository(SereaHistoryDatabase.open(context).usageDao())
         check(usage.snapshot().uncertainRequests >= 1)
         check(SereaHistoryDatabase.open(context).usageDao().reservation("process-death-usage-$token")?.state == "OUTCOME_UNKNOWN")
-        if (context.packageName == ISOLATED_PACKAGE) verifySyntheticOutbox(context, token)
+        if (context.packageName == ISOLATED_PACKAGE) {
+            stage("verify synthetic outbox recovery")
+            verifySyntheticOutbox(context, token)
+        }
     }
 
     private fun syntheticOutboxIds(token: String): Triple<String, String, String> {
@@ -456,14 +467,16 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val history = ConversationRepository(dao, KeystoreAesGcm("serea-history-v1"), recordSyntheticCompletions = true)
         history.createWithFirstMessage(conversationId, "Synthetic outbox process death", StoredMessage(
             userId, conversationId, MessageRole.USER, "Synthetic process-death prompt", DataClassification.PUBLIC,
-            base + 40, "PENDING", DataOrigin.USER_AUTHORED,
+            base - 2, "PENDING", DataOrigin.USER_AUTHORED,
         ))
         history.completeTurn(userId, StoredMessage(
             assistantId, conversationId, MessageRole.ASSISTANT, "Synthetic process-death answer", DataClassification.PUBLIC,
-            base + 41, "COMPLETED", DataOrigin.MODEL_OUTPUT,
+            base - 1, "COMPLETED", DataOrigin.MODEL_OUTPUT,
         ))
         val first = checkNotNull(dao.claimCompletedTurn("synthetic-process-lease", 10L, 20L))
         check(first.userMessageId == userId && first.assistantMessageId == assistantId && first.attempts == 1)
+        // Startup recovery deliberately opens the latest pending conversation.
+        check(dao.conversations().firstOrNull()?.id == "process-death-pending")
     }
 
     private suspend fun verifySyntheticOutbox(context: Context, token: String) {

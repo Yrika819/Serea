@@ -196,22 +196,21 @@ pub fn schema_version(handle: u64) -> Result<u32, BridgeError> {
         .map_err(|_| BridgeError::StorageUnavailable)
 }
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-fn development_memory_adapter() -> Result<serea_core::dev_memory::DevMemoryAdapter, BridgeError> {
-    let path = {
-        let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
-        state
-            .current
-            .as_ref()
-            .map(|(_, _, _, path)| path.clone())
-            .ok_or(BridgeError::InvalidHandle)?
-    };
+fn with_development_memory_adapter<T>(
+    operation: impl FnOnce(&serea_core::dev_memory::DevMemoryAdapter) -> Result<T, BridgeError>,
+) -> Result<T, BridgeError> {
+    // Keep the owning Core alive until the fixture operation has finished.
+    // This does not identify a stale caller after a later reinitialization.
+    let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
+    let (_, _, _, path) = state.current.as_ref().ok_or(BridgeError::InvalidHandle)?;
     let database = format!("{path}.synthetic-memory-fixture.sqlite");
-    serea_core::dev_memory::DevMemoryAdapter::open_or_recover(
+    let adapter = serea_core::dev_memory::DevMemoryAdapter::open_or_recover(
         &database,
         format!("{database}.forget-ledger"),
         format!("{database}.checkpoint"),
     )
-    .map_err(|_| BridgeError::StorageUnavailable)
+    .map_err(|_| BridgeError::StorageUnavailable)?;
+    operation(&adapter)
 }
 
 /// Enqueue a fixed synthetic Memory fixture for a committed Android Chat identity.
@@ -223,29 +222,59 @@ pub fn synthetic_memory_queue_completed_chat(
     user_message_id: String,
     assistant_message_id: String,
 ) -> Result<String, BridgeError> {
-    development_memory_adapter()?
-        .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
-        .map_err(|_| BridgeError::StorageUnavailable)
+    with_development_memory_adapter(|adapter| {
+        adapter
+            .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_process_and_find_fixture() -> Result<String, BridgeError> {
-    let adapter = development_memory_adapter()?;
-    Ok(adapter
-        .process_android_synthetic_fixture(&WallClock)
-        .map_err(|_| BridgeError::StorageUnavailable)?
-        .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
-        .unwrap_or_default())
+    with_development_memory_adapter(|adapter| {
+        Ok(adapter
+            .process_android_synthetic_fixture(&WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)?
+            .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
+            .unwrap_or_default())
+    })
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_forget_fixture(memory_id: String) -> Result<bool, BridgeError> {
-    let adapter = development_memory_adapter()?;
-    adapter
-        .forget_android_synthetic_fixture(&memory_id)
-        .map_err(|_| BridgeError::StorageUnavailable)
+    with_development_memory_adapter(|adapter| {
+        adapter
+            .forget_android_synthetic_fixture(&memory_id)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+#[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
+mod synthetic_memory_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn memory_operation_holds_owner_lock_until_completion() {
+        let dir = std::env::temp_dir().join(format!("serea-memory-owner-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let handle = initialize(dir.join("core.db").to_string_lossy().into_owned()).unwrap();
+        with_development_memory_adapter(|_| {
+            assert!(matches!(
+                STATE.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        })
+        .unwrap();
+        close(handle).unwrap();
+        assert!(matches!(
+            with_development_memory_adapter(|_| Ok(())),
+            Err(BridgeError::InvalidHandle)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[uniffi::export]

@@ -205,10 +205,12 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(!SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
                     outbox.createConversationWithFirstMessage(
                         ConversationRow("synthetic-chat-race", "ciphertext", 1, 1, "fixture"),
-                        MessageRow("race-user", "synthetic-chat-race", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Lisbon".toByteArray(), "message:race-user:body".toByteArray()), "PUBLIC", 2, "PENDING"),
+                        MessageRow("a11", "synthetic-chat-race", "USER", KeystoreAesGcm(alias).encrypt("Synthetic preference: Lisbon".toByteArray(), historyMessageBodyAad("a11").toByteArray()), "PUBLIC", 2, "PENDING"),
                     )
-                    outbox.completePendingTurn("race-user", MessageRow("race-assistant", "synthetic-chat-race", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    outbox.completePendingTurn("a11", MessageRow("a12", "synthetic-chat-race", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"), recordCompletion = true)
+                    var raceCallbackReached = false
                     val raceWorker = SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 900L }, afterNative = {
+                        raceCallbackReached = true
                         val deletionJob = CoroutineScope(Dispatchers.IO).async {
                             val raceDeletion = SyntheticMemoryDeletionCoordinator(database)
                             ConversationRepository(outbox, KeystoreAesGcm(alias), recordSyntheticCompletions = true)
@@ -222,10 +224,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         }
                     })
                     assertEquals(null, raceWorker.processOne(reopenedHandle, "synthetic-delete-race", 100L))
+                    assertTrue("native completion callback was not reached", raceCallbackReached)
                     assertEquals(null, outbox.conversation("synthetic-chat-race"))
-                    assertEquals(null, outbox.completedTurn("race-user"))
+                    assertEquals(null, outbox.completedTurn("a11"))
                     assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
-                    assertTrue(runCatching { syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-race", "race-user", "race-assistant", "Synthetic preference: Lisbon") }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
+                    assertTrue(runCatching { syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-race", "a11", "a12", "Synthetic preference: Lisbon") }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())

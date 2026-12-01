@@ -126,7 +126,12 @@ data class CompletedTurnOutboxRow(
     val conversationId: String,
     val assistantMessageId: String,
     val state: String = "PENDING",
+    val attempts: Int = 0,
+    val leaseToken: String? = null,
+    val leaseUntilMs: Long? = null,
 )
+
+enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
 
@@ -159,6 +164,25 @@ interface HistoryDao {
     suspend fun insertCompletedTurn(row: CompletedTurnOutboxRow)
     @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' ORDER BY userMessageId LIMIT 64")
     suspend fun pendingCompletedTurns(): List<CompletedTurnOutboxRow>
+    @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now) ORDER BY userMessageId LIMIT 1")
+    suspend fun nextClaimableCompletedTurn(now: Long): CompletedTurnOutboxRow?
+    @Query("UPDATE completed_turn_outbox SET state = 'IN_FLIGHT', leaseToken = :token, leaseUntilMs = :until, attempts = attempts + 1 WHERE userMessageId = :id AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
+    suspend fun claimCompletedTurnRow(id: String, token: String, now: Long, until: Long): Int
+    @Transaction
+    suspend fun claimCompletedTurn(token: String, now: Long, until: Long): CompletedTurnOutboxRow? {
+        require(token.isNotBlank() && until > now)
+        val next = nextClaimableCompletedTurn(now) ?: return null
+        if (claimCompletedTurnRow(next.userMessageId, token, now, until) != 1) return null
+        return next.copy(state = "IN_FLIGHT", attempts = next.attempts + 1, leaseToken = token, leaseUntilMs = until)
+    }
+    @Query("UPDATE completed_turn_outbox SET state = :state, leaseToken = NULL, leaseUntilMs = NULL WHERE userMessageId = :id AND state = 'IN_FLIGHT' AND leaseToken = :token AND leaseUntilMs > :now")
+    suspend fun finishCompletedTurnRow(id: String, token: String, now: Long, state: String): Int
+    suspend fun finishCompletedTurn(id: String, token: String, now: Long, outcome: CompletedTurnOutcome): Boolean =
+        finishCompletedTurnRow(id, token, now, when (outcome) {
+            CompletedTurnOutcome.SUCCESS -> "COMPLETED"
+            CompletedTurnOutcome.RETRY -> "PENDING"
+            CompletedTurnOutcome.REJECT -> "REJECTED"
+        }) == 1
     @Query("DELETE FROM completed_turn_outbox WHERE conversationId = :conversationId")
     suspend fun deleteCompletedTurns(conversationId: String)
     @Query("DELETE FROM completed_turn_outbox")
@@ -234,7 +258,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         }
         internal val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(database: SupportSQLiteDatabase) {
-                database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(userMessageId))")
+                database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(userMessageId))")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {

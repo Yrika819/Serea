@@ -53,9 +53,23 @@ class CompletedTurnOutboxTest {
             assertEquals(listOf("synthetic-u1"), dao.pendingCompletedTurns().map { it.userMessageId })
             db.close()
             db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
-            assertEquals(listOf("synthetic-a1"), db.historyDao().pendingCompletedTurns().map { it.assistantMessageId })
-            db.historyDao().deleteConversationAndMessages("synthetic-c1", 4)
-            assertTrue(db.historyDao().pendingCompletedTurns().isEmpty())
+            val reopened = db.historyDao()
+            assertEquals(listOf("synthetic-a1"), reopened.pendingCompletedTurns().map { it.assistantMessageId })
+            val first = reopened.claimCompletedTurn("synthetic-lease-1", 10, 20)!!
+            assertEquals(1, first.attempts)
+            assertEquals(null, reopened.claimCompletedTurn("synthetic-lease-2", 19, 30))
+            db.close()
+            db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
+            val recovered = db.historyDao()
+            val retry = recovered.claimCompletedTurn("synthetic-lease-2", 20, 30)!!
+            assertEquals(2, retry.attempts)
+            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-1", 20, CompletedTurnOutcome.SUCCESS))
+            assertTrue(recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-2", 21, CompletedTurnOutcome.RETRY))
+            val finalClaim = recovered.claimCompletedTurn("synthetic-lease-3", 22, 30)!!
+            assertEquals(3, finalClaim.attempts)
+            recovered.deleteConversationAndMessages("synthetic-c1", 24)
+            assertTrue(!recovered.finishCompletedTurn("synthetic-u1", "synthetic-lease-3", 25, CompletedTurnOutcome.SUCCESS))
+            assertTrue(recovered.pendingCompletedTurns().isEmpty())
         } finally {
             db.close()
             context.deleteDatabase(name)

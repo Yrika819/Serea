@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 6,
-    "identityHash": "adaeb3ffa9bd7651b7a576ed1c88f548",
+    "identityHash": "602d68c9bfc495bcb1b2baddc18e9732",
     "entities": [
       {
         "tableName": "conversations",
@@ -131,7 +131,7 @@
       },
       {
         "tableName": "completed_turn_outbox",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`userMessageId` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `assistantMessageId` TEXT NOT NULL, `state` TEXT NOT NULL, PRIMARY KEY(`userMessageId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`userMessageId` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `assistantMessageId` TEXT NOT NULL, `state` TEXT NOT NULL, `attempts` INTEGER NOT NULL, `leaseToken` TEXT, `leaseUntilMs` INTEGER, PRIMARY KEY(`userMessageId`))",
         "fields": [
           {
             "fieldPath": "userMessageId",
@@ -156,6 +156,22 @@
             "columnName": "state",
             "affinity": "TEXT",
             "notNull": true
+          },
+          {
+            "fieldPath": "attempts",
+            "columnName": "attempts",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "leaseToken",
+            "columnName": "leaseToken",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "leaseUntilMs",
+            "columnName": "leaseUntilMs",
+            "affinity": "INTEGER"
           }
         ],
         "primaryKey": {
@@ -481,7 +497,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'adaeb3ffa9bd7651b7a576ed1c88f548')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '602d68c9bfc495bcb1b2baddc18e9732')"
     ]
   }
 }

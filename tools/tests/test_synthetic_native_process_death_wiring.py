@@ -43,11 +43,20 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
 
     def test_host_requires_native_boundary_and_a_different_process(self):
         version = subprocess.run(['/bin/bash', '-c', '(( BASH_VERSINFO[0] >= 4 ))'], capture_output=True)
-        if version.returncode != 0:
-            self.skipTest('The disposable-emulator guard requires Bash 4+ (GitHub Actions uses Bash 5).')
-        script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'
+        production_script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            script = production_script
+            if version.returncode != 0:
+                # Bash 3 cannot execute the real guard's mapfile. Exercise only the
+                # host state machine with an explicit test double; Linux CI still
+                # executes the real guard with Bash 5, and guard refusal is tested above.
+                script = root / production_script.name
+                script.write_text(production_script.read_text())
+                (root / 'assert_disposable_android_emulator.sh').write_text(
+                    '[[ "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]] || return 1\n'
+                    'export ANDROID_SERIAL=emulator-5554\n'
+                )
             adb = root / 'adb'
             adb.write_text('''#!/bin/sh
 if [ "$1" = "-s" ]; then shift 2; fi

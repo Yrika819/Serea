@@ -226,6 +226,25 @@ class ChatViewModelTest {
         assertFalse(vm.state.value.isLoading)
     }
 
+    @Test fun directlyTypedMessageHasUserAuthoredLineageButRemainsUnclassified() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                requests += request
+                return ModelChatResponse("synthetic reply")
+            }
+        })
+        vm.updateInput("synthetic typed input")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val user = vm.state.value.conversation.messages.first()
+        assertEquals(DataOrigin.USER_AUTHORED, user.origin)
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), user.sourceLineage)
+        assertEquals(DataClassification.UNKNOWN, user.classification)
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), requests.single().bodySourceLineage)
+    }
+
     @Test fun providerPrefillWithoutTrustedHandoffCannotReachChatRoute() = runTest(dispatcher) {
         val requests = mutableListOf<ModelChatRequest>()
         val vm = ChatViewModel(object : ModelChatPort {

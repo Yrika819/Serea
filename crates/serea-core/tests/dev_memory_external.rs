@@ -321,8 +321,9 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
             .len(),
         1
     );
+    let replay = retry_transient_queue_lock(|| reopened.queue_completed(&first));
     assert_eq!(
-        reopened.queue_completed(&first).unwrap_err().kind(),
+        replay.unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
     let late = reopened

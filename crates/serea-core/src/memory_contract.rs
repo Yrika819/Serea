@@ -172,3 +172,90 @@ pub fn assess_memory_source_lineage(
     }
     Ok(classification)
 }
+
+/// Content-free result of validating a Memory operation's identity tuple and
+/// supplied source metadata. This is deliberately not an admission capability:
+/// callers must separately authenticate the owner and verify that the metadata
+/// describes the actual durable Chat rows before extraction, storage, retrieval,
+/// or dispatch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MemoryOperationPreflight {
+    identity: MemoryOperationIdentity,
+    classification: DataClass,
+}
+
+impl MemoryOperationPreflight {
+    /// Stable operation identity. Treat as sensitive correlatable metadata.
+    pub fn identity(&self) -> MemoryOperationIdentity {
+        self.identity
+    }
+
+    /// Conservative maximum sensitivity of the supplied eligible lineage.
+    pub fn classification(&self) -> DataClass {
+        self.classification
+    }
+}
+
+impl fmt::Debug for MemoryOperationPreflight {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryOperationPreflight")
+            .field("identity", &self.identity)
+            .field("classification", &self.classification)
+            .finish()
+    }
+}
+
+/// Content-free validation error; it never contains identifiers or source text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryPreflightError {
+    /// Operation identity references or contract version are invalid.
+    Identity(MemoryOperationIdentityError),
+    /// Source lineage is empty, oversized, or outside the conservative policy.
+    Source(MemorySourceError),
+}
+
+impl fmt::Display for MemoryPreflightError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Identity(_) => "invalid memory operation identity",
+            Self::Source(_) => "memory source lineage is not eligible",
+        })
+    }
+}
+
+impl std::error::Error for MemoryPreflightError {}
+
+/// Validate an owner-scoped operation tuple and a bounded, caller-verified
+/// source lineage without reading content or activating any Memory subsystem.
+///
+/// This pure preflight does **not** authenticate `owner`, prove that identifiers
+/// refer to durable records, establish that the supplied metadata is true,
+/// authorize extraction/storage, or grant egress. A trusted host must do each of
+/// those independently before using the result. No default host authority is
+/// provided.
+pub fn preflight_memory_operation(
+    owner: &str,
+    conversation: &str,
+    user_message: &str,
+    assistant_message: &str,
+    generation: u64,
+    contract_version: u32,
+    sources: &[MemorySourceMetadata],
+) -> Result<MemoryOperationPreflight, MemoryPreflightError> {
+    let classification =
+        assess_memory_source_lineage(sources).map_err(MemoryPreflightError::Source)?;
+    let identity = MemoryOperationIdentity::new(
+        owner,
+        conversation,
+        user_message,
+        assistant_message,
+        generation,
+        contract_version,
+    )
+    .map_err(MemoryPreflightError::Identity)?;
+    Ok(MemoryOperationPreflight {
+        identity,
+        classification,
+    })
+}

@@ -11,6 +11,9 @@ data class ContextMessage(
     val conversationId: String? = null,
     /** Immediate and inherited sources; model output without recorded ancestry fails closed. */
     val sourceLineage: Set<DataOrigin> = defaultSourceLineage(origin),
+    /** Memory record identity and originating conversation remain available for audit. */
+    val memoryId: String? = null,
+    val sourceConversationId: String? = null,
 )
 
 internal fun defaultSourceLineage(origin: DataOrigin): Set<DataOrigin> = when (origin) {
@@ -18,22 +21,38 @@ internal fun defaultSourceLineage(origin: DataOrigin): Set<DataOrigin> = when (o
     else -> setOf(origin)
 }
 
+/** Optional local Memory context source. The production default is deliberately empty. */
+internal fun interface MemoryContextPort {
+    suspend fun contextFor(conversationId: String, query: String): List<ContextMessage>
+}
+
+internal object DisabledMemoryContextPort : MemoryContextPort {
+    override suspend fun contextFor(conversationId: String, query: String): List<ContextMessage> = emptyList()
+}
+
 /** Bounded, chronological context construction for the Android-only conversation engine. */
 object ChatContextBuilder {
     const val MAX_INPUT_CHARS = 12_000
     const val MAX_CONTEXT_TOKENS = 4_096
     const val MAX_CONTEXT_CHARS = MAX_CONTEXT_TOKENS
+    const val MAX_MEMORY_CONTEXT_ITEMS = 16
 
     /**
      * Includes only completed turns. Newest turns win when the approximate token budget is
      * exhausted; an oldest partial turn may be clipped at a Unicode code point boundary.
      */
-    fun build(history: List<ChatMessage>, currentInput: String = "", expectedConversationId: String? = null): List<ContextMessage> {
+    fun build(
+        history: List<ChatMessage>,
+        currentInput: String = "",
+        expectedConversationId: String? = null,
+        additionalContext: List<ContextMessage> = emptyList(),
+    ): List<ContextMessage> {
         val remaining = (MAX_CONTEXT_CHARS - currentInput.length).coerceAtLeast(0)
-        return selectRecent(history.map { message ->
+        val historyContext = history.map { message ->
             ContextMessage(message.role, message.text, message.classification, message.id, message.origin,
                 message.status, message.conversationId, message.sourceLineage.toSet())
-        }, remaining, expectedConversationId)
+        }
+        return selectRecent(historyContext + additionalContext, remaining, expectedConversationId)
     }
 
     /**
@@ -48,9 +67,10 @@ object ChatContextBuilder {
         model: ModelDescriptor,
         requestedOutputTokens: Int,
         maxInputTokens: Long? = null,
+        additionalContext: List<ContextMessage> = emptyList(),
     ): List<ContextMessage> {
         val budget = historyCharacterBudget(model.contextWindow.knownInt(), currentInput, requestedOutputTokens, maxInputTokens)
-        return build(history, currentInput, expectedConversationId, budget)
+        return build(history, currentInput, expectedConversationId, budget, additionalContext)
     }
 
     private fun build(
@@ -58,10 +78,14 @@ object ChatContextBuilder {
         currentInput: String,
         expectedConversationId: String?,
         historyCharacterBudget: Int,
-    ): List<ContextMessage> = selectRecent(history.map { message ->
-        ContextMessage(message.role, message.text, message.classification, message.id, message.origin,
-            message.status, message.conversationId, message.sourceLineage.toSet())
-    }, historyCharacterBudget, expectedConversationId)
+        additionalContext: List<ContextMessage>,
+    ): List<ContextMessage> {
+        val historyContext = history.map { message ->
+            ContextMessage(message.role, message.text, message.classification, message.id, message.origin,
+                message.status, message.conversationId, message.sourceLineage.toSet())
+        }
+        return selectRecent(historyContext + additionalContext, historyCharacterBudget, expectedConversationId)
+    }
 
     /** Trims an already-built history list after routing while preserving all retained metadata. */
     internal fun fitForModel(

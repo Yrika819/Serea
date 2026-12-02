@@ -22,6 +22,29 @@ const MAX_QUEUE_BYTES: usize = 256 * 1024;
 const MAX_FIXTURE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_FIXTURE_TURNS: usize = 32;
 
+fn fixture_source_message_id(lineage: &str) -> Option<&str> {
+    let first_citation = lineage
+        .strip_prefix("p7-conversation-v1|")?
+        .split('|')
+        .nth(1)?;
+    let (length, attributed_source) = first_citation.split_once(':')?;
+    let (source_id, attribution) = attributed_source.split_once(':')?;
+    if length.parse::<usize>().ok()? != source_id.len()
+        || source_id.is_empty()
+        || source_id.len() > 64
+        || !source_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        || !matches!(
+            attribution,
+            "PUBLIC:USER_AUTHORED" | "PERSONAL:USER_AUTHORED"
+        )
+    {
+        return None;
+    }
+    Some(source_id)
+}
+
 /// Independent development adapter around the C-08 synthetic P7 connection.
 ///
 /// It does not alter Core initialization, Store ownership, TaskEngine,
@@ -202,6 +225,7 @@ impl DevMemoryAdapter {
             assistant_message_id,
             "Synthetic fixture preference: remember Kyoto as the test destination.",
             "Synthetic fixture acknowledged Kyoto.",
+            P7DevTurnClass::Personal,
         )
     }
 
@@ -213,11 +237,15 @@ impl DevMemoryAdapter {
         user_message_id: String,
         assistant_message_id: String,
         user_text: String,
+        memory_class: String,
+        user_source_origin: String,
     ) -> io::Result<String> {
         if !matches!(
             user_text.as_str(),
             "Synthetic preference: Kyoto" | "Synthetic preference: Lisbon"
-        ) {
+        ) || !matches!(memory_class.as_str(), "PUBLIC" | "PERSONAL")
+            || user_source_origin != "USER_AUTHORED"
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "non-allowlisted synthetic fixture text",
@@ -229,6 +257,11 @@ impl DevMemoryAdapter {
             assistant_message_id,
             &user_text,
             "Synthetic fixture acknowledged.",
+            if memory_class == "PUBLIC" {
+                P7DevTurnClass::Public
+            } else {
+                P7DevTurnClass::Personal
+            },
         )
     }
 
@@ -239,6 +272,7 @@ impl DevMemoryAdapter {
         assistant_message_id: String,
         user_text: &str,
         assistant_text: &str,
+        class: P7DevTurnClass,
     ) -> io::Result<String> {
         if !conversation_id.starts_with("synthetic-chat-")
             || conversation_id.len() > 96
@@ -266,13 +300,13 @@ impl DevMemoryAdapter {
                 serea_storage::P7DevTurn {
                     turn_id: user_message_id,
                     role: serea_storage::P7DevTurnRole::User,
-                    class: serea_storage::P7DevTurnClass::Personal,
+                    class,
                     text: user_text.into(),
                 },
                 serea_storage::P7DevTurn {
                     turn_id: assistant_message_id,
                     role: serea_storage::P7DevTurnRole::Assistant,
-                    class: serea_storage::P7DevTurnClass::Personal,
+                    class,
                     text: assistant_text.into(),
                 },
             ],
@@ -477,9 +511,10 @@ impl DevMemoryAdapter {
     pub fn search_android_synthetic_text_fixture(
         &self,
         query: &str,
+        class: &str,
         clock: &dyn Clock,
     ) -> io::Result<String> {
-        if !matches!(query, "Kyoto" | "Lisbon") {
+        if !matches!(query, "Kyoto" | "Lisbon") || !matches!(class, "PUBLIC" | "PERSONAL") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "non-allowlisted synthetic query",
@@ -489,14 +524,29 @@ impl DevMemoryAdapter {
             .now_ms()
             .map_err(|_| io::Error::other("clock unavailable"))?;
         let page = self
-            .retrieve(P7DevTurnClass::Personal, query, now, 4096)
+            .retrieve(
+                if class == "PUBLIC" {
+                    P7DevTurnClass::Public
+                } else {
+                    P7DevTurnClass::Personal
+                },
+                query,
+                now,
+                4096,
+            )
             .map_err(|_| io::Error::other("synthetic retrieval unavailable"))?;
         let expected = format!("Synthetic note: Synthetic preference: {query}");
         Ok(page
             .entries
             .iter()
             .find(|entry| entry.record.body == expected)
-            .map(|entry| format!("{}|{}", entry.record.memory_id, entry.record.body))
+            .and_then(|entry| {
+                let source_id = fixture_source_message_id(&entry.provenance.source_id)?;
+                Some(format!(
+                    "{}|{}|{}",
+                    entry.record.memory_id, entry.record.body, source_id
+                ))
+            })
             .unwrap_or_default())
     }
 

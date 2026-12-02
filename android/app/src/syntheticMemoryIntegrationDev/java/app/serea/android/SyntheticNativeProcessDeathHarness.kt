@@ -47,8 +47,8 @@ internal object SyntheticNativeProcessDeathHarness {
                 val worker = SyntheticMemoryOutboxWorker(database, cipher, clock = { 10L }, afterNative = {
                     val claimed = checkNotNull(dao.completedTurn(USER_ID))
                     check(claimed.state == "IN_FLIGHT" && claimed.attempts == 1)
-                    val found = syntheticMemorySearchTextFixture(handle, "Kyoto").split('|', limit = 2)
-                    check(found.size == 2 && found[0].isNotBlank() && found[1] == "Synthetic note: Synthetic preference: Kyoto")
+                    val found = syntheticMemorySearchTextFixture(handle, "Kyoto", "PUBLIC").split('|', limit = 3)
+                    check(found.size == 3 && found[0].isNotBlank() && found[1] == "Synthetic note: Synthetic preference: Kyoto" && found[2] == USER_ID)
                     check(preferences.edit().putString("memoryId", found[0]).putInt("pid", Process.myPid()).commit())
                     Log.i("SereaNativeDeath", "NATIVE_SAVED:$requestId")
                     Process.killProcess(Process.myPid())
@@ -74,7 +74,7 @@ internal object SyntheticNativeProcessDeathHarness {
                 check(parts.size == 3 && parts[1] == memoryId && parts[2] == "Synthetic note: Synthetic preference: Kyoto")
                 val completed = checkNotNull(dao.completedTurn(USER_ID))
                 check(completed.state == "COMPLETED" && completed.attempts == 2)
-                check(syntheticMemorySearchTextFixture(handle, "Kyoto") == "$memoryId|Synthetic note: Synthetic preference: Kyoto")
+                check(syntheticMemorySearchTextFixture(handle, "Kyoto", "PUBLIC") == "$memoryId|Synthetic note: Synthetic preference: Kyoto|$USER_ID")
                 core.close().get(20, TimeUnit.SECONDS)
             }
             else -> error("Unsupported synthetic native process-death phase")

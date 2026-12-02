@@ -139,6 +139,12 @@ class SecurityPortsTest {
         assertEquals(EgressContractDecision.CLASSIFICATION_DENIED, ChatEgressGate.evaluate(contract(context = listOf(
             ContextMessage(MessageRole.USER, "private", DataClassification.PRIVATE, "source", DataOrigin.USER_AUTHORED),
         )), now).decision)
+        assertEquals(EgressContractDecision.CLASSIFICATION_DENIED, ChatEgressGate.evaluate(contract(context = listOf(
+            ContextMessage(
+                MessageRole.USER, "personal memory", DataClassification.PERSONAL, "memory-source",
+                DataOrigin.USER_AUTHORED, sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            ),
+        )), now).decision)
         assertEquals(EgressContractDecision.CONTENT_MISMATCH, ChatEgressGate.evaluate(contract(context = listOf(
             ContextMessage(MessageRole.USER, "partial", DataClassification.PUBLIC, "source", DataOrigin.USER_AUTHORED, "PENDING"),
         )), now).decision)

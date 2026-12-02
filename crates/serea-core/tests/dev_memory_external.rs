@@ -583,6 +583,8 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "a1".into(),
             "a2".into(),
             "Synthetic preference: Kyoto".into(),
+            "PUBLIC".into(),
+            "USER_AUTHORED".into(),
         )
         .unwrap();
     let second = adapter
@@ -591,6 +593,8 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "b1".into(),
             "b2".into(),
             "Synthetic preference: Lisbon".into(),
+            "PERSONAL".into(),
+            "USER_AUTHORED".into(),
         )
         .unwrap();
     let second_memory = adapter
@@ -604,12 +608,40 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     assert!(first_memory.2.contains("Kyoto"));
     assert!(second_memory.2.contains("Lisbon"));
     assert_ne!(first_memory.1, second_memory.1);
+    let retrieved = adapter
+        .search_android_synthetic_text_fixture("Kyoto", "PUBLIC", &clock)
+        .unwrap();
+    assert!(
+        adapter
+            .search_android_synthetic_text_fixture("Lisbon", "PERSONAL", &clock)
+            .unwrap()
+            .contains("Synthetic preference: Lisbon")
+    );
+    assert_eq!(
+        retrieved.split('|').count(),
+        3,
+        "retrieval fields: {retrieved:?}"
+    );
+    assert_eq!(retrieved.split('|').nth(2), Some("a1"));
+    let denied_origin = adapter
+        .queue_android_synthetic_text_fixture(
+            "synthetic-chat-denied-origin".into(),
+            "d1".into(),
+            "d2".into(),
+            "Synthetic preference: Kyoto".into(),
+            "PUBLIC".into(),
+            "OTHER".into(),
+        )
+        .unwrap_err();
+    assert_eq!(denied_origin.kind(), std::io::ErrorKind::InvalidInput);
     let denied = adapter
         .queue_android_synthetic_text_fixture(
             "synthetic-chat-c".into(),
             "c1".into(),
             "c2".into(),
             "personal or unapproved content".into(),
+            "PERSONAL".into(),
+            "USER_AUTHORED".into(),
         )
         .unwrap_err();
     assert_eq!(denied.kind(), std::io::ErrorKind::InvalidInput);

@@ -290,6 +290,7 @@ internal class ChatViewModel(
     private val usageRepository: UsageRepository? = null,
     initialConversation: Conversation? = null,
     private val completedTurnObserver: CompletedTurnObserver? = null,
+    private val memoryContextPort: MemoryContextPort = DisabledMemoryContextPort,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -492,7 +493,31 @@ internal class ChatViewModel(
                         persistedConversationIds += conversationId
                     }
                 }
-                val context = ChatContextBuilder.build(snapshot.conversation.messages, messageText, conversationId)
+                val memoryContext = try {
+                    val provided = memoryContextPort.contextFor(conversationId, messageText)
+                    provided.takeIf { items ->
+                        items.size <= ChatContextBuilder.MAX_MEMORY_CONTEXT_ITEMS && items.all { item ->
+                            fun validId(value: String?): Boolean = value != null && value.length in 1..128 &&
+                                value.all { it.isLetterOrDigit() || it in "._:-" }
+                            item.conversationId == conversationId && item.status == "COMPLETED" &&
+                                item.text.isNotBlank() && item.text.length <= ChatContextBuilder.MAX_CONTEXT_CHARS &&
+                                validId(item.sourceMessageId) && validId(item.memoryId) &&
+                                validId(item.sourceConversationId) && item.sourceLineage.isNotEmpty() &&
+                                item.sourceLineage.size <= DataOrigin.entries.size &&
+                                item.sourceLineage.contains(item.origin)
+                        }
+                    }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val context = ChatContextBuilder.build(
+                    snapshot.conversation.messages,
+                    messageText,
+                    conversationId,
+                    additionalContext = memoryContext,
+                )
                 val request = ModelChatRequest(
                     conversationId, messageText, sendId = userMessage.id, context = context,
                     bodySourceLineage = userMessage.sourceLineage,

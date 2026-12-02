@@ -249,6 +249,8 @@ pub fn synthetic_memory_queue_completed_chat_text(
     user_message_id: String,
     assistant_message_id: String,
     user_text: String,
+    memory_class: String,
+    user_source_origin: String,
 ) -> Result<String, BridgeError> {
     with_development_memory_adapter(handle, |adapter| {
         adapter
@@ -257,6 +259,8 @@ pub fn synthetic_memory_queue_completed_chat_text(
                 user_message_id,
                 assistant_message_id,
                 user_text,
+                memory_class,
+                user_source_origin,
             )
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
@@ -287,13 +291,16 @@ pub fn synthetic_memory_process_and_find_fixture(
 pub fn synthetic_memory_search_text_fixture(
     handle: u64,
     query: String,
+    memory_class: String,
 ) -> Result<String, BridgeError> {
-    if !matches!(query.as_str(), "Kyoto" | "Lisbon") {
+    if !matches!(query.as_str(), "Kyoto" | "Lisbon")
+        || !matches!(memory_class.as_str(), "PUBLIC" | "PERSONAL")
+    {
         return Err(BridgeError::InvalidSyntheticInput);
     }
     with_development_memory_adapter(handle, |adapter| {
         adapter
-            .search_android_synthetic_text_fixture(&query, &WallClock)
+            .search_android_synthetic_text_fixture(&query, &memory_class, &WallClock)
             .map_err(|_| BridgeError::StorageUnavailable)
     })
 }

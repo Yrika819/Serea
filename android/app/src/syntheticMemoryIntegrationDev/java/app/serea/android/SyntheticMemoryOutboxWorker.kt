@@ -26,19 +26,36 @@ internal class SyntheticMemoryOutboxWorker(
         val dao = database.historyDao()
         if (dao.hasUnresolvedSyntheticDeletion()) return null
         val event = dao.claimCompletedTurn(token, started, expires) ?: return null
+        var sourceLineageUnavailable = false
         val user = database.withTransaction {
             val current = clock()
             if (current < started || current >= expires || dao.hasUnresolvedSyntheticDeletion()) return@withTransaction null
             if (dao.completedTurn(event.userMessageId) != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
             val messages = dao.messages(event.conversationId)
-            val candidate = messages.singleOrNull { it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" && it.classification == "PUBLIC" }
+            val candidate = messages.singleOrNull {
+                it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" &&
+                    it.classification == "PUBLIC" && it.origin == DataOrigin.USER_AUTHORED.name
+            }
+            val savedSource = try {
+                ConversationRepository(dao, cipher).get(event.conversationId)?.messages
+                    ?.singleOrNull { it.id == event.userMessageId }
+            } catch (_: HistoryUnavailableException) {
+                sourceLineageUnavailable = true
+                null
+            }
             val valid = event.conversationId.startsWith("synthetic-chat-") &&
-                conversation != null && candidate != null &&
+                conversation != null && candidate != null && savedSource != null &&
+                savedSource.classification == DataClassification.PUBLIC &&
+                savedSource.origin == DataOrigin.USER_AUTHORED &&
+                savedSource.sourceLineage == setOf(DataOrigin.USER_AUTHORED) &&
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
                 val finished = clock()
-                if (finished >= started) dao.finishCompletedTurn(event.userMessageId, token, event.attempts, finished, CompletedTurnOutcome.REJECT)
+                if (finished >= started) dao.finishCompletedTurn(
+                    event.userMessageId, token, event.attempts, finished,
+                    if (sourceLineageUnavailable) CompletedTurnOutcome.RETRY else CompletedTurnOutcome.REJECT,
+                )
                 return@withTransaction null
             }
             candidate
@@ -59,7 +76,10 @@ internal class SyntheticMemoryOutboxWorker(
             // durable tombstone if deletion completes between this check and JNI.
             if (dao.hasUnresolvedSyntheticDeletion()) return null
             try {
-                val expected = syntheticMemoryQueueCompletedChatText(handle, event.conversationId, event.userMessageId, event.assistantMessageId, checkNotNull(userText))
+                val expected = syntheticMemoryQueueCompletedChatText(
+                    handle, event.conversationId, event.userMessageId, event.assistantMessageId,
+                    checkNotNull(userText), user.classification, user.origin,
+                )
                 val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
                 retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
             } catch (cancelled: CancellationException) {

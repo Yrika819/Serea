@@ -184,7 +184,10 @@ impl P7DevConnection {
                     },
                     source_lineage: vec![SourceLineage {
                         source_id: format!("synthetic-source-{}", turn.turn_id),
-                        origin: DataOrigin::Other,
+                        origin: match turn.role {
+                            P7DevTurnRole::User => DataOrigin::UserAuthored,
+                            P7DevTurnRole::Assistant => DataOrigin::ModelOutput,
+                        },
                         classification: match turn.class {
                             P7DevTurnClass::Public => DataClass::Public,
                             P7DevTurnClass::Personal => DataClass::Personal,

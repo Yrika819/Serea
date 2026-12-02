@@ -226,6 +226,106 @@ class ChatViewModelTest {
         assertFalse(vm.state.value.isLoading)
     }
 
+    @Test fun suppliedMemoryContextIsSentOnlyThroughTheBoundedChatRequest() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val memory = ContextMessage(
+            role = MessageRole.USER,
+            text = "Synthetic remembered preference",
+            classification = DataClassification.PERSONAL,
+            sourceMessageId = "memory-source-message",
+            origin = DataOrigin.USER_AUTHORED,
+            conversationId = "memory-follow-up",
+            sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            memoryId = "memory-record-1",
+            sourceConversationId = "source-conversation-a",
+        )
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("synthetic response uses remembered preference")
+                }
+            },
+            initialConversation = Conversation(id = "memory-follow-up"),
+            memoryContextPort = MemoryContextPort { conversationId, query ->
+                assertEquals("memory-follow-up", conversationId)
+                assertEquals("where is my preference", query)
+                listOf(memory)
+            },
+        )
+        vm.updateInput("where is my preference")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals(listOf(memory), requests.single().context)
+        assertEquals(listOf("where is my preference", "synthetic response uses remembered preference"),
+            vm.state.value.conversation.messages.map { it.text })
+        assertTrue(vm.state.value.conversation.messages.none { it.text == memory.text })
+    }
+
+    @Test fun oversizedMemoryResultsFailClosedWithoutBlockingOrdinaryChat() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val oversizedMemory = List(ChatContextBuilder.MAX_MEMORY_CONTEXT_ITEMS + 1) { index ->
+            ContextMessage(
+                role = MessageRole.USER,
+                text = "Synthetic memory $index",
+                classification = DataClassification.PUBLIC,
+                sourceMessageId = "memory-source-$index",
+                origin = DataOrigin.USER_AUTHORED,
+                conversationId = "bounded-memory",
+                sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+                memoryId = "memory-record-$index",
+            )
+        }
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("synthetic response")
+                }
+            },
+            initialConversation = Conversation(id = "bounded-memory"),
+            memoryContextPort = MemoryContextPort { _, _ -> oversizedMemory },
+        )
+        vm.updateInput("ordinary synthetic chat")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals("synthetic response", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun oversizedMemoryItemFailsClosedWithoutBlockingOrdinaryChat() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val oversized = ContextMessage(
+            role = MessageRole.USER,
+            text = "x".repeat(ChatContextBuilder.MAX_CONTEXT_CHARS + 1),
+            classification = DataClassification.PUBLIC,
+            sourceMessageId = "memory-source",
+            origin = DataOrigin.USER_AUTHORED,
+            conversationId = "bounded-memory-item",
+            sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            memoryId = "memory-record-1",
+            sourceConversationId = "source-conversation-a",
+        )
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("synthetic response")
+                }
+            },
+            initialConversation = Conversation(id = "bounded-memory-item"),
+            memoryContextPort = MemoryContextPort { _, _ -> listOf(oversized) },
+        )
+        vm.updateInput("ordinary synthetic chat")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals("synthetic response", vm.state.value.conversation.messages.last().text)
+    }
+
     @Test fun directlyTypedMessageHasUserAuthoredLineageButRemainsUnclassified() = runTest(dispatcher) {
         val requests = mutableListOf<ModelChatRequest>()
         val vm = ChatViewModel(object : ModelChatPort {
@@ -242,6 +342,7 @@ class ChatViewModelTest {
         assertEquals(DataOrigin.USER_AUTHORED, user.origin)
         assertEquals(setOf(DataOrigin.USER_AUTHORED), user.sourceLineage)
         assertEquals(DataClassification.UNKNOWN, user.classification)
+        assertTrue(requests.single().context.isEmpty())
         assertEquals(setOf(DataOrigin.USER_AUTHORED), requests.single().bodySourceLineage)
     }
 

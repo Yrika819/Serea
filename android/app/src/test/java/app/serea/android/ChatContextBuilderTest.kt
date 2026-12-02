@@ -59,6 +59,55 @@ class ChatContextBuilderTest {
         assertEquals("conversation-a", built.last().conversationId)
     }
 
+    @Test fun verifiedMemoryContextIsAddedAsRequestOnlyContextWithinTheSameBudget() {
+        val history = listOf(message("history", "prior user turn"))
+        val memory = ContextMessage(
+            role = MessageRole.USER,
+            text = "Synthetic remembered preference",
+            classification = DataClassification.PERSONAL,
+            sourceMessageId = "source-message-1",
+            origin = DataOrigin.USER_AUTHORED,
+            conversationId = "conversation-a",
+            sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            memoryId = "memory-record-1",
+            sourceConversationId = "source-conversation-a",
+        )
+
+        val built = ChatContextBuilder.build(
+            history,
+            currentInput = "follow-up",
+            expectedConversationId = "conversation-a",
+            additionalContext = listOf(memory),
+        )
+
+        assertEquals(listOf("history", "source-message-1"), built.map { it.sourceMessageId })
+        assertEquals(memory, built.last())
+    }
+
+    @Test fun additionalMemoryConsumesTheSharedBudgetAndRemainsConversationScoped() {
+        val memory = ContextMessage(
+            role = MessageRole.USER,
+            text = "remembered preference",
+            classification = DataClassification.PUBLIC,
+            sourceMessageId = "memory-source-1",
+            origin = DataOrigin.USER_AUTHORED,
+            conversationId = "conversation-a",
+            sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            memoryId = "memory-record-1",
+            sourceConversationId = "source-conversation-a",
+        )
+        val currentInput = "x".repeat(ChatContextBuilder.MAX_CONTEXT_CHARS - 4)
+
+        val built = ChatContextBuilder.build(
+            emptyList(),
+            currentInput,
+            "conversation-a",
+            additionalContext = listOf(memory, memory.copy(conversationId = "conversation-b")),
+        )
+
+        assertEquals(listOf(memory.copy(text = "reme")), built)
+    }
+
     @Test fun legacyAndUnknownModelLimitsKeepTheFixedContextBudget() {
         val history = listOf(message("legacy", "c".repeat(ChatContextBuilder.MAX_CONTEXT_CHARS + 5)))
         val legacy = ChatContextBuilder.build(history, currentInput = "i".repeat(5), expectedConversationId = "conversation-a")

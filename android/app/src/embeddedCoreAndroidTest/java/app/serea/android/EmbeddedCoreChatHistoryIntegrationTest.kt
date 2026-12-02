@@ -21,6 +21,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,9 +53,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
             }
             val core = EmbeddedCoreAdapter(context)
             val coreHealthyAtDispatch = AtomicBoolean(false)
+            val requestBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    coreHealthyAtDispatch.set(
+                    requestBodies += request.body.readUtf8()
+                    if (requestBodies.size == 1) coreHealthyAtDispatch.set(
                         core.getStatus().get(10, TimeUnit.SECONDS) && core.schemaVersion().get(10, TimeUnit.SECONDS) > 0u,
                     )
                     return MockResponse().setBody(
@@ -133,17 +136,22 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    val secondExpected = syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-second", "b1", "b2", "Synthetic preference: Lisbon")
+                    val secondExpected = syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-second", "b1", "b2", "Synthetic preference: Lisbon", "PERSONAL", "USER_AUTHORED")
                     val retrieved = checkNotNull(SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 100L }).processOne(reopenedHandle, "synthetic-joined-lease", 100L))
                     val (processedRequestId, memoryId, memoryBody) = retrieved.split('|', limit = 3)
                     val requestId = processedRequestId
                     assertTrue(requestId.startsWith("core-p7-dev-"))
                     assertTrue(memoryBody.contains("Kyoto"))
-                    val memoryContext = checkNotNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto"))
-                    assertEquals(DataClassification.PERSONAL, memoryContext.classification)
-                    assertEquals(DataOrigin.UNKNOWN, memoryContext.origin)
-                    assertEquals(setOf(DataOrigin.UNKNOWN), memoryContext.sourceLineage)
-                    assertEquals(memoryId, memoryContext.sourceMessageId)
+                    val memoryContext = checkNotNull(
+                        SyntheticMemoryContextProvider(database, reopenedHandle, KeystoreAesGcm(alias))
+                            .read(reopenedHandle, "synthetic-chat-followup", "Kyoto"),
+                    )
+                    assertEquals(DataClassification.PUBLIC, memoryContext.classification)
+                    assertEquals(DataOrigin.USER_AUTHORED, memoryContext.origin)
+                    assertEquals(setOf(DataOrigin.USER_AUTHORED), memoryContext.sourceLineage)
+                    assertEquals(saved.messages[0].id, memoryContext.sourceMessageId)
+                    assertEquals(conversationId, memoryContext.sourceConversationId)
+                    assertEquals(memoryId, memoryContext.memoryId)
                     assertTrue(memoryContext.text.contains("Kyoto"))
                     val egress = ChatEgressGate.evaluate(EgressContract(
                         conversationId = "synthetic-chat-followup", currentMessageId = "synthetic-followup-send",
@@ -154,7 +162,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         selectedModelId = ChatEgressGate.LOCAL_DEMO_MODEL_ID, target = EgressTarget.LOCAL_DEMO,
                         plannedBodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
                     ), 0L)
-                    assertEquals(EgressContractDecision.ORIGIN_DENIED, egress.decision)
+                    assertEquals(EgressContractDecision.APPROVED, egress.decision)
                     assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "not-synthetic", "Kyoto") }.isFailure)
                     assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "unapproved") }.isFailure)
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
@@ -199,7 +207,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
                     assertTrue(!outbox.hasUnresolvedSyntheticDeletion())
                     assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
-                    assertTrue(checkNotNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto")).text.contains("Kyoto"))
+                    assertTrue(checkNotNull(SyntheticMemoryContextProvider(database, reopenedHandle, KeystoreAesGcm(alias)).read(reopenedHandle, "synthetic-chat-followup", "Kyoto")).text.contains("Kyoto"))
                     val deletedRetry = runCatching { syntheticMemoryQueueCompletedChat(reopenedHandle, "synthetic-chat-second", "b1", "b2") }.exceptionOrNull()
                     assertTrue(deletedRetry is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     assertTrue(!SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
@@ -228,7 +236,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(null, outbox.conversation("synthetic-chat-race"))
                     assertEquals(null, outbox.completedTurn("a11"))
                     assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
-                    assertTrue(runCatching { syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-race", "a11", "a12", "Synthetic preference: Lisbon") }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
+                    assertTrue(runCatching { syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-race", "a11", "a12", "Synthetic preference: Lisbon", "PERSONAL", "USER_AUTHORED") }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
                     outbox.insertCompletedTurn(CompletedTurnOutboxRow("missing-user", "synthetic-chat-missing", "missing-assistant"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 102L }).processOne(reopenedHandle, "synthetic-rejected-lease", 98L))
                     assertTrue(outbox.pendingCompletedTurns().isEmpty())
@@ -261,12 +269,81 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 106L }).processOne(reopenedHandle, "synthetic-corrupt-lease", 94L))
                     assertEquals("PENDING", outbox.completedTurn("0d1")!!.state)
                     assertTrue(outbox.completedTurn("0d1")!!.nextAttemptAtMs > 106L)
-                    assertTrue(syntheticMemoryForgetFixture(reopenedHandle, memoryId))
+
+                    // Query the durable synthetic Memory from the next Chat through the same Core generation.
+                    reopenedCore.close().get(10, TimeUnit.SECONDS)
+                    reopenedCore = null
+                    val followupId = "synthetic-chat-followup"
+                    val followupText = "What synthetic preference did I save about Kyoto?"
+                    val observedRequests = java.util.concurrent.CopyOnWriteArrayList<ModelChatRequest>()
+                    val observedRouted = object : ModelChatPort {
+                        override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                            observedRequests += request
+                            return routed.send(request)
+                        }
+                    }
+                    val followupCoreChat = EmbeddedCoreChatComposition.create(context, observedRouted)
+                    coreChat = followupCoreChat
+                    val followupHandle = runBlocking { followupCoreChat.prepareSyntheticFixtureHandle() }
+                    val followupMemory = SyntheticMemoryContextProvider(
+                        database, followupHandle, KeystoreAesGcm(alias),
+                    )
+                    val followupViewModel = ChatViewModel(
+                        followupCoreChat,
+                        history,
+                        usage,
+                        initialConversation = Conversation(followupId),
+                        completedTurnObserver = null,
+                        memoryContextPort = followupMemory,
+                    )
+                    followupViewModel.updateInput(followupText)
+                    followupViewModel.sendMessage()
+                    withTimeout(30_000) {
+                        followupViewModel.state.first {
+                            !it.isLoading && it.conversation.messages.any { message -> message.role == MessageRole.ASSISTANT }
+                        }
+                    }
+                    assertEquals(listOf(memoryContext), observedRequests[0].context)
+                    assertEquals(2, server.requestCount)
+                    assertTrue(requestBodies[1].contains(memoryContext.text))
+                    val followupSaved = history.get(followupId)!!
+                    assertEquals(listOf(followupText, "synthetic core chat reply"), followupSaved.messages.map { it.text })
+                    assertTrue(followupSaved.messages.none { it.text == memoryContext.text })
+                    assertEquals(setOf(DataOrigin.MODEL_OUTPUT, DataOrigin.USER_AUTHORED), followupSaved.messages.last().sourceLineage)
+
+                    // Forget is durable: the next normal Chat asks the same synthetic query but gets no memory.
+                    assertTrue(syntheticMemoryForgetFixture(followupHandle, memoryId))
+                    assertEquals(null, followupMemory.read(followupHandle, "synthetic-chat-after-forget", "Kyoto"))
                     val replayRequestId = syntheticMemoryQueueCompletedChatText(
-                        reopenedHandle, conversationId, saved.messages[0].id, saved.messages[1].id, "Synthetic preference: Kyoto",
+                        followupHandle, conversationId, saved.messages[0].id, saved.messages[1].id,
+                        "Synthetic preference: Kyoto", "PUBLIC", "USER_AUTHORED",
                     )
                     assertEquals(requestId, replayRequestId)
-                    assertTrue(syntheticMemoryProcessAndFindFixture(reopenedHandle, requestId).isEmpty())
+                    assertTrue(syntheticMemoryProcessAndFindFixture(followupHandle, requestId).isEmpty())
+                    assertEquals(null, followupMemory.read(followupHandle, "synthetic-chat-after-forget", "Kyoto"))
+
+                    val forgottenText = "What synthetic preference did I save about Kyoto?"
+                    val forgottenViewModel = ChatViewModel(
+                        followupCoreChat,
+                        history,
+                        usage,
+                        initialConversation = Conversation("synthetic-chat-after-forget"),
+                        completedTurnObserver = null,
+                        memoryContextPort = followupMemory,
+                    )
+                    forgottenViewModel.updateInput(forgottenText)
+                    forgottenViewModel.sendMessage()
+                    withTimeout(30_000) {
+                        forgottenViewModel.state.first {
+                            !it.isLoading && it.conversation.messages.any { message -> message.role == MessageRole.ASSISTANT }
+                        }
+                    }
+                    assertTrue(observedRequests[1].context.isEmpty())
+                    assertEquals(3, server.requestCount)
+                    assertFalse(requestBodies[2].contains(memoryContext.text))
+                    val forgottenSaved = history.get("synthetic-chat-after-forget")!!
+                    assertEquals(listOf(forgottenText, "synthetic core chat reply"), forgottenSaved.messages.map { it.text })
+                    assertEquals(3L, usage.snapshot().dailyRequests)
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

@@ -6,7 +6,7 @@ Status: implementation design, **not** a completion claim. This document does no
 
 `SereaHistoryDatabase` owns Android Chat and the current synthetic Room outbox. The P7 `DevMemoryAdapter` uses test-only authentication, an allowlisted extractor, synthetic key material, and a development queue. It is not a production owner boundary, encrypted production key service, or general extractor. Its exact fixture API must not be exposed as production Memory. ADR-0006, ADR-0010, ADR-0008 and ADR-0043 remain relevant; where historical wording conflicts with a newer Owner decision, the newer decision controls. Passing the development fixture does not change that distinction.
 
-The immediate production contract should be definable and testable using synthetic values without activating any production storage or providers. It must not add implicit real-key loading, AI calls, billing, credential egress, or persistent storage of real personal data.
+The immediate production contract should be definable and testable using synthetic values without activating any production storage or providers. It must not add implicit real-key loading, AI calls, billing, credential egress, or persistent storage of real personal data. The Rust core now exposes a pure `MemoryOperationPreflight` that binds an operation identity to a canonical, owner-bound source-reference digest and conservative sensitivity result. This is only a content-free preflight: it does not authenticate the owner, verify the referenced Room records, grant admission, write storage, or authorize egress. No production host is wired to it.
 
 ## Data and authority
 

@@ -1448,6 +1448,53 @@ fn auth_for(purpose: AuthPurpose, nonce: u8) -> AuthEvidence {
 
 #[cfg(test)]
 #[test]
+fn p7_dev_connection_rejects_extraction_after_conversation_deletion_intent() {
+    let scratch = Scratch::new();
+    let conversation = P7DevCompletedConversation {
+        conversation_id: "synthetic-delete-fenced-conversation".into(),
+        turns: vec![P7DevTurn {
+            turn_id: "synthetic-delete-fenced-turn".into(),
+            role: P7DevTurnRole::User,
+            class: P7DevTurnClass::Personal,
+            text: "Synthetic post-delete regeneration must be denied".into(),
+        }],
+    };
+    let connection =
+        P7DevConnection::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    connection
+        .begin_conversation_deletion(&conversation.conversation_id)
+        .unwrap();
+
+    assert_eq!(
+        connection.extract_and_save_completed(&conversation, "delete-fenced-request", &TestClock),
+        Err(ExtractionError::StaleGeneration),
+        "a pending or completed deletion barrier must reject extraction before native admission"
+    );
+    assert!(
+        connection
+            .conversation_memory_ids(&conversation.conversation_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    connection
+        .complete_conversation_deletion(&conversation.conversation_id)
+        .unwrap();
+    assert_eq!(
+        connection.extract_and_save_completed(&conversation, "delete-fenced-request-2", &TestClock),
+        Err(ExtractionError::StaleGeneration),
+        "completed deletion must remain a replay barrier"
+    );
+    assert!(
+        connection
+            .conversation_memory_ids(&conversation.conversation_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn p7_dev_connection_composes_completion_extraction_reopen_retrieval_and_forget_fence() {
     let scratch = Scratch::new();
     let conversation = P7DevCompletedConversation {

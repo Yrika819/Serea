@@ -246,10 +246,11 @@ pub(super) fn extract_and_save(
 ) -> Result<SaveSummary, ExtractionError> {
     let validated = validate_conversation(memory, input)?;
     let admission_time = clock.now_ms().map_err(|_| ExtractionError::StorageFailed)?;
-    let admission = ExtractionAdmission::begin(
+    let admission = ExtractionAdmission::begin_for_conversation(
         memory,
         store,
         request_id,
+        &validated.conversation_id,
         conversation_digest(&validated),
         admission_time,
     )?;
@@ -290,6 +291,7 @@ pub(super) fn extract_and_save(
 /// the accepted 20/day and one concurrent/Owner limits come from Gate C.
 struct ExtractionAdmission {
     owner_id: String,
+    conversation_id: String,
     request_id: String,
     lease_id: i64,
     input_digest: [u8; 32],
@@ -311,6 +313,17 @@ impl ExtractionAdmission {
         input_digest: [u8; 32],
         now: EpochMillis,
     ) -> Result<Self, ExtractionError> {
+        Self::begin_for_conversation(memory, store, request_id, "", input_digest, now)
+    }
+
+    fn begin_for_conversation(
+        memory: &P7ExperimentalMemory,
+        store: &Store,
+        request_id: &ExtractionRequestId,
+        conversation_id: &str,
+        input_digest: [u8; 32],
+        now: EpochMillis,
+    ) -> Result<Self, ExtractionError> {
         let now_ms = now.get();
         let day = now_ms.div_euclid(86_400_000);
         let decision = store.transact(|tx| {
@@ -320,6 +333,9 @@ impl ExtractionAdmission {
                 "SELECT generation FROM p7_ledger_state WHERE owner_id=?1 AND read_state='READY' AND pending_operation_id IS NULL",
                 [&memory.owner_id], |row| row.get(0),
             )?;
+            if conversation_is_deleted(tx, &memory.owner_id, conversation_id)? {
+                return Ok(AdmissionDecision::Refused(ExtractionError::StaleGeneration));
+            }
             tx.inner.execute(
                 "INSERT OR IGNORE INTO p7_extraction_clock(owner_id,last_observed_ms) VALUES(?1,?2)",
                 rusqlite::params![memory.owner_id, now_ms],
@@ -356,7 +372,7 @@ impl ExtractionAdmission {
                         return Ok(AdmissionDecision::Refused(ExtractionError::StorageFailed));
                     };
                     let lease = ExtractionAdmission {
-                        owner_id: memory.owner_id.clone(), request_id: request_id.0.clone(), lease_id: prior_lease_id, input_digest,
+                        owner_id: memory.owner_id.clone(), conversation_id: conversation_id.to_owned(), request_id: request_id.0.clone(), lease_id: prior_lease_id, input_digest,
                         generation, committed: Some((SaveSummary { inserted: inserted as usize, already_present: existing as usize }, candidate_digest)),
                     };
                     return Ok(AdmissionDecision::Replay(lease));
@@ -404,7 +420,7 @@ impl ExtractionAdmission {
             if changed != 1 { return Ok(AdmissionDecision::Refused(ExtractionError::RequestConflict)); }
             tx.inner.execute("UPDATE p7_resource_accounting SET extraction_starts_today=?2,utc_day=?3 WHERE owner_id=?1", rusqlite::params![memory.owner_id, starts_today + 1, day.to_string()])?;
             update_active_count(tx, &memory.owner_id)?;
-            Ok(AdmissionDecision::Admitted(ExtractionAdmission { owner_id: memory.owner_id.clone(), request_id: request_id.0.clone(), lease_id, input_digest, generation, committed: None }))
+            Ok(AdmissionDecision::Admitted(ExtractionAdmission { owner_id: memory.owner_id.clone(), conversation_id: conversation_id.to_owned(), request_id: request_id.0.clone(), lease_id, input_digest, generation, committed: None }))
         }).map_err(map_storage_error)?;
         match decision {
             AdmissionDecision::Admitted(lease) | AdmissionDecision::Replay(lease) => Ok(lease),
@@ -436,6 +452,9 @@ impl ExtractionAdmission {
         }
         let result = store.transact(|tx| {
             super::ensure_ready(tx, &self.owner_id)?;
+            if conversation_is_deleted(tx, &self.owner_id, &self.conversation_id)? {
+                return Ok(Err(ExtractionError::StaleGeneration));
+            }
             // Sample after BEGIN IMMEDIATE has acquired the writer transaction,
             // so time spent waiting for another writer cannot stale this check.
             let now = match clock.now_ms() {
@@ -491,6 +510,31 @@ impl ExtractionAdmission {
             }
         }
     }
+}
+
+fn conversation_is_deleted(
+    tx: &mut crate::Tx<'_>,
+    owner_id: &str,
+    conversation_id: &str,
+) -> Result<bool, StoreError> {
+    if conversation_id.is_empty() {
+        return Ok(false);
+    }
+    let table_exists: bool = tx.inner.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='p7_dev_conversation_deletions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    tx.inner
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2 AND state IN ('PENDING','COMPLETE'))",
+            rusqlite::params![owner_id, conversation_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
 }
 
 fn ensure_extraction_tables(tx: &mut crate::Tx<'_>) -> Result<(), StoreError> {
@@ -1905,6 +1949,50 @@ mod tests {
         assert_eq!(
             crate::p7_gate_c::ACCEPTED_V1_BOUNDS.max_item_body_utf8_bytes,
             4096
+        );
+    }
+
+    #[test]
+    fn commit_rechecks_conversation_deletion_barrier_after_extraction_admission() {
+        let (store, memory) = setup();
+        let conversation_id = "conversation-fenced-at-commit";
+        let admission = ExtractionAdmission::begin_for_conversation(
+            &memory,
+            &store,
+            &ExtractionRequestId::new("request-fenced-at-commit").unwrap(),
+            conversation_id,
+            [7; 32],
+            EpochMillis::new(NOW_MS).unwrap(),
+        )
+        .unwrap();
+        store
+            .transact(|tx| {
+                tx.inner.execute_batch("CREATE TABLE p7_dev_conversation_deletions (owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')), PRIMARY KEY(owner_id, conversation_id)) STRICT")?;
+                tx.inner.execute(
+                    "INSERT INTO p7_dev_conversation_deletions VALUES(?1,?2,'PENDING')",
+                    params![OWNER, conversation_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            admission.commit(&memory, &store, &[], &FixedClock),
+            Err(ExtractionError::StaleGeneration)
+        );
+        assert!(
+            store
+                .transact(|tx| {
+                    tx.inner
+                        .query_row(
+                            "SELECT count(*) FROM p7_memory_items WHERE owner_id=?1",
+                            [OWNER],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .map_err(crate::StoreError::from)
+                })
+                .unwrap()
+                == 0
         );
     }
 

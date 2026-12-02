@@ -9,7 +9,68 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 
 const DOMAIN: &[u8] = b"serea.memory.operation.v1\0";
+const OWNER_DOMAIN: &[u8] = b"serea.memory.owner-binding.v1\0";
+const SOURCE_DOMAIN: &[u8] = b"serea.memory.source-reference.v1\0";
+const LINEAGE_DOMAIN: &[u8] = b"serea.memory.lineage.v1\0";
 const MAX_IDENTIFIER_BYTES: usize = 128;
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDENTIFIER_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn add_field(digest: &mut Sha256, tag: u8, value: &[u8]) {
+    digest.update([tag]);
+    digest.update((value.len() as u16).to_be_bytes());
+    digest.update(value);
+}
+
+fn hash_owner(owner: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(OWNER_DOMAIN);
+    add_field(&mut digest, 1, owner.as_bytes());
+    digest.finalize().into()
+}
+
+fn hash_source_reference(owner: &str, conversation: &str, message: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(SOURCE_DOMAIN);
+    for (index, field) in [owner, conversation, message].iter().enumerate() {
+        add_field(&mut digest, index as u8 + 1, field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+fn hash_lineage(
+    owner: &str,
+    references: &[([u8; 32], DataClass, MemorySourceOrigin)],
+) -> MemoryLineageIdentity {
+    let mut digest = Sha256::new();
+    digest.update(LINEAGE_DOMAIN);
+    add_field(&mut digest, 1, owner.as_bytes());
+    for (source_reference, classification, origin) in references {
+        add_field(&mut digest, 2, source_reference);
+        let class_tag = match classification {
+            DataClass::Public => 1,
+            DataClass::Personal => 2,
+            DataClass::Private => 3,
+            DataClass::Secret => 4,
+            DataClass::Credential => 5,
+        };
+        let origin_tag = match origin {
+            MemorySourceOrigin::UserAuthored => 1,
+            MemorySourceOrigin::ModelOutput => 2,
+            MemorySourceOrigin::GoogleOrigin => 3,
+            MemorySourceOrigin::Unknown => 4,
+        };
+        add_field(&mut digest, 3, &[class_tag]);
+        add_field(&mut digest, 4, &[origin_tag]);
+    }
+    MemoryLineageIdentity(digest.finalize().into())
+}
 
 /// A stable digest over a length-delimited Memory source tuple.
 ///
@@ -17,6 +78,12 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 /// metadata. Its debug representation deliberately does not print the digest.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct MemoryOperationIdentity([u8; 32]);
+
+/// Stable digest of a canonical, owner-bound source-reference set.
+///
+/// The digest is correlatable metadata and must not be logged by default.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct MemoryLineageIdentity([u8; 32]);
 
 /// Validation failure without any source value or user content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,13 +124,7 @@ impl MemoryOperationIdentity {
         contract_version: u32,
     ) -> Result<Self, MemoryOperationIdentityError> {
         let fields = [owner, conversation, user_message, assistant_message];
-        if fields.iter().any(|field| {
-            field.is_empty()
-                || field.len() > MAX_IDENTIFIER_BYTES
-                || !field
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        }) {
+        if fields.iter().any(|field| !valid_identifier(field)) {
             return Err(MemoryOperationIdentityError::InvalidIdentifier);
         }
         if contract_version == 0 {
@@ -95,6 +156,20 @@ impl fmt::Debug for MemoryOperationIdentity {
     }
 }
 
+impl MemoryLineageIdentity {
+    /// Raw digest bytes for binding a durable receipt to a verified source set.
+    /// Treat as correlatable metadata; do not log it by default.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for MemoryLineageIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryLineageIdentity([REDACTED])")
+    }
+}
+
 /// Reported origin of one source. This value is metadata, not authentication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemorySourceOrigin {
@@ -112,12 +187,47 @@ pub enum MemorySourceOrigin {
 /// bind it to an authenticated owner and the actual durable source before use.
 /// An unknown classification cannot be represented by the frozen `DataClass`;
 /// the host must reject it rather than coerce it to an eligible class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MemorySourceMetadata {
-    /// Sensitivity assigned by the trusted source classification boundary.
-    pub classification: DataClass,
-    /// Attributed origin; this value is not itself evidence of authorship.
-    pub origin: MemorySourceOrigin,
+    owner_binding: [u8; 32],
+    source_reference: [u8; 32],
+    classification: DataClass,
+    origin: MemorySourceOrigin,
+}
+
+impl MemorySourceMetadata {
+    /// Build a content-free, owner-bound source reference from canonical durable IDs.
+    /// This records caller assertions only; it does not authenticate or verify them.
+    pub fn new(
+        owner: &str,
+        conversation: &str,
+        message: &str,
+        classification: DataClass,
+        origin: MemorySourceOrigin,
+    ) -> Result<Self, MemorySourceError> {
+        if !valid_identifier(owner) || !valid_identifier(conversation) || !valid_identifier(message)
+        {
+            return Err(MemorySourceError::InvalidReference);
+        }
+        Ok(Self {
+            owner_binding: hash_owner(owner),
+            source_reference: hash_source_reference(owner, conversation, message),
+            classification,
+            origin,
+        })
+    }
+}
+
+impl fmt::Debug for MemorySourceMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemorySourceMetadata")
+            .field("classification", &self.classification)
+            .field("origin", &self.origin)
+            .field("owner_binding", &"[REDACTED]")
+            .field("source_reference", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Content-free rejection reason for a proposed Memory source lineage.
@@ -125,6 +235,12 @@ pub struct MemorySourceMetadata {
 pub enum MemorySourceError {
     /// Lineage was empty or exceeded the bounded contract size.
     InvalidLineage,
+    /// A source reference was not a canonical bounded identifier.
+    InvalidReference,
+    /// A source reference did not bind to the operation's owner.
+    OwnerMismatch,
+    /// A source reference appeared more than once in one lineage.
+    DuplicateSource,
     /// At least one source was not eligible for this conservative policy.
     Ineligible,
 }
@@ -133,6 +249,9 @@ impl fmt::Display for MemorySourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidLineage => "invalid memory source lineage",
+            Self::InvalidReference => "invalid memory source reference",
+            Self::OwnerMismatch => "memory source owner mismatch",
+            Self::DuplicateSource => "duplicate memory source reference",
             Self::Ineligible => "memory source is not eligible",
         })
     }
@@ -181,6 +300,7 @@ pub fn assess_memory_source_lineage(
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MemoryOperationPreflight {
     identity: MemoryOperationIdentity,
+    lineage_identity: MemoryLineageIdentity,
     classification: DataClass,
 }
 
@@ -188,6 +308,11 @@ impl MemoryOperationPreflight {
     /// Stable operation identity. Treat as sensitive correlatable metadata.
     pub fn identity(&self) -> MemoryOperationIdentity {
         self.identity
+    }
+
+    /// Stable digest of the canonical, owner-bound source-reference set.
+    pub fn lineage_identity(&self) -> MemoryLineageIdentity {
+        self.lineage_identity
     }
 
     /// Conservative maximum sensitivity of the supplied eligible lineage.
@@ -201,6 +326,7 @@ impl fmt::Debug for MemoryOperationPreflight {
         formatter
             .debug_struct("MemoryOperationPreflight")
             .field("identity", &self.identity)
+            .field("lineage_identity", &self.lineage_identity)
             .field("classification", &self.classification)
             .finish()
     }
@@ -243,8 +369,6 @@ pub fn preflight_memory_operation(
     contract_version: u32,
     sources: &[MemorySourceMetadata],
 ) -> Result<MemoryOperationPreflight, MemoryPreflightError> {
-    let classification =
-        assess_memory_source_lineage(sources).map_err(MemoryPreflightError::Source)?;
     let identity = MemoryOperationIdentity::new(
         owner,
         conversation,
@@ -254,8 +378,33 @@ pub fn preflight_memory_operation(
         contract_version,
     )
     .map_err(MemoryPreflightError::Identity)?;
+    let classification =
+        assess_memory_source_lineage(sources).map_err(MemoryPreflightError::Source)?;
+    let owner_binding = hash_owner(owner);
+    let mut references = sources
+        .iter()
+        .map(|source| {
+            if source.owner_binding != owner_binding {
+                return Err(MemorySourceError::OwnerMismatch);
+            }
+            Ok((
+                source.source_reference,
+                source.classification,
+                source.origin,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(MemoryPreflightError::Source)?;
+    references.sort_unstable_by_key(|(source_reference, _, _)| *source_reference);
+    if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(MemoryPreflightError::Source(
+            MemorySourceError::DuplicateSource,
+        ));
+    }
+    let lineage_identity = hash_lineage(owner, &references);
     Ok(MemoryOperationPreflight {
         identity,
+        lineage_identity,
         classification,
     })
 }

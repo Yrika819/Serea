@@ -4,9 +4,37 @@ use serea_core::memory_contract::{
 use serea_protocol::DataClass;
 
 fn source(classification: DataClass, origin: MemorySourceOrigin) -> MemorySourceMetadata {
-    MemorySourceMetadata {
+    let message = format!(
+        "source-{}-{}",
+        class_tag(classification),
+        origin_tag(origin)
+    );
+    MemorySourceMetadata::new(
+        "owner-1",
+        "conversation-1",
+        &message,
         classification,
         origin,
+    )
+    .unwrap()
+}
+
+fn class_tag(classification: DataClass) -> u8 {
+    match classification {
+        DataClass::Public => 1,
+        DataClass::Personal => 2,
+        DataClass::Private => 3,
+        DataClass::Secret => 4,
+        DataClass::Credential => 5,
+    }
+}
+
+fn origin_tag(origin: MemorySourceOrigin) -> u8 {
+    match origin {
+        MemorySourceOrigin::UserAuthored => 1,
+        MemorySourceOrigin::ModelOutput => 2,
+        MemorySourceOrigin::GoogleOrigin => 3,
+        MemorySourceOrigin::Unknown => 4,
     }
 }
 

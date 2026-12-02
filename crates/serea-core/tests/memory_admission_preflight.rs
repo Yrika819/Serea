@@ -144,9 +144,9 @@ fn preflight_binds_lineage_to_same_owner_and_redacted_stable_source_references()
     assert_eq!(
         single.lineage_identity().as_bytes(),
         &[
-            0xa6, 0x32, 0x85, 0x38, 0xa1, 0x89, 0xc3, 0x3c, 0xc0, 0x5e, 0xd0, 0x38, 0xf6, 0x28,
-            0xcf, 0x28, 0xc0, 0xa3, 0x41, 0x8f, 0x28, 0x7a, 0x57, 0xf5, 0x2a, 0xbd, 0xeb, 0xd2,
-            0x17, 0x91, 0x55, 0xaf,
+            0xb5, 0xfa, 0xe2, 0x9c, 0xc7, 0xd5, 0x08, 0x0f, 0xae, 0x75, 0xdf, 0x09, 0xed, 0x09,
+            0xd4, 0xc3, 0x1b, 0x7e, 0xce, 0xba, 0x66, 0x4d, 0x50, 0xb1, 0x14, 0xbe, 0xf3, 0x6e,
+            0x90, 0xe4, 0x2c, 0xde,
         ]
     );
     let one = user_source(DataClass::Public, "source-1");
@@ -158,6 +158,13 @@ fn preflight_binds_lineage_to_same_owner_and_redacted_stable_source_references()
         preflight_memory_operation("owner-1", "conversation-1", "u", "a", 0, 1, &[two, one])
             .unwrap();
     assert_eq!(forward.lineage_identity(), reverse.lineage_identity());
+    let next_generation =
+        preflight_memory_operation("owner-1", "conversation-1", "u", "a", 1, 1, &[one, two])
+            .unwrap();
+    assert_ne!(
+        forward.lineage_identity(),
+        next_generation.lineage_identity()
+    );
     assert_eq!(forward.classification(), DataClass::Personal);
     assert!(!format!("{forward:?}").contains("source-1"));
     assert!(!format!("{forward:?}").contains("owner-1"));

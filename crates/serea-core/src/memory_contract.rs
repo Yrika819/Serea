@@ -46,13 +46,15 @@ fn hash_source_reference(owner: &str, conversation: &str, message: &str) -> [u8;
 
 fn hash_lineage(
     owner: &str,
+    generation: u64,
     references: &[([u8; 32], DataClass, MemorySourceOrigin)],
 ) -> MemoryLineageIdentity {
     let mut digest = Sha256::new();
     digest.update(LINEAGE_DOMAIN);
     add_field(&mut digest, 1, owner.as_bytes());
+    add_field(&mut digest, 2, &generation.to_be_bytes());
     for (source_reference, classification, origin) in references {
-        add_field(&mut digest, 2, source_reference);
+        add_field(&mut digest, 3, source_reference);
         let class_tag = match classification {
             DataClass::Public => 1,
             DataClass::Personal => 2,
@@ -66,8 +68,8 @@ fn hash_lineage(
             MemorySourceOrigin::GoogleOrigin => 3,
             MemorySourceOrigin::Unknown => 4,
         };
-        add_field(&mut digest, 3, &[class_tag]);
-        add_field(&mut digest, 4, &[origin_tag]);
+        add_field(&mut digest, 4, &[class_tag]);
+        add_field(&mut digest, 5, &[origin_tag]);
     }
     MemoryLineageIdentity(digest.finalize().into())
 }
@@ -401,7 +403,7 @@ pub fn preflight_memory_operation(
             MemorySourceError::DuplicateSource,
         ));
     }
-    let lineage_identity = hash_lineage(owner, &references);
+    let lineage_identity = hash_lineage(owner, generation, &references);
     Ok(MemoryOperationPreflight {
         identity,
         lineage_identity,

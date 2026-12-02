@@ -47,6 +47,10 @@ if (privateBetaRequested && ciBuild && !privateBetaUnitTestOnlyInvocation) {
     error("CI may only run the isolated Private Beta unit-test task; packaging is local-only.")
 }
 val embeddedCoreOptIn = providers.gradleProperty("sereaEmbeddedCore").orNull == "true"
+val syntheticMemoryIntegrationDev = providers.gradleProperty("sereaEmbeddedCoreSyntheticMemoryIntegrationDev").orNull == "true"
+check(!syntheticMemoryIntegrationDev || embeddedCoreOptIn) {
+    "Synthetic Memory integration requires Embedded Core."
+}
 val embeddedCoreSignedDiagnostic = providers.gradleProperty("sereaEmbeddedCoreSignedDiagnostic").orNull == "true"
 val embeddedCoreCiSigning = providers.gradleProperty("sereaEmbeddedCoreCiSigning").orNull == "true"
 check(!embeddedCoreCiSigning || (ciBuild && embeddedCoreOptIn && !embeddedCoreSignedDiagnostic)) {
@@ -65,6 +69,9 @@ if (s1bCampaign != null) {
     }
 }
 val s1bCampaignPackage = s1bCampaign?.let { "app.serea.android.isolated.$it" }
+check(!syntheticMemoryIntegrationDev || s1bCampaign == null) {
+    "Synthetic Memory integration requires the isolated CI app manifest, never an S1B campaign package."
+}
 // Local campaign signing reads the Owner-managed Keychain entry into memory only.
 // No password is accepted via project properties, command arguments, or files.
 fun s1bDiagnosticKeyStore(): File {
@@ -321,12 +328,16 @@ android {
         // application ID and therefore a separate app-private DB/Preferences area.
         getByName("isolated") {
             java.srcDir("src/debug/java")
-            manifest.srcFile(if (s1bCampaign == null) "src/isolated/AndroidManifest.xml" else "src/s1bCampaign/AndroidManifest.xml")
+            manifest.srcFile(when {
+                s1bCampaign != null -> "src/s1bCampaign/AndroidManifest.xml"
+                syntheticMemoryIntegrationDev -> "src/syntheticMemoryIntegrationDev/AndroidManifest.xml"
+                else -> "src/isolated/AndroidManifest.xml"
+            })
         }
         if (embeddedCoreOptIn) {
             getByName("isolated") {
                 java.srcDir("src/embeddedCore/java")
-                if (providers.gradleProperty("sereaEmbeddedCoreSyntheticMemoryIntegrationDev").orNull == "true") {
+                if (syntheticMemoryIntegrationDev) {
                     java.srcDir("src/syntheticMemoryIntegrationDev/java")
                 }
                 java.srcDir(layout.buildDirectory.dir("generated/embeddedCore/kotlin"))
@@ -385,7 +396,6 @@ if (embeddedCoreOptIn) {
     val safePath = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:${System.getProperty("user.home")}/.cargo/bin"
     val ndkHome = providers.environmentVariable("ANDROID_NDK_HOME").orNull
         ?: "${System.getProperty("user.home")}/Library/Android/sdk/ndk/28.2.13676358"
-    val syntheticMemoryIntegrationDev = providers.gradleProperty("sereaEmbeddedCoreSyntheticMemoryIntegrationDev").orNull == "true"
     val cargoTargetOverride = providers.gradleProperty("sereaEmbeddedCoreCargoTargetDir").orNull?.let {
         File(it).canonicalFile.also { path ->
             check(path.isAbsolute) { "Embedded Core Cargo target directory must be absolute." }

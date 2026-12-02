@@ -7,5 +7,5 @@ internal data class CompletedTurnIdentity(
 )
 
 internal fun interface CompletedTurnObserver {
-    fun onCompleted(turn: CompletedTurnIdentity)
+    suspend fun onCompleted(turn: CompletedTurnIdentity)
 }

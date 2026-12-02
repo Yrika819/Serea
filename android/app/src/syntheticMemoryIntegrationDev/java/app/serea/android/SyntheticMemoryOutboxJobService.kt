@@ -1,0 +1,123 @@
+package app.serea.android
+
+import android.app.job.JobParameters
+import android.app.job.JobService
+import android.content.Context
+import android.util.Log
+import androidx.room.Room
+import app.serea.android.core.EmbeddedCoreAdapter
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Android's persisted scheduler entry point, compiled only for the synthetic integration flavor. */
+internal class SyntheticMemoryOutboxJobService : JobService() {
+    private data class ActiveRun(val mayFinish: AtomicBoolean = AtomicBoolean(true), var job: Job? = null)
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serialization = Mutex()
+    private val activeRuns = ConcurrentHashMap<Int, ActiveRun>()
+
+    override fun onStartJob(params: JobParameters): Boolean {
+        val run = ActiveRun()
+        activeRuns.put(params.jobId, run)?.let { previous ->
+            previous.mayFinish.set(false)
+            previous.job?.cancel()
+        }
+        run.job = serviceScope.launch {
+            val retry = try {
+                serialization.withLock { processOne(applicationContext, params) }
+            } catch (_: CancellationException) {
+                true
+            } catch (failure: Exception) {
+                Log.w(TAG, "Synthetic outbox execution will retry (${failure.javaClass.simpleName})")
+                true
+            }
+            if (run.mayFinish.compareAndSet(true, false)) {
+                activeRuns.remove(params.jobId, run)
+                Log.i(TAG, "Synthetic outbox job completed; reschedule=$retry")
+                jobFinished(params, retry)
+                if (activeRuns.isEmpty()) stopSelf()
+            }
+        }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters): Boolean {
+        activeRuns.remove(params.jobId)?.let { run ->
+            run.mayFinish.set(false)
+            run.job?.cancel()
+        }
+        return true
+    }
+
+    override fun onDestroy() {
+        activeRuns.values.forEach { run ->
+            run.mayFinish.set(false)
+            run.job?.cancel()
+        }
+        activeRuns.clear()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun processOne(context: Context, params: JobParameters): Boolean {
+        val databaseName = params.extras.getString(SyntheticMemoryOutboxScheduler.EXTRA_DATABASE_NAME)
+            ?: return false
+        val keyAlias = params.extras.getString(SyntheticMemoryOutboxScheduler.EXTRA_KEY_ALIAS)
+            ?: return false
+        if (!databaseName.matches(DATABASE_NAME_PATTERN) || !keyAlias.matches(KEY_ALIAS_PATTERN)) return false
+
+        var database: SereaHistoryDatabase? = null
+        var core: EmbeddedCoreAdapter? = null
+        var ownsCore = false
+        var reschedule = true
+        try {
+            database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+            val dao = database.historyDao()
+            val hasWork = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
+            if (!hasWork) return false
+
+            core = EmbeddedCoreAdapter(context)
+            val handle = core.initialize().get(30, TimeUnit.SECONDS)
+            ownsCore = true
+            SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(keyAlias)).processOne(
+                handle = handle,
+                token = UUID.randomUUID().toString(),
+                leaseDurationMs = LEASE_DURATION_MS,
+            )
+            reschedule = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            reschedule = true
+        } finally {
+            if (ownsCore) {
+                try {
+                    core?.close()?.get(30, TimeUnit.SECONDS)
+                } catch (_: Exception) {
+                    reschedule = true
+                }
+            }
+            database?.close()
+        }
+        return reschedule
+    }
+
+    companion object {
+        private const val TAG = "SereaMemoryOutboxJob"
+        private const val LEASE_DURATION_MS = 60_000L
+        private val DATABASE_NAME_PATTERN = Regex("synthetic-joined-[0-9a-fA-F-]{36}\\.db")
+        private val KEY_ALIAS_PATTERN = Regex("core-chat-history-[0-9a-fA-F-]{36}")
+    }
+}

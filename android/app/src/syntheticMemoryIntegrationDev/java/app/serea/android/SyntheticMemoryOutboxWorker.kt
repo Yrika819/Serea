@@ -7,8 +7,9 @@ import uniffi.serea_android_bridge.syntheticMemoryProcessAndFindFixture
 import uniffi.serea_android_bridge.syntheticMemoryQueueCompletedChatText
 
 /**
- * One explicitly invoked synthetic fixture attempt, not a production worker or scheduler.
- * Claim and ack commit separately; native work never holds a Room transaction. Pending
+ * One attempt used only by the synthetic integration variant's test-only JobScheduler worker.
+ * It is not enabled for ordinary application builds or real data. Claim and ack commit
+ * separately; native work never holds a Room transaction. Pending
  * Room deletion fences fixture reads while the native tombstone is being recovered.
  * This is not a cross-store atomic transaction. Do not enable for real data.
  */

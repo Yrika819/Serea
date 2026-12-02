@@ -172,7 +172,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = reopened
                     val reopenedHandle = reopened.initialize().get(10, TimeUnit.SECONDS)
                     assertTrue(reopened.getStatus().get(10, TimeUnit.SECONDS))
-                    val secondExpected = syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-second", "b1", "b2", "Synthetic preference: Lisbon", "PERSONAL", "USER_AUTHORED")
+                    val secondExpected = syntheticMemoryQueueCompletedChatText(reopenedHandle, "synthetic-chat-second", "b1", "b2", "Synthetic preference: Lisbon", "PUBLIC", "USER_AUTHORED")
                     val memoryContext = checkNotNull(
                         SyntheticMemoryContextProvider(database, reopenedHandle, KeystoreAesGcm(alias))
                             .read(reopenedHandle, "synthetic-chat-followup", "Kyoto"),

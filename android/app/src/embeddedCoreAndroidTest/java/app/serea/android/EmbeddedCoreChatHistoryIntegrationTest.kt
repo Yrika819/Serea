@@ -443,7 +443,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val followupId = "synthetic-chat-followup"
                     val followupText = "What synthetic preference did I save about Kyoto?"
                     val followupConversation = Conversation(followupId)
-                    history.create(followupId, "Synthetic Memory follow-up", now = followupConversation.createdAt)
+                    history.create(
+                        followupId,
+                        "Synthetic Memory follow-up",
+                        now = followupConversation.createdAt.toEpochMilli(),
+                    )
                     assertNotNull(history.get(followupId))
                     val followupPortFailure = AtomicReference<Throwable?>(null)
                     val followupPort = object : ModelChatPort {

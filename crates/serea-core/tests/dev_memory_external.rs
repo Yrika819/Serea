@@ -604,16 +604,16 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
         scratch.checkpoint(),
     )
     .unwrap();
-    let failed_attempt = reopened
-        .process_pending(&FailFirstClock(AtomicU64::new(0)))
-        .unwrap();
+    let failed_attempt =
+        retry_transient_queue_lock(|| reopened.process_pending(&FailFirstClock(AtomicU64::new(0))))
+            .unwrap();
     assert_eq!(failed_attempt.len(), 1);
     assert_eq!(
         failed_attempt[0].extraction,
         Err(P7DevExtractionError::StorageFailed)
     );
 
-    let recovered = reopened.reopen().unwrap();
+    let recovered = retry_transient_store_busy(|| reopened.reopen()).unwrap();
     let processed = retry_transient_queue_lock(|| recovered.process_pending(&clock)).unwrap();
     assert_eq!(processed.len(), 1);
     assert_eq!(processed[0].extraction.as_ref().unwrap(), &1);
@@ -641,15 +641,19 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
         P7DevForgetStatus::Completed
     );
 
-    let after_forget = reopened.reopen().unwrap();
+    let after_forget = retry_transient_store_busy(|| reopened.reopen()).unwrap();
     assert_eq!(
         after_forget.queue_completed(&conversation).unwrap(),
         request_id
     );
-    let replay = after_forget.process_pending(&clock).unwrap();
+    let replay = retry_transient_queue_lock(|| after_forget.process_pending(&clock)).unwrap();
     assert_eq!(replay.len(), 1);
     assert!(replay[0].extraction.is_err());
-    assert!(after_forget.process_pending(&clock).unwrap().is_empty());
+    assert!(
+        retry_transient_queue_lock(|| after_forget.process_pending(&clock))
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         after_forget
             .retrieve(
@@ -1063,7 +1067,7 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
     };
     let first_request = adapter.queue_completed(&first).unwrap();
     let second_request = adapter.queue_completed(&second).unwrap();
-    let results = adapter.process_pending(&clock).unwrap();
+    let results = retry_transient_queue_lock(|| adapter.process_pending(&clock)).unwrap();
     assert_eq!(results.len(), 2);
     assert!(
         results
@@ -1114,7 +1118,7 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
             .unwrap(),
         P7DevForgetStatus::Completed
     );
-    let reopened = recovered.reopen().unwrap();
+    let reopened = retry_transient_store_busy(|| recovered.reopen()).unwrap();
     assert!(
         reopened
             .retrieve(

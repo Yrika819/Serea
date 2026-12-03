@@ -116,13 +116,19 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                 val dispatchedRequests = java.util.concurrent.CopyOnWriteArrayList<ModelChatRequest>()
                 val gatedLoopbackPort = object : ModelChatPort {
                     override suspend fun send(request: ModelChatRequest): ModelChatResponse {
-                        val contract = checkNotNull(request.egressContract)
+                        val contract = checkNotNull(request.egressContract) { "Loopback provider received no Egress contract." }
                         val evaluation = ChatEgressGate.evaluate(contract, System.currentTimeMillis())
-                        check(evaluation.decision == EgressContractDecision.APPROVED)
-                        check(evaluation.payload?.target == EgressTarget.LOCAL_DEMO)
+                        check(evaluation.decision == EgressContractDecision.APPROVED) {
+                            "Loopback provider rejected Egress: ${evaluation.decision}."
+                        }
+                        check(evaluation.payload?.target == EgressTarget.LOCAL_DEMO) {
+                            "Loopback provider received payload target ${evaluation.payload?.target}."
+                        }
                         val hasMemory = request.context.any { it.carriesMemoryMetadata() }
                         check(if (hasMemory) request.memoryDispatchAuthorization?.crossedBoundary() == true
-                            else request.memoryDispatchAuthorization == null)
+                            else request.memoryDispatchAuthorization == null) {
+                            "Loopback provider received an invalid Memory dispatch-boundary state."
+                        }
                         dispatchedRequests += request
                         return loopbackHttp.send(request)
                     }

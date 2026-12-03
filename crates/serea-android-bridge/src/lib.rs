@@ -259,7 +259,9 @@ pub fn synthetic_memory_queue_completed_chat(
 }
 
 /// Test-only content-derived extraction. Only two hardcoded synthetic user turns are accepted.
+// Keep the explicit fields at this UniFFI boundary to preserve Kotlin-side identity attestation.
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn synthetic_memory_queue_completed_chat_text(
     handle: u64,
@@ -374,7 +376,9 @@ pub fn synthetic_memory_search_context_fixture(
 }
 
 /// Revalidate a previously retrieved fixture against durable Forget/deletion state before Chat dispatch.
+// Keep each attested provenance field explicit at this UniFFI dispatch fence.
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn synthetic_memory_context_is_current(
     handle: u64,
@@ -395,7 +399,7 @@ pub fn synthetic_memory_context_is_current(
             return None;
         }
         let mut result = [0; 32];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             result[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
         }
         Some(result)

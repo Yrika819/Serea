@@ -16,6 +16,19 @@ const SYNTHETIC_LINEAGE_MAX_BYTES: usize = 1024;
 // Provisional test-only expiry; never a production lease guarantee.
 const TEST_EXTRACTION_LEASE_TTL_MS: i64 = 60_000;
 
+type ExtractionAdmissionRow = (
+    Vec<u8>,
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    i64,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConversationState {
     Complete,
@@ -263,6 +276,8 @@ pub(super) fn extract_and_save(
     )
 }
 
+// Keep each source-identity component explicit so the test-only boundary exercises its fences.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_and_save_for_completed_turn(
     memory: &P7ExperimentalMemory,
     store: &Store,
@@ -294,6 +309,8 @@ pub(super) fn extract_and_save_for_completed_turn(
     )
 }
 
+// Keep each source-identity component explicit so the test-only boundary exercises its fences.
+#[allow(clippy::too_many_arguments)]
 fn extract_and_save_with_source_identity(
     memory: &P7ExperimentalMemory,
     store: &Store,
@@ -419,6 +436,8 @@ impl ExtractionAdmission {
         )
     }
 
+    // Keep each source-identity component explicit so the test-only admission fence is auditable.
+    #[allow(clippy::too_many_arguments)]
     fn begin_for_source_identity(
         memory: &P7ExperimentalMemory,
         store: &Store,
@@ -591,7 +610,7 @@ impl ExtractionAdmission {
                 rusqlite::params![self.owner_id, now_ms],
             )?;
             let generation: i64 = tx.inner.query_row("SELECT generation FROM p7_ledger_state WHERE owner_id=?1 AND read_state='READY' AND pending_operation_id IS NULL", [&self.owner_id], |row| row.get(0))?;
-            let operation: Option<(Vec<u8>, i64, i64, String, i64, i64, i64, String, Vec<u8>, Vec<u8>)> = tx.inner.query_row("SELECT input_digest,captured_generation,expires_at_ms,state,lease_id,source_generation,contract_version,source_conversation_id,identity_digest,lineage_digest FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2", rusqlite::params![self.owner_id,self.request_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?))).optional()?;
+            let operation: Option<ExtractionAdmissionRow> = tx.inner.query_row("SELECT input_digest,captured_generation,expires_at_ms,state,lease_id,source_generation,contract_version,source_conversation_id,identity_digest,lineage_digest FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2", rusqlite::params![self.owner_id,self.request_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?))).optional()?;
             let (input_digest, captured, expires, state, lease_id, source_generation, contract_version, source_conversation_id, identity_digest, lineage_digest) = match operation {
                 Some(operation) => operation,
                 None => return Ok(Err(ExtractionError::StaleLease)),

@@ -327,6 +327,8 @@ impl DevMemoryAdapter {
 
     /// Development-only extraction from an exact allowlist of synthetic user turns.
     /// It is not a production API and cannot accept arbitrary conversation text.
+    // Preserve the explicit synthetic source identity at this dev-only bridge boundary.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_android_synthetic_text_fixture(
         &self,
         conversation_id: String,
@@ -365,6 +367,8 @@ impl DevMemoryAdapter {
         )
     }
 
+    // The helper mirrors the validated fields passed by the synthetic Android fixture API.
+    #[allow(clippy::too_many_arguments)]
     fn queue_android_fixture_parts(
         &self,
         conversation_id: String,
@@ -798,6 +802,8 @@ impl DevMemoryAdapter {
     }
 
     /// Verify a retrieved record again after Chat context construction and before dispatch.
+    // Revalidate every independent provenance field at the synthetic dispatch fence.
+    #[allow(clippy::too_many_arguments)]
     pub fn android_synthetic_context_is_current(
         &self,
         operation_id: &str,
@@ -1163,8 +1169,8 @@ fn stable_extraction_receipt(
     if conversation.turns.is_empty() {
         return Err(P7DevExtractionError::NoEligibleTurns);
     }
-    if conversation.turns.len() % 2 != 0
-        || !conversation.turns.chunks_exact(2).all(|pair| {
+    if !conversation.turns.len().is_multiple_of(2)
+        || !conversation.turns.as_chunks::<2>().0.iter().all(|pair| {
             pair[0].role == serea_storage::P7DevTurnRole::User
                 && pair[1].role == serea_storage::P7DevTurnRole::Assistant
         })
@@ -1173,7 +1179,7 @@ fn stable_extraction_receipt(
     }
 
     let mut sources = Vec::with_capacity(conversation.turns.len() / 2);
-    for pair in conversation.turns.chunks_exact(2) {
+    for pair in conversation.turns.as_chunks::<2>().0 {
         let classification = match pair[0].class {
             P7DevTurnClass::Public => DataClass::Public,
             P7DevTurnClass::Personal => DataClass::Personal,
@@ -1196,7 +1202,7 @@ fn stable_extraction_receipt(
     identities.update(b"serea.core.p7.dev.operation-identities.v1\0");
     identities.update(((conversation.turns.len() / 2) as u64).to_be_bytes());
     let mut lineage_digest: Option<[u8; 32]> = None;
-    for pair in conversation.turns.chunks_exact(2) {
+    for pair in conversation.turns.as_chunks::<2>().0 {
         let preflight = preflight_memory_operation(
             OWNER,
             &conversation.conversation_id,

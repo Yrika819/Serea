@@ -31,6 +31,9 @@ const OWNER: &str = "own_00000000000000000000000000000071";
 const OWNER_EPOCH: u64 = 71;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+type MemorySourceReceipt = (String, u64, u32, [u8; 32], [u8; 32]);
+type MemorySourceReceiptRow = (String, i64, i64, Vec<u8>, Vec<u8>);
+
 fn ensure_deletion_journal_schema(tx: &mut Tx<'_>) -> Result<(), StoreError> {
     tx.inner.execute_batch(
         "CREATE TABLE IF NOT EXISTS p7_dev_conversation_deletions (
@@ -420,7 +423,7 @@ impl P7DevConnection {
         operation_id: &str,
         memory_id: &str,
         now: EpochMillis,
-    ) -> Result<Option<(String, u64, u32, [u8; 32], [u8; 32])>, StoreError> {
+    ) -> Result<Option<MemorySourceReceipt>, StoreError> {
         if !valid_core_operation_id(operation_id) || !valid_core_memory_id(memory_id) {
             return Ok(None);
         }
@@ -432,7 +435,7 @@ impl P7DevConnection {
             )?;
             if pending { return Err(StoreError::LeaseFenced); }
             let source_task = format!("{operation_id}:{memory_id}");
-            let row: Option<(String, i64, i64, Vec<u8>, Vec<u8>)> = tx.inner.query_row(
+            let row: Option<MemorySourceReceiptRow> = tx.inner.query_row(
                 "SELECT a.source_conversation_id,a.source_generation,a.contract_version,a.identity_digest,a.lineage_digest FROM p7_extraction_admissions a JOIN p7_memory_provenance p ON p.owner_id=a.owner_id AND p.source_task_id=?4 JOIN p7_memory_items m ON m.owner_id=p.owner_id AND m.memory_id=p.memory_id WHERE a.owner_id=?1 AND a.request_id=?2 AND a.state='COMMITTED' AND a.source_conversation_id<>'' AND a.source_generation>0 AND a.contract_version>0 AND a.identity_digest<>?5 AND a.lineage_digest<>?5 AND m.memory_id=?3 AND m.active=1 AND m.expires_at_ms>?6",
                 params![OWNER, operation_id, memory_id, source_task, [0u8; 32].as_slice(), now.get()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
@@ -452,6 +455,8 @@ impl P7DevConnection {
     }
 
     /// Recheck the active Memory receipt at the last synthetic Chat dispatch boundary.
+    // Keep independent provenance fields explicit at this test-only dispatch fence.
+    #[allow(clippy::too_many_arguments)]
     pub fn memory_context_is_current(
         &self,
         operation_id: &str,

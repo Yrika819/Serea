@@ -332,11 +332,11 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val beforeJniConversation = "synthetic-chat-before-jni"
                     outbox.createConversationWithFirstMessage(
                         syntheticConversationRow(alias, beforeJniConversation, 1L),
-                        syntheticPublicUserMessageRow(alias, "before-jni-user", beforeJniConversation, "Synthetic preference: Kyoto", 2L),
+                        syntheticPublicUserMessageRow(alias, "bef0", beforeJniConversation, "Synthetic preference: Kyoto", 2L),
                     )
                     outbox.completePendingTurn(
-                        "before-jni-user",
-                        syntheticAssistantMessageRow(alias, "before-jni-assistant", beforeJniConversation, 3L),
+                        "bef0",
+                        syntheticAssistantMessageRow(alias, "a55a", beforeJniConversation, 3L),
                         recordCompletion = true,
                     )
                     var beforeJniCallbackReached = false
@@ -354,20 +354,22 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertTrue(beforeJniCallbackReached)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
                     assertTrue(SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
+                    val beforeJniQueueFailure = runCatching {
+                        syntheticMemoryQueueCompletedChatText(
+                            reopenedHandle,
+                            beforeJniConversation,
+                            "bef0",
+                            "a55a",
+                            1uL,
+                            1u,
+                            "Synthetic preference: Kyoto",
+                            "PUBLIC",
+                            "USER_AUTHORED",
+                        )
+                    }.exceptionOrNull()
                     assertTrue(
-                        runCatching {
-                            syntheticMemoryQueueCompletedChatText(
-                                reopenedHandle,
-                                beforeJniConversation,
-                                "before-jni-user",
-                                "before-jni-assistant",
-                                1uL,
-                                1u,
-                                "Synthetic preference: Kyoto",
-                                "PUBLIC",
-                                "USER_AUTHORED",
-                            )
-                        }.exceptionOrNull() is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted,
+                        "Expected SyntheticConversationDeleted but got ${beforeJniQueueFailure?.javaClass?.simpleName ?: "success"}",
+                        beforeJniQueueFailure is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted,
                     )
 
                     outbox.createConversationWithFirstMessage(

@@ -273,9 +273,10 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(secondExpected, retried.substringBefore('|'))
                     assertTrue(retried.contains("Lisbon"))
                     assertEquals("COMPLETED", outbox.completedTurn("b1")!!.state)
+                    // Keep this cancellation fixture distinct from the Kyoto Forget scenario below.
                     outbox.createConversationWithFirstMessage(
                         syntheticConversationRow(alias, "synthetic-chat-third", 1L),
-                        syntheticPublicUserMessageRow(alias, "c1", "synthetic-chat-third", "Synthetic preference: Kyoto", 2L),
+                        syntheticPublicUserMessageRow(alias, "c1", "synthetic-chat-third", "Synthetic preference: Sapporo", 2L),
                     )
                     outbox.completePendingTurn("c1", syntheticAssistantMessageRow(alias, "c2", "synthetic-chat-third", 3L), recordCompletion = true)
                     var cancellationReachedNativeFence = false

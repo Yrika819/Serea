@@ -203,6 +203,9 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                             kotlinx.coroutines.delay(250)
                         }
                     }
+                    // Subsequent claim/ack fault tests drive the worker manually and must not race
+                    // the already-verified JobScheduler trigger or its periodic safety net.
+                    memoryScheduler.cancel()
                     // Reopen the real Core after automatic outbox completion for durable Memory search.
                     database.close()
                     database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
@@ -269,14 +272,26 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         syntheticPublicUserMessageRow(alias, "c1", "synthetic-chat-third", "Synthetic preference: Kyoto", 2L),
                     )
                     outbox.completePendingTurn("c1", syntheticAssistantMessageRow(alias, "c2", "synthetic-chat-third", 3L), recordCompletion = true)
-                    var calls = 0
-                    val cancelled = try {
-                        SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = {
-                            if (calls++ < 2) 500L else throw kotlinx.coroutines.CancellationException("synthetic cancellation")
-                        }).processOne(reopenedHandle, "synthetic-cancelled", 100L)
-                        false
-                    } catch (_: kotlinx.coroutines.CancellationException) { true }
-                    assertTrue(cancelled)
+                    var cancellationReachedNativeFence = false
+                    val cancellation = runCatching {
+                        SyntheticMemoryOutboxWorker(
+                            database,
+                            cipher = KeystoreAesGcm(alias),
+                            clock = { 500L },
+                            beforeNative = {
+                                cancellationReachedNativeFence = true
+                                throw kotlinx.coroutines.CancellationException("synthetic cancellation")
+                            },
+                        ).processOne(reopenedHandle, "synthetic-cancelled", 100L)
+                    }.exceptionOrNull()
+                    assertTrue(
+                        "Cancellation was not reached before JNI: completedTurn=${outbox.completedTurn("c1")}, " +
+                            "pending=${outbox.pendingCompletedTurns().map { it.userMessageId }}, " +
+                            "unresolvedDeletion=${outbox.hasUnresolvedSyntheticDeletion()}",
+                        cancellationReachedNativeFence,
+                    )
+                    assertTrue("Expected cancellation, got ${cancellation?.javaClass?.name}",
+                        cancellation is kotlinx.coroutines.CancellationException)
                     assertEquals("IN_FLIGHT", outbox.completedTurn("c1")!!.state)
                     assertEquals(1, outbox.completedTurn("c1")!!.attempts)
                     assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 601L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))

@@ -6,6 +6,7 @@ import android.content.Context
 import android.util.Log
 import androidx.room.Room
 import app.serea.android.core.EmbeddedCoreAdapter
+import app.serea.android.core.SyntheticInitializationFuture
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -80,7 +81,7 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
 
         var database: SereaHistoryDatabase? = null
         var core: EmbeddedCoreAdapter? = null
-        var ownsCore = false
+        var coreInitialization: SyntheticInitializationFuture? = null
         var reschedule = true
         try {
             database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
@@ -88,11 +89,13 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
             val hasWork = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
             if (!hasWork) return false
 
-            core = EmbeddedCoreAdapter(context)
-            val handle = core.initialize().get(30, TimeUnit.SECONDS)
-            ownsCore = true
+            val adapter = EmbeddedCoreAdapter(context)
+            core = adapter
+            val initialization = adapter.initializeForCleanup()
+            coreInitialization = initialization
+            val lease = initialization.get(30, TimeUnit.SECONDS)
             SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(keyAlias)).processOne(
-                handle = handle,
+                handle = lease.handle,
                 token = UUID.randomUUID().toString(),
                 leaseDurationMs = LEASE_DURATION_MS,
             )
@@ -102,9 +105,11 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
         } catch (_: Exception) {
             reschedule = true
         } finally {
-            if (ownsCore) {
+            val initialization = coreInitialization
+            val adapter = core
+            if (initialization != null && adapter != null) {
                 try {
-                    core?.close()?.get(30, TimeUnit.SECONDS)
+                    initialization.registerCleanup(adapter).get(30, TimeUnit.SECONDS)
                 } catch (_: Exception) {
                     reschedule = true
                 }

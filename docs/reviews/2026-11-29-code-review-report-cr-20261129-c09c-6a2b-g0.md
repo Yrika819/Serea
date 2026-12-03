@@ -195,7 +195,7 @@ Origin: `R3-C1`
 Coordinator verification: `The development feature is opt-in/debug-only, fixes synthetic owner/classification mapping, and uses the Mock extractor, but the public DTO exposes arbitrary caller-provided text. No in-repository Android normal-Chat callsite uses this adapter at target HEAD.`
 
 Look here first:
-- [Development adapter accepts caller conversation](../../crates/serea-core/src/dev_memory.rs#L82)
+- <a href="../../crates/serea-core/src/dev&#95;memory.rs#L82">Development adapter accepts caller conversation</a>
 - [Fixture DTO contains caller text](../../crates/serea-storage/src/p7_integrated_recovery_tests.rs#L48)
 
 Evidence:
@@ -222,7 +222,7 @@ Reviewer action:
 | `A3` | Aggregate Usage presentation | `MainActivity.kt`, `UsageAccounting.kt` | `R1` | `state trace` | `Finding F3` | `Per-probe receipt is current; aggregate snapshot is not refreshed after success.` | `Refresh the snapshot or label it stale.` |
 | `A4` | Egress/Usage/Dispatch order and Cloud request contents | `CloudProviders.kt`, `CloudProvider.kt`, `SecurityPorts.kt`, `UsageAccounting.kt`, corresponding tests | `R1/R4` | `contract trace + runtime verified` | `Reviewed - no issue found` | `Exact gates and existing tests traced; latest synthetic loopback runtime and settled Usage evidence passed.` |
 | `A5` | Embedded Core owner/lifecycle/build isolation | `EmbeddedCoreAdapter.kt`, `EmbeddedCoreModelChatPort.kt`, `EmbeddedCoreDiagnosticChatSession.kt`, Rust bridge, Gradle variants | `R2` | `dependency trace` | `Reviewed - no issue found` | `No concrete defect in the covered C-09C path. Known native internal cancellation/process/WAL reliability issues remain outside this integration finding unless a concrete dependency is proven.` |
-| `A6` | Future development-memory input boundary | `dev_memory.rs`, P7 development DTO/fixture | `R3` | `contract trace` | `Finding F4` | `The API is dev-only but caller-supplied text is not intrinsically synthetic.` | `Resolve before attaching to real Chat.` |
+| `A6` | Future development-memory input boundary | development-memory module, P7 development DTO/fixture | `R3` | `contract trace` | `Finding F4` | `The API is dev-only but caller-supplied text is not intrinsically synthetic.` | `Resolve before attaching to real Chat.` |
 | `A7` | Storage fixture migration/retrieval/Forget behavior | `experimental_memory.rs`, `migrate.rs`, `store.rs`, P7 tests | `R3` | `dependency trace` | `Reviewed - no issue found` | `Separate fixture migration, owner/class query filters, expiry/tombstones, provenance and failure handling traced.` |
 | `A8` | CI exact DEX/provenance/firewall/cleanup artifact chain | `android.yml`, `run_android_cloud_core_probe_ci.sh`, `verify_cloud_core_probe_apks.py`, artifact `15308026835` | `R4` | `runtime verified` | `Reviewed - no issue found` | `Source/build/tree provenance, exact DEX method, two-package cleanup, loopback allow and IPv4/IPv6 catch-all reject evidence verified. Owner APK is distinct from instrumentation pair and has no runtime firewall.` |
 | `A9` | Harness output regression test | `tests/test_cloud_core_ci_artifacts.py` | `R4` | `diff-only + CI result` | `Reviewed - no issue found` | `Static test catches marker-string regression; broader behavioral fixture coverage is tracked as T1.` | `Add a decision-function fixture as follow-up.` |
@@ -236,7 +236,7 @@ Reviewer action:
 | `R1-D1` | `R1` | `Dismissed` | `None` | `CloudProviders.kt:63-120; CloudProvider.kt:176-191; MainActivity.kt:1274-1363` | `Ordinary Cloud Chat remains denied; fixed text/context is gated, and live operation requires explicit visible user actions. Whether retaining that capability before Owner live-use approval is intentional is F1 Question, not an assumed defect.` |
 | `R2-C1` | `R2` | `Accepted as Question` | `F1` | `Owner decision §6; CloudProviders.kt:55-120; MainActivity.kt:1244-1363` | `The code enables a manually triggered live path while real use is unapproved; product intent about whether the candidate must be technically disabled requires Owner settlement.` |
 | `R2-D1` | `R2` | `Dismissed` | `None` | `EmbeddedCoreAdapter.kt and EmbeddedCoreModelChatPort.kt plus their tests` | `No separate ownership defect was verified in the bounded C-09C path; broader native cancellation remains tracked reliability work.` |
-| `R3-C1` | `R3` | `Accepted as Question` | `F4` | `dev_memory.rs:45-110; P7DevCompletedConversation public text fields; no normal Chat callsite found` | `Synthetic-only is documented but not encoded in caller-supplied values; no current product caller makes this an observed data leak.` |
+| `R3-C1` | `R3` | `Accepted as Question` | `F4` | `development-memory module lines 45-110; P7DevCompletedConversation public text fields; no normal Chat callsite found` | `Synthetic-only is documented but not encoded in caller-supplied values; no current product caller makes this an observed data leak.` |
 | `R3-D1` | `R3` | `Dismissed` | `None` | `migrate.rs/store.rs and retrieval SQL/tests` | `Fixture migration remains separate; owner/class filtering, tombstones, failed-chat handling and no Cloud egress were covered.` |
 
 ## Evidence Appendix
@@ -247,7 +247,7 @@ Reviewer action:
 | --- | --- | --- |
 | `android/app/src/main/java/app/serea/android/{MainActivity,CloudProvider,CloudProviders,ChatContext,AdaptiveModelRouter,UsageAccounting,ChatSessionComposition,SecurityPorts}.kt` | `surface` | `Chat UI, provider gate, credential use, context, Usage, response` |
 | `android/app/src/embeddedCore/**`, `android/app/src/embeddedCoreAndroidTest/**`, `android/app/src/embeddedCoreUnitTest/**`, `crates/serea-android-bridge/**` | `surface` | `Core lifecycle, native ownership, variant isolation, tests` |
-| `crates/serea-core/src/dev_memory.rs`, `crates/serea-storage/src/{experimental_memory,migrate,store}.rs` and related P7 tests | `surface` | `Synthetic memory, persistence, migration, retrieval, data boundary` |
+| development-memory module, `crates/serea-storage/src/{experimental_memory,migrate,store}.rs` and related P7 tests | `surface` | `Synthetic memory, persistence, migration, retrieval, data boundary` |
 | `.github/workflows/android.yml`, `tools/run_android_cloud_core_probe_ci.sh`, `tools/verify_cloud_core_probe_apks.py`, `tests/test_cloud_core_ci_artifacts.py` | `config/test-only` | `Exact method, source provenance, signature/package checks, firewall and cleanup` |
 
 ### Verification Commands
@@ -277,7 +277,7 @@ Reviewer action:
 | `F2` | `risk` | [freshness display](../../android/app/src/main/java/app/serea/android/MainActivity.kt#L1270) | `Visible validity text can lag expiry.` |
 | `F3` | `entry` | [Usage snapshot loading](../../android/app/src/main/java/app/serea/android/MainActivity.kt#L961) | `Aggregate snapshot loads on route entry.` |
 | `F3` | `risk` | [probe completion](../../android/app/src/main/java/app/serea/android/MainActivity.kt#L1337) | `Success updates the receipt but not aggregate snapshot.` |
-| `F4` | `entry` | [development adapter](../../crates/serea-core/src/dev_memory.rs#L91) | `The adapter accepts supplied fixture content.` |
+| `F4` | `entry` | <a href="../../crates/serea-core/src/dev&#95;memory.rs#L91">development adapter</a> | `The adapter accepts supplied fixture content.` |
 | `F4` | `risk` | [public fixture text](../../crates/serea-storage/src/p7_integrated_recovery_tests.rs#L48) | `Caller controls text persisted by the mock extraction path.` |
 | `T1` | `test` | [string-level regression check](../../tests/test_cloud_core_ci_artifacts.py#L33) | `Does not execute the shell decision table.` |
 

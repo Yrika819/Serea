@@ -791,6 +791,10 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     let retrieved = adapter
         .search_android_synthetic_text_fixture("Kyoto", "PUBLIC", &clock)
         .unwrap();
+    assert!(
+        !retrieved.contains("Sapporo"),
+        "outbox-only Sapporo fixture must not shadow Kyoto retrieval: {retrieved:?}"
+    );
     let lisbon = adapter
         .search_android_synthetic_text_fixture("Lisbon", "PERSONAL", &clock)
         .unwrap();

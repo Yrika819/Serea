@@ -497,8 +497,8 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val memoryDispatchContract = checkNotNull(memoryDispatch.egressContract)
                     assertEquals(EgressTarget.LOCAL_DEMO, memoryDispatchContract.target)
                     assertEquals("synthetic-chat-followup", memoryDispatchContract.conversationId)
-                    assertEquals(listOf(memoryContext), memoryDispatch.context)
-                    assertEquals(listOf(memoryContext), memoryDispatchContract.context)
+                    assertMemoryContextEquivalent(memoryContext, memoryDispatch.context.single())
+                    assertMemoryContextEquivalent(memoryContext, memoryDispatchContract.context.single())
                     assertTrue(memoryDispatch.memoryDispatchAuthorization?.crossedBoundary() == true)
                     assertFalse(checkNotNull(memoryDispatch.memoryDispatchAuthorization).consume(memoryDispatch))
                     val dispatchReceipt = database.historyDao().memoryContextDispatchAuthorization(
@@ -509,7 +509,6 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals("synthetic-chat-followup", dispatchReceipt?.targetConversationId)
                     assertEquals(conversationId, memoryDispatch.context.single().conversationId)
                     assertEquals(DataOrigin.MEMORY, memoryDispatch.context.single().origin)
-                    assertEquals(memoryContext.memoryProvenance, memoryDispatch.context.single().memoryProvenance)
                     assertEquals(2, server.requestCount)
                     assertTrue(requestBodies[1].contains("\"role\":\"system\""))
                     assertTrue(requestBodies[1].contains(memoryContext.text))
@@ -624,6 +623,29 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                 java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
             }
         }
+}
+
+private fun assertMemoryContextEquivalent(expected: ContextMessage, actual: ContextMessage) {
+    // Provenance intentionally has identity equality; compare its complete value without changing its API.
+    assertEquals(expected.copy(memoryProvenance = null), actual.copy(memoryProvenance = null))
+    val expectedProvenance = expected.memoryProvenance
+    val actualProvenance = actual.memoryProvenance
+    assertEquals(expectedProvenance == null, actualProvenance == null)
+    if (expectedProvenance != null && actualProvenance != null) {
+        assertEquals(expectedProvenance.ownerId, actualProvenance.ownerId)
+        assertEquals(expectedProvenance.operationId, actualProvenance.operationId)
+        assertEquals(expectedProvenance.identityDigest, actualProvenance.identityDigest)
+        assertEquals(expectedProvenance.lineageDigest, actualProvenance.lineageDigest)
+        assertEquals(expectedProvenance.sourceConversationId, actualProvenance.sourceConversationId)
+        assertEquals(expectedProvenance.targetConversationId, actualProvenance.targetConversationId)
+        assertEquals(expectedProvenance.sourceMessageIds, actualProvenance.sourceMessageIds)
+        assertEquals(expectedProvenance.sourceGeneration, actualProvenance.sourceGeneration)
+        assertEquals(expectedProvenance.contractVersion, actualProvenance.contractVersion)
+        assertEquals(expectedProvenance.sourceClassification, actualProvenance.sourceClassification)
+        assertEquals(expectedProvenance.sourceOrigin, actualProvenance.sourceOrigin)
+        assertEquals(expectedProvenance.expiresAtMillis, actualProvenance.expiresAtMillis)
+        assertEquals(expectedProvenance.contentSha256, actualProvenance.contentSha256)
+    }
 }
 
 private fun syntheticPublicUserMessageRow(

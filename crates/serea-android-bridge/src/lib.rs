@@ -356,8 +356,16 @@ pub fn synthetic_memory_search_context_fixture(
             operation_id: record.operation_id,
             source_generation: record.source_generation,
             contract_version: record.contract_version,
-            identity_digest: record.identity_digest.iter().map(|byte| format!("{byte:02x}")).collect(),
-            lineage_digest: record.lineage_digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            identity_digest: record
+                .identity_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            lineage_digest: record
+                .lineage_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             classification: record.classification,
             source_origin: record.source_origin,
             expires_at_ms: record.expires_at_ms,
@@ -379,7 +387,11 @@ pub fn synthetic_memory_context_is_current(
     lineage_digest: String,
 ) -> Result<bool, BridgeError> {
     fn digest(value: &str) -> Option<[u8; 32]> {
-        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
             return None;
         }
         let mut result = [0; 32];
@@ -393,8 +405,14 @@ pub fn synthetic_memory_context_is_current(
     with_development_memory_adapter(handle, |adapter| {
         adapter
             .android_synthetic_context_is_current(
-                &operation_id, &memory_id, &conversation_id, source_generation, contract_version,
-                &identity_digest, &lineage_digest, &WallClock,
+                &operation_id,
+                &memory_id,
+                &conversation_id,
+                source_generation,
+                contract_version,
+                &identity_digest,
+                &lineage_digest,
+                &WallClock,
             )
             .map_err(|_| BridgeError::StorageUnavailable)
     })

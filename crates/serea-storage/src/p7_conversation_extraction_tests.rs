@@ -149,8 +149,19 @@ pub(super) struct SaveSummary {
 }
 
 type PriorAdmissionRow = (
-    Vec<u8>, i64, String, i64, Option<Vec<u8>>, i64, i64, i64, i64, i64,
-    String, Vec<u8>, Vec<u8>,
+    Vec<u8>,
+    i64,
+    String,
+    i64,
+    Option<Vec<u8>>,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    Vec<u8>,
+    Vec<u8>,
 );
 
 /// The extractor receives only this validated, owner-bound subset.
@@ -247,7 +258,9 @@ pub(super) fn extract_and_save(
     extractor: &impl MemoryExtractor,
     clock: &dyn Clock,
 ) -> Result<SaveSummary, ExtractionError> {
-    extract_and_save_with_source_identity(memory, store, input, request_id, 0, 0, [0; 32], [0; 32], extractor, clock)
+    extract_and_save_with_source_identity(
+        memory, store, input, request_id, 0, 0, [0; 32], [0; 32], extractor, clock,
+    )
 }
 
 pub(super) fn extract_and_save_for_completed_turn(
@@ -371,7 +384,16 @@ impl ExtractionAdmission {
         now: EpochMillis,
     ) -> Result<Self, ExtractionError> {
         Self::begin_for_source_identity(
-            memory, store, request_id, "", 0, 0, [0; 32], [0; 32], input_digest, now,
+            memory,
+            store,
+            request_id,
+            "",
+            0,
+            0,
+            [0; 32],
+            [0; 32],
+            input_digest,
+            now,
         )
     }
 

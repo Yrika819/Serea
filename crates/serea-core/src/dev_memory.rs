@@ -77,10 +77,15 @@ fn fixture_source_references(lineage: &str) -> Option<(String, Vec<String>)> {
     let mut message_ids = Vec::new();
     while !rest.is_empty() {
         let (source_id, tail) = take_sized(rest)?;
-        let is_message_id = source_id.len() <= 64 &&
-            source_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
-        let is_synthetic_alias = source_id.starts_with("synthetic-source-") &&
-            source_id.len() <= 128 && source_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        let is_message_id = source_id.len() <= 64
+            && source_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+        let is_synthetic_alias = source_id.starts_with("synthetic-source-")
+            && source_id.len() <= 128
+            && source_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
         if !is_message_id && !is_synthetic_alias {
             return None;
         }
@@ -89,7 +94,10 @@ fn fixture_source_references(lineage: &str) -> Option<(String, Vec<String>)> {
             Some((attribution, next)) => (attribution, next),
             None => (attribution, ""),
         };
-        if !matches!(attribution, "PUBLIC:USER_AUTHORED" | "PERSONAL:USER_AUTHORED") {
+        if !matches!(
+            attribution,
+            "PUBLIC:USER_AUTHORED" | "PERSONAL:USER_AUTHORED"
+        ) {
             return None;
         }
         if is_message_id {
@@ -689,39 +697,81 @@ impl DevMemoryAdapter {
         clock: &dyn Clock,
     ) -> io::Result<Option<SyntheticMemoryContextRecord>> {
         if !matches!(query, "Kyoto" | "Lisbon") || !matches!(class, "PUBLIC" | "PERSONAL") {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-allowlisted synthetic query"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-allowlisted synthetic query",
+            ));
         }
-        let now = clock.now_ms().map_err(|_| io::Error::other("clock unavailable"))?;
-        let page = self.retrieve(
-            if class == "PUBLIC" { P7DevTurnClass::Public } else { P7DevTurnClass::Personal },
-            query,
-            now,
-            4096,
-        ).map_err(|_| io::Error::other("synthetic retrieval unavailable"))?;
+        let now = clock
+            .now_ms()
+            .map_err(|_| io::Error::other("clock unavailable"))?;
+        let page = self
+            .retrieve(
+                if class == "PUBLIC" {
+                    P7DevTurnClass::Public
+                } else {
+                    P7DevTurnClass::Personal
+                },
+                query,
+                now,
+                4096,
+            )
+            .map_err(|_| io::Error::other("synthetic retrieval unavailable"))?;
         let expected = format!("Synthetic note: Synthetic preference: {query}");
-        let Some(entry) = page.entries.iter().find(|entry| entry.record.body == expected) else {
-            return Ok(None);
-        };
-        let (source_conversation_id, source_message_ids) =
-            fixture_source_references(&entry.provenance.source_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic source receipt"))?;
-        let source_task = entry.provenance.source_task_id.as_deref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing synthetic operation receipt"))?;
-        let (operation_id, source_memory_id) = source_task.rsplit_once(':')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic operation receipt"))?;
-        if source_memory_id != entry.record.memory_id {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "mismatched synthetic memory receipt"));
-        }
-        let Some((receipt_conversation, source_generation, contract_version, identity_digest, lineage_digest)) =
-            self.connection.source_operation_receipt(operation_id, &entry.record.memory_id, now)
-                .map_err(|_| io::Error::other("synthetic receipt lookup unavailable"))?
+        let Some(entry) = page
+            .entries
+            .iter()
+            .find(|entry| entry.record.body == expected)
         else {
             return Ok(None);
         };
-        if receipt_conversation != source_conversation_id || identity_digest == [0; 32] ||
-            lineage_digest == [0; 32] || entry.record.expires_at_ms <= now.get()
+        let (source_conversation_id, source_message_ids) =
+            fixture_source_references(&entry.provenance.source_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid synthetic source receipt",
+                )
+            })?;
+        let source_task = entry.provenance.source_task_id.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing synthetic operation receipt",
+            )
+        })?;
+        let (operation_id, source_memory_id) = source_task.rsplit_once(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid synthetic operation receipt",
+            )
+        })?;
+        if source_memory_id != entry.record.memory_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mismatched synthetic memory receipt",
+            ));
+        }
+        let Some((
+            receipt_conversation,
+            source_generation,
+            contract_version,
+            identity_digest,
+            lineage_digest,
+        )) = self
+            .connection
+            .source_operation_receipt(operation_id, &entry.record.memory_id, now)
+            .map_err(|_| io::Error::other("synthetic receipt lookup unavailable"))?
+        else {
+            return Ok(None);
+        };
+        if receipt_conversation != source_conversation_id
+            || identity_digest == [0; 32]
+            || lineage_digest == [0; 32]
+            || entry.record.expires_at_ms <= now.get()
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "synthetic memory receipt mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "synthetic memory receipt mismatch",
+            ));
         }
         let classification = match entry.record.class {
             MemoryClass::Public => "PUBLIC",
@@ -759,13 +809,21 @@ impl DevMemoryAdapter {
         lineage_digest: &[u8; 32],
         clock: &dyn Clock,
     ) -> io::Result<bool> {
-        let now = clock.now_ms().map_err(|_| io::Error::other("clock unavailable"))?;
+        let now = clock
+            .now_ms()
+            .map_err(|_| io::Error::other("clock unavailable"))?;
         let _lock = lock_completion_queue(&self.queue_path)
             .map_err(|_| io::Error::other("synthetic context lock unavailable"))?;
         self.connection
             .memory_context_is_current(
-                operation_id, memory_id, conversation_id, source_generation, contract_version,
-                identity_digest, lineage_digest, now,
+                operation_id,
+                memory_id,
+                conversation_id,
+                source_generation,
+                contract_version,
+                identity_digest,
+                lineage_digest,
+                now,
             )
             .map_err(|_| io::Error::other("synthetic context revalidation unavailable"))
     }
@@ -1176,5 +1234,6 @@ fn stable_extraction_receipt(
         lineage_digest,
         conversation.source_generation,
         conversation.contract_version,
-    ).map_err(|_| P7DevExtractionError::InvalidRequestId)
+    )
+    .map_err(|_| P7DevExtractionError::InvalidRequestId)
 }

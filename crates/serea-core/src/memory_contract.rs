@@ -213,19 +213,35 @@ impl MemoryOperationReceipt {
         if identity_digest == [0; 32] || lineage_digest == [0; 32] {
             return Err(MemoryOperationReceiptError::EmptyDigest);
         }
-        Ok(Self { operation_id, identity_digest, lineage_digest, source_generation, contract_version })
+        Ok(Self {
+            operation_id,
+            identity_digest,
+            lineage_digest,
+            source_generation,
+            contract_version,
+        })
     }
 
     /// Opaque, stable reference to the committed operation.
-    pub fn operation_id(&self) -> &str { &self.operation_id }
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
     /// Digest of the typed operation identity set.
-    pub fn identity_digest(&self) -> &[u8; 32] { &self.identity_digest }
+    pub fn identity_digest(&self) -> &[u8; 32] {
+        &self.identity_digest
+    }
     /// Digest of the verified source lineage.
-    pub fn lineage_digest(&self) -> &[u8; 32] { &self.lineage_digest }
+    pub fn lineage_digest(&self) -> &[u8; 32] {
+        &self.lineage_digest
+    }
     /// Source generation bound to the operation.
-    pub fn source_generation(&self) -> u64 { self.source_generation }
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
     /// Extraction contract version bound to the operation.
-    pub fn contract_version(&self) -> u32 { self.contract_version }
+    pub fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
 }
 
 impl fmt::Debug for MemoryOperationReceipt {

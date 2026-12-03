@@ -164,7 +164,8 @@ fn delete_conversation(
 #[test]
 fn invalid_source_generation_contract_and_references_fail_before_queueing() {
     let scratch = Scratch::new();
-    let adapter = DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let mut invalid = conversation();
     invalid.source_generation = 0;
     assert_eq!(
@@ -732,7 +733,10 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     let lisbon = adapter
         .search_android_synthetic_text_fixture("Lisbon", "PERSONAL", &clock)
         .unwrap();
-    assert!(lisbon.contains("Synthetic preference: Lisbon"), "unexpected Lisbon fixture result: {lisbon:?}");
+    assert!(
+        lisbon.contains("Synthetic preference: Lisbon"),
+        "unexpected Lisbon fixture result: {lisbon:?}"
+    );
     assert_eq!(
         retrieved.split('|').count(),
         3,
@@ -755,21 +759,45 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     assert_ne!(context.lineage_digest, [0; 32]);
     assert_eq!(context.classification, "PUBLIC");
     assert_eq!(context.source_origin, "USER_AUTHORED");
-    assert!(adapter.android_synthetic_context_is_current(
-        &context.operation_id, &context.memory_id, &context.source_conversation_id,
-        context.source_generation, context.contract_version, &context.identity_digest,
-        &context.lineage_digest, &clock,
-    ).unwrap());
-    assert!(adapter.forget_android_synthetic_fixture(&context.memory_id).unwrap());
-    assert!(!adapter.android_synthetic_context_is_current(
-        &context.operation_id, &context.memory_id, &context.source_conversation_id,
-        context.source_generation, context.contract_version, &context.identity_digest,
-        &context.lineage_digest, &clock,
-    ).unwrap());
-    assert!(adapter
-        .search_android_synthetic_context_fixture("Kyoto", "PUBLIC", &clock)
-        .unwrap()
-        .is_none());
+    assert!(
+        adapter
+            .android_synthetic_context_is_current(
+                &context.operation_id,
+                &context.memory_id,
+                &context.source_conversation_id,
+                context.source_generation,
+                context.contract_version,
+                &context.identity_digest,
+                &context.lineage_digest,
+                &clock,
+            )
+            .unwrap()
+    );
+    assert!(
+        adapter
+            .forget_android_synthetic_fixture(&context.memory_id)
+            .unwrap()
+    );
+    assert!(
+        !adapter
+            .android_synthetic_context_is_current(
+                &context.operation_id,
+                &context.memory_id,
+                &context.source_conversation_id,
+                context.source_generation,
+                context.contract_version,
+                &context.identity_digest,
+                &context.lineage_digest,
+                &clock,
+            )
+            .unwrap()
+    );
+    assert!(
+        adapter
+            .search_android_synthetic_context_fixture("Kyoto", "PUBLIC", &clock)
+            .unwrap()
+            .is_none()
+    );
     let denied_origin = adapter
         .queue_android_synthetic_text_fixture(
             "synthetic-chat-denied-origin".into(),

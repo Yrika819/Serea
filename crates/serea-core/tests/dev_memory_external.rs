@@ -387,28 +387,30 @@ fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
     )
     .unwrap();
     assert_eq!(
-        recovered
-            .retrieve(
+        retry_transient_store_busy(|| {
+            recovered.retrieve(
                 P7DevTurnClass::Personal,
                 "Kyoto",
                 clock.now_ms().unwrap(),
-                4096
+                4096,
             )
-            .unwrap_err(),
+        })
+        .unwrap_err(),
         serea_storage::StoreError::LeaseFenced
     );
     delete_conversation(&recovered, &conversation(), &clock).unwrap();
     assert!(
-        recovered
-            .retrieve(
+        retry_transient_store_busy(|| {
+            recovered.retrieve(
                 P7DevTurnClass::Personal,
                 "Kyoto",
                 clock.now_ms().unwrap(),
-                4096
+                4096,
             )
-            .unwrap()
-            .entries
-            .is_empty()
+        })
+        .unwrap()
+        .entries
+        .is_empty()
     );
 }
 

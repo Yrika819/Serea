@@ -436,7 +436,16 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     reopenedCore = null
                     val followupId = "synthetic-chat-followup"
                     val followupText = "What synthetic preference did I save about Kyoto?"
-                    val followupCoreChat = EmbeddedCoreChatComposition.create(context, routed)
+                    val followupPortFailure = AtomicReference<Throwable?>(null)
+                    val followupPort = object : ModelChatPort {
+                        override suspend fun send(request: ModelChatRequest): ModelChatResponse = try {
+                            routed.send(request)
+                        } catch (failure: Exception) {
+                            followupPortFailure.compareAndSet(null, failure)
+                            throw failure
+                        }
+                    }
+                    val followupCoreChat = EmbeddedCoreChatComposition.create(context, followupPort)
                     coreChat = followupCoreChat
                     val followupHandle = runBlocking { followupCoreChat.prepareSyntheticFixtureHandle() }
                     val followupMemory = SyntheticMemoryContextProvider(
@@ -460,11 +469,14 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         }
                     } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
                         val state = followupViewModel.state.value
+                        val providerFailure = followupPortFailure.get()?.let {
+                            "${it.javaClass.simpleName}: ${it.message}"
+                        } ?: "none"
                         throw AssertionError(
                             "Synthetic Memory follow-up timed out: requests=${server.requestCount}, " +
                                 "bodies=${requestBodies.size}, dispatches=${dispatchedRequests.size}, " +
                                 "loading=${state.isLoading}, roles=${state.conversation.messages.map { it.role }}, " +
-                                "error=${state.errorMessage}",
+                                "error=${state.errorMessage}, providerFailure=$providerFailure",
                             timeout,
                         )
                     }

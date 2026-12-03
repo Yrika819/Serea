@@ -172,6 +172,68 @@ impl fmt::Debug for MemoryLineageIdentity {
     }
 }
 
+/// Opaque operation and lineage reference to persist with an extraction receipt.
+/// This is a content-free contract value, not proof that the caller authenticated its source.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryOperationReceipt {
+    operation_id: String,
+    identity_digest: [u8; 32],
+    lineage_digest: [u8; 32],
+    source_generation: u64,
+    contract_version: u32,
+}
+
+/// Content-free validation errors for a Memory operation receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryOperationReceiptError {
+    /// Operation reference was not a bounded canonical identifier.
+    InvalidOperationId,
+    /// Source generation or contract version was zero.
+    InvalidVersion,
+    /// Identity or lineage digest was absent.
+    EmptyDigest,
+}
+
+impl MemoryOperationReceipt {
+    /// Construct a receipt after the caller has verified and preflighted the complete source.
+    /// The caller must persist all fields atomically with the Memory admission.
+    pub fn new(
+        operation_id: String,
+        identity_digest: [u8; 32],
+        lineage_digest: [u8; 32],
+        source_generation: u64,
+        contract_version: u32,
+    ) -> Result<Self, MemoryOperationReceiptError> {
+        if !valid_identifier(&operation_id) {
+            return Err(MemoryOperationReceiptError::InvalidOperationId);
+        }
+        if source_generation == 0 || contract_version == 0 {
+            return Err(MemoryOperationReceiptError::InvalidVersion);
+        }
+        if identity_digest == [0; 32] || lineage_digest == [0; 32] {
+            return Err(MemoryOperationReceiptError::EmptyDigest);
+        }
+        Ok(Self { operation_id, identity_digest, lineage_digest, source_generation, contract_version })
+    }
+
+    /// Opaque, stable reference to the committed operation.
+    pub fn operation_id(&self) -> &str { &self.operation_id }
+    /// Digest of the typed operation identity set.
+    pub fn identity_digest(&self) -> &[u8; 32] { &self.identity_digest }
+    /// Digest of the verified source lineage.
+    pub fn lineage_digest(&self) -> &[u8; 32] { &self.lineage_digest }
+    /// Source generation bound to the operation.
+    pub fn source_generation(&self) -> u64 { self.source_generation }
+    /// Extraction contract version bound to the operation.
+    pub fn contract_version(&self) -> u32 { self.contract_version }
+}
+
+impl fmt::Debug for MemoryOperationReceipt {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryOperationReceipt([REDACTED])")
+    }
+}
+
 /// Reported origin of one source. This value is metadata, not authentication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemorySourceOrigin {

@@ -23,19 +23,23 @@ internal class MockHttpChatPort(endpoint: HttpUrl, certificates: HandshakeCertif
         .callTimeout(10, TimeUnit.SECONDS).build()
 
     override suspend fun send(request: ModelChatRequest): ModelChatResponse = withContext(Dispatchers.IO) {
+        val contract = request.egressContract
+            ?: throw PreDispatchModelChatFailure("Loopback HTTP requires a typed Egress contract.")
+        val evaluation = ChatEgressGate.evaluate(contract, System.currentTimeMillis())
+        val approved = evaluation.payload
+            ?: throw PreDispatchModelChatFailure("Loopback HTTP rejected the Egress contract: ${evaluation.decision}.")
+        if (approved.target != EgressTarget.LOCAL_DEMO ||
+            approved.destination != ChatEgressGate.LOCAL_DEMO_DESTINATION ||
+            approved.selectedModelId != request.selectedModelId ||
+            contract.conversationId != request.conversationId || contract.currentMessageId != request.sendId ||
+            contract.plannedBody != request.message || contract.context != request.context) {
+            throw PreDispatchModelChatFailure("Loopback HTTP accepts only the exact local Demo-approved payload.")
+        }
         val messages = JsonArray().apply {
-            request.context.forEach { add(JsonObject().apply {
-                addProperty("role", it.role.name.lowercase())
-                addProperty("content", it.text)
-                addProperty("source_message_id", it.sourceMessageId)
-                addProperty("classification", it.classification.name)
+            approved.messages.forEach { (role, content) -> add(JsonObject().apply {
+                addProperty("role", role)
+                addProperty("content", content)
             }) }
-            add(JsonObject().apply {
-                addProperty("role", "user")
-                addProperty("content", request.message)
-                addProperty("source_message_id", request.sendId)
-                addProperty("classification", request.classification.name)
-            })
         }
         val body = JsonObject().apply {
             addProperty("model", request.selectedModelId ?: "mock-http")

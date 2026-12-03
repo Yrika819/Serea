@@ -18,6 +18,7 @@ internal class SyntheticMemoryOutboxWorker(
     private val cipher: KeystoreAesGcm = KeystoreAesGcm("serea-history-v1"),
     private val clock: () -> Long = System::currentTimeMillis,
     private val afterNative: suspend () -> Unit = {},
+    private val beforeNative: suspend () -> Unit = {},
 ) {
     suspend fun processOne(handle: ULong, token: String, leaseDurationMs: Long): String? {
         require(leaseDurationMs > 0)
@@ -33,6 +34,7 @@ internal class SyntheticMemoryOutboxWorker(
             if (current < started || current >= expires || dao.hasUnresolvedSyntheticDeletion()) return@withTransaction null
             if (dao.completedTurn(event.userMessageId) != event) return@withTransaction null
             val conversation = dao.conversation(event.conversationId)
+            val generation = dao.syntheticMemoryGeneration(event.conversationId)
             val messages = dao.messages(event.conversationId)
             val candidate = messages.singleOrNull {
                 it.id == event.userMessageId && it.role == "USER" && it.status == "COMPLETED" &&
@@ -50,6 +52,11 @@ internal class SyntheticMemoryOutboxWorker(
                 savedSource.classification == DataClassification.PUBLIC &&
                 savedSource.origin == DataOrigin.USER_AUTHORED &&
                 savedSource.sourceLineage == setOf(DataOrigin.USER_AUTHORED) &&
+                event.sourceGeneration > 0 &&
+                event.contractVersion == SYNTHETIC_MEMORY_EXTRACTION_CONTRACT_VERSION &&
+                generation != null && generation >= event.sourceGeneration &&
+                candidate.syntheticMemorySourceGeneration == event.sourceGeneration &&
+                candidate.syntheticMemoryContractVersion == event.contractVersion &&
                 messages.any { it.id == event.assistantMessageId && it.role == "ASSISTANT" && it.status == "COMPLETED" }
             if (!valid) {
                 val finished = clock()
@@ -73,13 +80,21 @@ internal class SyntheticMemoryOutboxWorker(
         }
         var permanentlyRejected = !decryptionFailed && userText != "Synthetic preference: Kyoto" && userText != "Synthetic preference: Lisbon"
         val result = if (decryptionFailed || permanentlyRejected) null else {
+            beforeNative()
             // A committed deletion intent blocks dispatch; Rust also checks its own
             // durable tombstone if deletion completes between this check and JNI.
             if (dao.hasUnresolvedSyntheticDeletion()) return null
             try {
                 val expected = syntheticMemoryQueueCompletedChatText(
-                    handle, event.conversationId, event.userMessageId, event.assistantMessageId,
-                    checkNotNull(userText), user.classification, user.origin,
+                    handle,
+                    event.conversationId,
+                    event.userMessageId,
+                    event.assistantMessageId,
+                    event.sourceGeneration.toULong(),
+                    event.contractVersion.toUInt(),
+                    checkNotNull(userText),
+                    user.classification,
+                    user.origin,
                 )
                 val retrieved = syntheticMemoryProcessAndFindFixture(handle, expected)
                 retrieved.takeIf { it.substringBefore('|') == expected && it.count { ch -> ch == '|' } >= 2 }
@@ -98,8 +113,15 @@ internal class SyntheticMemoryOutboxWorker(
         if (result != null) afterNative()
         return database.withTransaction {
             val finished = clock()
+            val source = dao.message(event.userMessageId)
+            val generation = dao.syntheticMemoryGeneration(event.conversationId)
             if (finished < started || dao.hasUnresolvedSyntheticDeletion() ||
-                dao.conversation(event.conversationId) == null || dao.completedTurn(event.userMessageId) != event) {
+                dao.conversation(event.conversationId) == null || dao.completedTurn(event.userMessageId) != event ||
+                event.sourceGeneration <= 0 || event.contractVersion != SYNTHETIC_MEMORY_EXTRACTION_CONTRACT_VERSION ||
+                generation == null || generation < event.sourceGeneration || source == null ||
+                source.syntheticMemorySourceGeneration != event.sourceGeneration ||
+                source.syntheticMemoryContractVersion != event.contractVersion
+            ) {
                 return@withTransaction null
             }
             val outcome = when {

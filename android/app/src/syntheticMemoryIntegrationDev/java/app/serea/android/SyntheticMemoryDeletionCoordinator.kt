@@ -14,9 +14,20 @@ internal class SyntheticMemoryDeletionCoordinator(private val database: SereaHis
 
     suspend fun recoverOne(handle: ULong): Boolean {
         val dao = database.historyDao()
-        val intent = dao.pendingSyntheticDeletions().firstOrNull() ?: return false
-        syntheticMemoryDeleteConversation(handle, intent.conversationId)
-        dao.completeSyntheticDeletion(intent.conversationId)
+        val pending = dao.pendingSyntheticDeletions().firstOrNull() ?: return false
+        val intent = dao.prepareSyntheticDeletion(pending.conversationId) ?: return false
+        if (intent.state != "PENDING") return true
+        val operationId = checkNotNull(intent.operationId)
+        syntheticMemoryDeleteConversation(
+            handle,
+            intent.conversationId,
+            intent.sourceGeneration.toULong(),
+            intent.tombstoneGeneration.toULong(),
+            operationId,
+        )
+        check(dao.completeSyntheticDeletion(intent.conversationId, operationId)) {
+            "Synthetic deletion acknowledgement was fenced"
+        }
         return true
     }
 }

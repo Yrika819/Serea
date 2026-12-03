@@ -84,6 +84,17 @@ private class LocalDemoModelChatPort(private val delegate: ModelChatPort) : Mode
             contract.plannedBody != request.message || contract.context != request.context) {
             throw PreDispatchModelChatFailure("The local demo route requires its exact local-only contract.")
         }
+        val memoryContexts = request.context.filter { it.carriesMemoryMetadata() }
+        val memoryAuthorization = request.memoryDispatchAuthorization
+        if (memoryContexts.isEmpty()) {
+            if (memoryAuthorization != null) {
+                memoryAuthorization.cancel()
+                throw PreDispatchModelChatFailure("Unused Memory authorization is not allowed at local dispatch.")
+            }
+        } else if (memoryContexts.size != 1 || memoryAuthorization == null || !memoryAuthorization.consume(request)) {
+            memoryAuthorization?.cancel()
+            throw PreDispatchModelChatFailure("Memory source scope was revoked before local Demo dispatch.")
+        }
         return delegate.send(request)
     }
 }

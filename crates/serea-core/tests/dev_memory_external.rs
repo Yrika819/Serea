@@ -2,7 +2,7 @@
 
 //! Verifies the opt-in adapter through the public crate dependency surface.
 
-use serea_core::dev_memory::DevMemoryAdapter;
+use serea_core::dev_memory::{DevMemoryAdapter, stable_synthetic_deletion_operation_id};
 use serea_protocol::{Clock, EpochMillis};
 use serea_storage::{
     MemoryClass, P7DevCompletedConversation, P7DevConnection, P7DevExtractionError,
@@ -116,13 +116,114 @@ impl Clock for FailFirstClock {
 fn conversation() -> P7DevCompletedConversation {
     P7DevCompletedConversation {
         conversation_id: "synthetic-external-core-chat-1".into(),
-        turns: vec![P7DevTurn {
-            turn_id: "synthetic-external-core-turn-1".into(),
-            role: P7DevTurnRole::User,
-            class: P7DevTurnClass::Personal,
-            text: "Synthetic external crate memory marker in Kyoto".into(),
-        }],
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![
+            P7DevTurn {
+                turn_id: "synthetic-external-core-turn-1".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic external crate memory marker in Kyoto".into(),
+            },
+            P7DevTurn {
+                turn_id: "synthetic-external-core-assistant-1".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Public,
+                text: "Synthetic acknowledgement".into(),
+            },
+        ],
     }
+}
+
+fn deletion_identity(conversation: &P7DevCompletedConversation) -> (u64, String) {
+    let tombstone_generation = conversation.source_generation + 1;
+    let operation_id = stable_synthetic_deletion_operation_id(
+        &conversation.conversation_id,
+        conversation.source_generation,
+        tombstone_generation,
+    )
+    .unwrap();
+    (tombstone_generation, operation_id)
+}
+
+fn delete_conversation(
+    adapter: &DevMemoryAdapter,
+    conversation: &P7DevCompletedConversation,
+    clock: &dyn Clock,
+) -> std::io::Result<()> {
+    let (tombstone_generation, operation_id) = deletion_identity(conversation);
+    adapter.delete_synthetic_conversation(
+        &conversation.conversation_id,
+        conversation.source_generation,
+        tombstone_generation,
+        &operation_id,
+        clock,
+    )
+}
+
+#[test]
+fn invalid_source_generation_contract_and_references_fail_before_queueing() {
+    let scratch = Scratch::new();
+    let adapter = DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let mut invalid = conversation();
+    invalid.source_generation = 0;
+    assert_eq!(
+        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    invalid = conversation();
+    invalid.source_generation = u64::MAX;
+    assert_eq!(
+        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    invalid = conversation();
+    invalid.contract_version = 0;
+    assert_eq!(
+        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    invalid = conversation();
+    invalid.turns[0].turn_id = "malformed source id".into();
+    assert_eq!(
+        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+}
+
+#[test]
+fn extraction_request_identity_binds_generation_contract_and_lineage() {
+    assert_eq!(
+        stable_synthetic_deletion_operation_id("synthetic-chat-delete", 1, 2).as_deref(),
+        Some("core-p7-dev-delete-ae49407eb572d5c477369d0081262cbf755950fd0f29566dbd20232221593a95"),
+    );
+    let scratch = Scratch::new();
+    let adapter =
+        DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
+    let source = conversation();
+
+    let identity = adapter.queue_completed(&source).unwrap();
+    assert_eq!(adapter.queue_completed(&source).unwrap(), identity);
+
+    let mut next_generation = source.clone();
+    next_generation.source_generation = 2;
+    assert_ne!(adapter.queue_completed(&next_generation).unwrap(), identity);
+
+    let mut next_contract = source.clone();
+    next_contract.contract_version = 2;
+    assert_ne!(adapter.queue_completed(&next_contract).unwrap(), identity);
+
+    let mut next_lineage = source.clone();
+    next_lineage.turns[0].class = P7DevTurnClass::Public;
+    assert_ne!(adapter.queue_completed(&next_lineage).unwrap(), identity);
+
+    let mut changed_payload_without_generation = source.clone();
+    changed_payload_without_generation.turns[0].text = "Synthetic changed payload".into();
+    assert!(
+        adapter
+            .queue_completed(&changed_payload_without_generation)
+            .is_err()
+    );
 }
 
 #[test]
@@ -213,7 +314,8 @@ fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
             path.join("checkpoint"),
         )
         .unwrap();
-        adapter.queue_completed(&conversation()).unwrap();
+        let source = conversation();
+        adapter.queue_completed(&source).unwrap();
         adapter.process_pending(&TestClock::at_epoch()).unwrap();
         drop(adapter);
         let storage = P7DevConnection::reopen(
@@ -222,8 +324,14 @@ fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
             &path.join("checkpoint"),
         )
         .unwrap();
+        let (tombstone_generation, operation_id) = deletion_identity(&source);
         storage
-            .begin_conversation_deletion(&conversation().conversation_id)
+            .begin_conversation_deletion(
+                &source.conversation_id,
+                source.source_generation,
+                tombstone_generation,
+                &operation_id,
+            )
             .unwrap();
         std::process::exit(74);
     }
@@ -254,9 +362,7 @@ fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
             .unwrap_err(),
         serea_storage::StoreError::LeaseFenced
     );
-    recovered
-        .delete_synthetic_conversation(&conversation().conversation_id, &clock)
-        .unwrap();
+    delete_conversation(&recovered, &conversation(), &clock).unwrap();
     assert!(
         recovered
             .retrieve(
@@ -286,9 +392,7 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
     adapter.queue_completed(&second).unwrap();
     assert_eq!(adapter.process_pending(&clock).unwrap().len(), 2);
     adapter.queue_completed(&first).unwrap(); // Old queued replay exists when deletion starts.
-    adapter
-        .delete_synthetic_conversation(&first.conversation_id, &clock)
-        .unwrap();
+    delete_conversation(&adapter, &first, &clock).unwrap();
     drop(adapter);
     let reopened = DevMemoryAdapter::open_or_recover(
         scratch.database(),
@@ -326,14 +430,20 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
         replay.unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    let mut reincarnated = first.clone();
+    reincarnated.source_generation = 3;
+    reincarnated.turns[0].turn_id = "synthetic-reused-user".into();
+    reincarnated.turns[1].turn_id = "synthetic-reused-assistant".into();
+    assert_eq!(
+        reopened.queue_completed(&reincarnated).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+    );
     let late = reopened
         .on_chat_result(Ok::<_, ()>(()), &first, &clock)
         .unwrap();
     assert!(late.extraction.is_err());
     assert!(reopened.process_pending(&clock).unwrap().is_empty());
-    reopened
-        .delete_synthetic_conversation(&first.conversation_id, &clock)
-        .unwrap();
+    delete_conversation(&reopened, &first, &clock).unwrap();
 }
 
 #[test]
@@ -357,8 +467,14 @@ fn incomplete_synthetic_deletion_blocks_all_retrieval_until_resumed() {
         &scratch.checkpoint(),
     )
     .unwrap();
+    let (tombstone_generation, operation_id) = deletion_identity(&first);
     storage
-        .begin_conversation_deletion(&first.conversation_id)
+        .begin_conversation_deletion(
+            &first.conversation_id,
+            first.source_generation,
+            tombstone_generation,
+            &operation_id,
+        )
         .unwrap();
     drop(storage);
     let recovered = DevMemoryAdapter::open_or_recover(
@@ -390,9 +506,7 @@ fn incomplete_synthetic_deletion_blocks_all_retrieval_until_resumed() {
             .extraction
             .is_err()
     );
-    recovered
-        .delete_synthetic_conversation(&first.conversation_id, &clock)
-        .unwrap();
+    delete_conversation(&recovered, &first, &clock).unwrap();
     assert_eq!(recovered.process_pending(&clock).unwrap().len(), 1);
     assert_eq!(
         recovered
@@ -582,6 +696,8 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "synthetic-chat-a".into(),
             "a1".into(),
             "a2".into(),
+            1,
+            1,
             "Synthetic preference: Kyoto".into(),
             "PUBLIC".into(),
             "USER_AUTHORED".into(),
@@ -592,6 +708,8 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "synthetic-chat-b".into(),
             "b1".into(),
             "b2".into(),
+            1,
+            1,
             "Synthetic preference: Lisbon".into(),
             "PERSONAL".into(),
             "USER_AUTHORED".into(),
@@ -611,23 +729,54 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     let retrieved = adapter
         .search_android_synthetic_text_fixture("Kyoto", "PUBLIC", &clock)
         .unwrap();
-    assert!(
-        adapter
-            .search_android_synthetic_text_fixture("Lisbon", "PERSONAL", &clock)
-            .unwrap()
-            .contains("Synthetic preference: Lisbon")
-    );
+    let lisbon = adapter
+        .search_android_synthetic_text_fixture("Lisbon", "PERSONAL", &clock)
+        .unwrap();
+    assert!(lisbon.contains("Synthetic preference: Lisbon"), "unexpected Lisbon fixture result: {lisbon:?}");
     assert_eq!(
         retrieved.split('|').count(),
         3,
         "retrieval fields: {retrieved:?}"
     );
     assert_eq!(retrieved.split('|').nth(2), Some("a1"));
+    let context = adapter
+        .search_android_synthetic_context_fixture("Kyoto", "PUBLIC", &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.memory_id, first_memory.1);
+    assert_eq!(context.body, first_memory.2);
+    assert_eq!(context.source_conversation_id, "synthetic-chat-a");
+    assert_eq!(context.source_message_ids, vec!["a1"]);
+    assert_eq!(context.owner_id, "own_00000000000000000000000000000071");
+    assert_eq!(context.operation_id, first);
+    assert_eq!(context.source_generation, 1);
+    assert_eq!(context.contract_version, 1);
+    assert_ne!(context.identity_digest, [0; 32]);
+    assert_ne!(context.lineage_digest, [0; 32]);
+    assert_eq!(context.classification, "PUBLIC");
+    assert_eq!(context.source_origin, "USER_AUTHORED");
+    assert!(adapter.android_synthetic_context_is_current(
+        &context.operation_id, &context.memory_id, &context.source_conversation_id,
+        context.source_generation, context.contract_version, &context.identity_digest,
+        &context.lineage_digest, &clock,
+    ).unwrap());
+    assert!(adapter.forget_android_synthetic_fixture(&context.memory_id).unwrap());
+    assert!(!adapter.android_synthetic_context_is_current(
+        &context.operation_id, &context.memory_id, &context.source_conversation_id,
+        context.source_generation, context.contract_version, &context.identity_digest,
+        &context.lineage_digest, &clock,
+    ).unwrap());
+    assert!(adapter
+        .search_android_synthetic_context_fixture("Kyoto", "PUBLIC", &clock)
+        .unwrap()
+        .is_none());
     let denied_origin = adapter
         .queue_android_synthetic_text_fixture(
             "synthetic-chat-denied-origin".into(),
             "d1".into(),
             "d2".into(),
+            1,
+            1,
             "Synthetic preference: Kyoto".into(),
             "PUBLIC".into(),
             "OTHER".into(),
@@ -639,6 +788,8 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "synthetic-chat-c".into(),
             "c1".into(),
             "c2".into(),
+            1,
+            1,
             "personal or unapproved content".into(),
             "PERSONAL".into(),
             "USER_AUTHORED".into(),
@@ -722,6 +873,8 @@ fn android_fixture_recovers_when_save_precedes_queue_acknowledgement() {
         .unwrap();
     let saved = P7DevCompletedConversation {
         conversation_id: "synthetic-chat-first".into(),
+        source_generation: 1,
+        contract_version: 1,
         turns: vec![
             P7DevTurn {
                 turn_id: "a1".into(),
@@ -806,21 +959,41 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let first = P7DevCompletedConversation {
         conversation_id: "synthetic-conversation-one".into(),
-        turns: vec![P7DevTurn {
-            turn_id: "turn-one".into(),
-            role: P7DevTurnRole::User,
-            class: P7DevTurnClass::Personal,
-            text: "Synthetic preference: prefer cycling in Oslo".into(),
-        }],
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![
+            P7DevTurn {
+                turn_id: "turn-one".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic preference: prefer cycling in Oslo".into(),
+            },
+            P7DevTurn {
+                turn_id: "turn-one-assistant".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Public,
+                text: "Synthetic acknowledgement".into(),
+            },
+        ],
     };
     let second = P7DevCompletedConversation {
         conversation_id: "synthetic-conversation-two".into(),
-        turns: vec![P7DevTurn {
-            turn_id: "turn-two".into(),
-            role: P7DevTurnRole::User,
-            class: P7DevTurnClass::Personal,
-            text: "Synthetic preference: prefer painting in Lima".into(),
-        }],
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![
+            P7DevTurn {
+                turn_id: "turn-two".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic preference: prefer painting in Lima".into(),
+            },
+            P7DevTurn {
+                turn_id: "turn-two-assistant".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Public,
+                text: "Synthetic acknowledgement".into(),
+            },
+        ],
     };
     let first_request = adapter.queue_completed(&first).unwrap();
     let second_request = adapter.queue_completed(&second).unwrap();
@@ -1018,6 +1191,8 @@ fn external_crate_can_use_dev_adapter_without_promoting_fixture_to_production_co
             Ok::<_, ()>(String::from("chat survives mock extraction failure")),
             &P7DevCompletedConversation {
                 conversation_id: "synthetic-empty-chat".into(),
+                source_generation: 1,
+                contract_version: 1,
                 turns: vec![],
             },
             &clock,

@@ -9,11 +9,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
-use serea_protocol::{Clock, EpochMillis};
+use crate::memory_contract::{
+    MemoryOperationReceipt, MemoryPreflightError, MemorySourceMetadata, MemorySourceOrigin,
+    preflight_memory_operation,
+};
+use serea_protocol::{Clock, DataClass, EpochMillis};
 use serea_storage::p7_gate_c::LedgerError;
 use serea_storage::{
-    MemoryRetrievalPage, P7DevCompletedConversation, P7DevConnection, P7DevExtractionError,
-    P7DevForgetStatus, P7DevTurnClass,
+    MemoryClass, MemoryRetrievalPage, P7DevCompletedConversation, P7DevConnection,
+    P7DevExtractionError, P7DevForgetStatus, P7DevTurnClass,
 };
 use sha2::{Digest, Sha256};
 
@@ -21,28 +25,86 @@ const MAX_QUEUE_ENTRIES: usize = 64;
 const MAX_QUEUE_BYTES: usize = 256 * 1024;
 const MAX_FIXTURE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_FIXTURE_TURNS: usize = 32;
+const SYNTHETIC_MEMORY_OWNER_ID: &str = "own_00000000000000000000000000000071";
 
-fn fixture_source_message_id(lineage: &str) -> Option<&str> {
-    let first_citation = lineage
-        .strip_prefix("p7-conversation-v1|")?
-        .split('|')
-        .nth(1)?;
-    let (length, attributed_source) = first_citation.split_once(':')?;
-    let (source_id, attribution) = attributed_source.split_once(':')?;
-    if length.parse::<usize>().ok()? != source_id.len()
-        || source_id.is_empty()
-        || source_id.len() > 64
-        || !source_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        || !matches!(
-            attribution,
-            "PUBLIC:USER_AUTHORED" | "PERSONAL:USER_AUTHORED"
-        )
-    {
+/// A bounded synthetic context candidate carrying its durable Core source receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntheticMemoryContextRecord {
+    /// Stable P7 Memory record identifier.
+    pub memory_id: String,
+    /// Allowlisted synthetic summary text; never arbitrary stored content.
+    pub body: String,
+    /// Conversation that supplied the source turn.
+    pub source_conversation_id: String,
+    /// User-authored message identifiers supporting this candidate.
+    pub source_message_ids: Vec<String>,
+    /// Synthetic owner scope used by this development fixture.
+    pub owner_id: String,
+    /// Stable operation reference persisted with the extraction receipt.
+    pub operation_id: String,
+    /// Source generation recorded at extraction admission.
+    pub source_generation: u64,
+    /// Version of the extraction contract recorded at admission.
+    pub contract_version: u32,
+    /// Digest of the typed operation identity bound to the receipt.
+    pub identity_digest: [u8; 32],
+    /// Digest of the source lineage bound to the receipt.
+    pub lineage_digest: [u8; 32],
+    /// Memory classification, limited to public or personal synthetic values.
+    pub classification: String,
+    /// Origin type of the source turns.
+    pub source_origin: String,
+    /// Absolute expiration time for this candidate.
+    pub expires_at_ms: i64,
+}
+
+fn fixture_source_references(lineage: &str) -> Option<(String, Vec<String>)> {
+    fn take_sized(value: &str) -> Option<(&str, &str)> {
+        let (length, rest) = value.split_once(':')?;
+        let length = length.parse::<usize>().ok()?;
+        if length == 0 || length > 128 || !rest.is_char_boundary(length) || rest.len() < length {
+            return None;
+        }
+        Some(rest.split_at(length))
+    }
+
+    let mut rest = lineage.strip_prefix("p7-conversation-v1|")?;
+    let (conversation_id, tail) = take_sized(rest)?;
+    if !is_canonical_synthetic_identifier(conversation_id) {
         return None;
     }
-    Some(source_id)
+    rest = tail.strip_prefix('|')?;
+    let mut message_ids = Vec::new();
+    while !rest.is_empty() {
+        let (source_id, tail) = take_sized(rest)?;
+        let is_message_id = source_id.len() <= 64 &&
+            source_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+        let is_synthetic_alias = source_id.starts_with("synthetic-source-") &&
+            source_id.len() <= 128 && source_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        if !is_message_id && !is_synthetic_alias {
+            return None;
+        }
+        let attribution = tail.strip_prefix(':')?;
+        let (attribution, next) = match attribution.split_once('|') {
+            Some((attribution, next)) => (attribution, next),
+            None => (attribution, ""),
+        };
+        if !matches!(attribution, "PUBLIC:USER_AUTHORED" | "PERSONAL:USER_AUTHORED") {
+            return None;
+        }
+        if is_message_id {
+            if message_ids.iter().any(|prior| prior == source_id) {
+                return None;
+            }
+            message_ids.push(source_id.to_owned());
+        }
+        rest = next;
+    }
+    (!message_ids.is_empty()).then(|| (conversation_id.to_owned(), message_ids))
+}
+
+fn fixture_source_message_id(lineage: &str) -> Option<String> {
+    fixture_source_references(lineage)?.1.into_iter().next()
 }
 
 /// Independent development adapter around the C-08 synthetic P7 connection.
@@ -157,7 +219,17 @@ impl DevMemoryAdapter {
         clock: &dyn Clock,
     ) -> Result<CompletedChatMemory<R>, E> {
         let chat_result = chat_result?;
-        let extraction_request_id = stable_extraction_request_id(conversation);
+        let extraction_receipt = match stable_extraction_receipt(conversation) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                return Ok(CompletedChatMemory {
+                    chat_result,
+                    extraction_request_id: String::new(),
+                    extraction: Err(error),
+                });
+            }
+        };
+        let extraction_request_id = extraction_receipt.operation_id().to_owned();
         let extraction = match lock_completion_queue(&self.queue_path) {
             Err(_) => Err(P7DevExtractionError::StorageFailed),
             Ok(_lock) if !matches!(self.connection.pending_conversation_deletion(), Ok(false)) => {
@@ -167,9 +239,11 @@ impl DevMemoryAdapter {
                 .connection
                 .conversation_deleted(&conversation.conversation_id)
             {
-                Ok(false) => self.connection.extract_and_save_completed(
+                Ok(false) => self.connection.extract_and_save_completed_with_receipt(
                     conversation,
-                    &extraction_request_id,
+                    extraction_receipt.operation_id(),
+                    extraction_receipt.identity_digest(),
+                    extraction_receipt.lineage_digest(),
                     clock,
                 ),
                 Ok(true) => Err(P7DevExtractionError::StaleGeneration),
@@ -189,14 +263,26 @@ impl DevMemoryAdapter {
         conversation: &P7DevCompletedConversation,
         clock: &dyn Clock,
     ) -> CompletedChatMemory<R> {
-        let extraction_request_id = stable_extraction_request_id(conversation);
+        let extraction_receipt = match stable_extraction_receipt(conversation) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                return CompletedChatMemory {
+                    chat_result,
+                    extraction_request_id: String::new(),
+                    extraction: Err(error),
+                };
+            }
+        };
+        let extraction_request_id = extraction_receipt.operation_id().to_owned();
         let extraction = match self
             .connection
             .conversation_deleted(&conversation.conversation_id)
         {
-            Ok(false) => self.connection.extract_and_save_completed(
+            Ok(false) => self.connection.extract_and_save_completed_with_receipt(
                 conversation,
-                &extraction_request_id,
+                extraction_receipt.operation_id(),
+                extraction_receipt.identity_digest(),
+                extraction_receipt.lineage_digest(),
                 clock,
             ),
             Ok(true) => Err(P7DevExtractionError::StaleGeneration),
@@ -223,6 +309,8 @@ impl DevMemoryAdapter {
             conversation_id,
             user_message_id,
             assistant_message_id,
+            1,
+            1,
             "Synthetic fixture preference: remember Kyoto as the test destination.",
             "Synthetic fixture acknowledged Kyoto.",
             P7DevTurnClass::Personal,
@@ -236,6 +324,8 @@ impl DevMemoryAdapter {
         conversation_id: String,
         user_message_id: String,
         assistant_message_id: String,
+        source_generation: u64,
+        contract_version: u32,
         user_text: String,
         memory_class: String,
         user_source_origin: String,
@@ -255,6 +345,8 @@ impl DevMemoryAdapter {
             conversation_id,
             user_message_id,
             assistant_message_id,
+            source_generation,
+            contract_version,
             &user_text,
             "Synthetic fixture acknowledged.",
             if memory_class == "PUBLIC" {
@@ -270,12 +362,16 @@ impl DevMemoryAdapter {
         conversation_id: String,
         user_message_id: String,
         assistant_message_id: String,
+        source_generation: u64,
+        contract_version: u32,
         user_text: &str,
         assistant_text: &str,
         class: P7DevTurnClass,
     ) -> io::Result<String> {
         if !conversation_id.starts_with("synthetic-chat-")
             || conversation_id.len() > 96
+            || source_generation == 0
+            || contract_version == 0
             || !conversation_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -296,6 +392,8 @@ impl DevMemoryAdapter {
         }
         let conversation = P7DevCompletedConversation {
             conversation_id,
+            source_generation,
+            contract_version,
             turns: vec![
                 serea_storage::P7DevTurn {
                     turn_id: user_message_id,
@@ -342,7 +440,8 @@ impl DevMemoryAdapter {
         }
         let mut queued = read_completion_queue(&self.queue_path)?;
         let Some(index) = queued.iter().position(|conversation| {
-            request_id.is_none_or(|id| stable_extraction_request_id(conversation) == id)
+            stable_extraction_request_id(conversation)
+                .is_ok_and(|queued_id| request_id.is_none_or(|id| queued_id == id))
         }) else {
             return Ok(None);
         };
@@ -414,12 +513,24 @@ impl DevMemoryAdapter {
             }
             Err(_) => return Err(io::Error::other("synthetic deletion barrier unavailable")),
         }
-        let request_id = stable_extraction_request_id(conversation);
+        let request_id = stable_extraction_request_id(conversation).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid synthetic completion identity",
+            )
+        })?;
         let mut queued = read_completion_queue(&self.queue_path)?;
-        if !queued
+        if let Some(existing) = queued
             .iter()
-            .any(|item| stable_extraction_request_id(item) == request_id)
+            .find(|item| stable_extraction_request_id(item).is_ok_and(|id| id == request_id))
         {
+            if existing != conversation {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "synthetic completion identity reused with different payload",
+                ));
+            }
+        } else {
             if queued.len() >= MAX_QUEUE_ENTRIES {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -453,11 +564,15 @@ impl DevMemoryAdapter {
         let mut retry = Vec::new();
         for conversation in &queued {
             let result = self.extract_completed((), conversation, clock);
-            if result
-                .extraction
-                .as_ref()
-                .is_err_and(is_transient_extraction_error)
-            {
+            if result.extraction.as_ref().is_err_and(|error| {
+                is_transient_extraction_error(error)
+                    || matches!(
+                        error,
+                        P7DevExtractionError::InvalidRequestId
+                            | P7DevExtractionError::ConversationNotComplete
+                            | P7DevExtractionError::InvalidSourceLineage
+                    )
+            }) {
                 retry.push(conversation.clone());
             }
             results.push(result);
@@ -471,17 +586,32 @@ impl DevMemoryAdapter {
     pub fn delete_synthetic_conversation(
         &self,
         conversation_id: &str,
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: &str,
         _clock: &dyn Clock,
     ) -> io::Result<()> {
-        if conversation_id.is_empty() || conversation_id.len() > 128 {
+        if !is_canonical_synthetic_identifier(conversation_id)
+            || tombstone_generation <= source_generation
+            || stable_synthetic_deletion_operation_id(
+                conversation_id,
+                source_generation,
+                tombstone_generation,
+            ) != Some(operation_id.to_owned())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid synthetic conversation identity",
+                "invalid synthetic deletion identity",
             ));
         }
         let _lock = lock_completion_queue(&self.queue_path)?;
         self.connection
-            .begin_conversation_deletion(conversation_id)
+            .begin_conversation_deletion(
+                conversation_id,
+                source_generation,
+                tombstone_generation,
+                operation_id,
+            )
             .map_err(|_| io::Error::other("deletion intent unavailable"))?;
         for memory_id in self
             .connection
@@ -503,7 +633,7 @@ impl DevMemoryAdapter {
         queued.retain(|item| item.conversation_id != conversation_id);
         write_completion_queue(&self.queue_path, &queued)?;
         self.connection
-            .complete_conversation_deletion(conversation_id)
+            .complete_conversation_deletion(conversation_id, operation_id)
             .map_err(|_| io::Error::other("deletion completion unavailable"))
     }
 
@@ -548,6 +678,96 @@ impl DevMemoryAdapter {
                 ))
             })
             .unwrap_or_default())
+    }
+
+    /// Return a typed, source-bound context record for the exact synthetic fixture.
+    /// The record is eligible for local test Chat only; it grants no provider egress.
+    pub fn search_android_synthetic_context_fixture(
+        &self,
+        query: &str,
+        class: &str,
+        clock: &dyn Clock,
+    ) -> io::Result<Option<SyntheticMemoryContextRecord>> {
+        if !matches!(query, "Kyoto" | "Lisbon") || !matches!(class, "PUBLIC" | "PERSONAL") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-allowlisted synthetic query"));
+        }
+        let now = clock.now_ms().map_err(|_| io::Error::other("clock unavailable"))?;
+        let page = self.retrieve(
+            if class == "PUBLIC" { P7DevTurnClass::Public } else { P7DevTurnClass::Personal },
+            query,
+            now,
+            4096,
+        ).map_err(|_| io::Error::other("synthetic retrieval unavailable"))?;
+        let expected = format!("Synthetic note: Synthetic preference: {query}");
+        let Some(entry) = page.entries.iter().find(|entry| entry.record.body == expected) else {
+            return Ok(None);
+        };
+        let (source_conversation_id, source_message_ids) =
+            fixture_source_references(&entry.provenance.source_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic source receipt"))?;
+        let source_task = entry.provenance.source_task_id.as_deref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing synthetic operation receipt"))?;
+        let (operation_id, source_memory_id) = source_task.rsplit_once(':')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic operation receipt"))?;
+        if source_memory_id != entry.record.memory_id {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "mismatched synthetic memory receipt"));
+        }
+        let Some((receipt_conversation, source_generation, contract_version, identity_digest, lineage_digest)) =
+            self.connection.source_operation_receipt(operation_id, &entry.record.memory_id, now)
+                .map_err(|_| io::Error::other("synthetic receipt lookup unavailable"))?
+        else {
+            return Ok(None);
+        };
+        if receipt_conversation != source_conversation_id || identity_digest == [0; 32] ||
+            lineage_digest == [0; 32] || entry.record.expires_at_ms <= now.get()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "synthetic memory receipt mismatch"));
+        }
+        let classification = match entry.record.class {
+            MemoryClass::Public => "PUBLIC",
+            MemoryClass::Personal => "PERSONAL",
+        };
+        if classification != class {
+            return Ok(None);
+        }
+        Ok(Some(SyntheticMemoryContextRecord {
+            memory_id: entry.record.memory_id.clone(),
+            body: entry.record.body.clone(),
+            source_conversation_id,
+            source_message_ids,
+            owner_id: SYNTHETIC_MEMORY_OWNER_ID.to_owned(),
+            operation_id: operation_id.to_owned(),
+            source_generation,
+            contract_version,
+            identity_digest,
+            lineage_digest,
+            classification: classification.to_owned(),
+            source_origin: "USER_AUTHORED".to_owned(),
+            expires_at_ms: entry.record.expires_at_ms,
+        }))
+    }
+
+    /// Verify a retrieved record again after Chat context construction and before dispatch.
+    pub fn android_synthetic_context_is_current(
+        &self,
+        operation_id: &str,
+        memory_id: &str,
+        conversation_id: &str,
+        source_generation: u64,
+        contract_version: u32,
+        identity_digest: &[u8; 32],
+        lineage_digest: &[u8; 32],
+        clock: &dyn Clock,
+    ) -> io::Result<bool> {
+        let now = clock.now_ms().map_err(|_| io::Error::other("clock unavailable"))?;
+        let _lock = lock_completion_queue(&self.queue_path)
+            .map_err(|_| io::Error::other("synthetic context lock unavailable"))?;
+        self.connection
+            .memory_context_is_current(
+                operation_id, memory_id, conversation_id, source_generation, contract_version,
+                identity_digest, lineage_digest, now,
+            )
+            .map_err(|_| io::Error::other("synthetic context revalidation unavailable"))
     }
 
     /// Retrieves bounded lexical results from the existing synthetic fixture.
@@ -605,6 +825,8 @@ fn validate_fixture_size(conversation: &P7DevCompletedConversation) -> io::Resul
         )
     };
     if conversation.conversation_id.is_empty()
+        || conversation.source_generation == 0
+        || conversation.contract_version == 0
         || conversation.conversation_id.len() > 128
         || conversation.turns.is_empty()
         || conversation.turns.len() > MAX_FIXTURE_TURNS
@@ -646,7 +868,8 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
     let mut cursor = Cursor::new(bytes.as_slice());
     let mut magic = [0; 8];
     cursor.read_exact(&mut magic)?;
-    if &magic != b"SEREAQC1" {
+    let version_two = magic == *b"SEREAQC2";
+    if !version_two && magic != *b"SEREAQC1" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid synthetic completion queue header",
@@ -662,6 +885,11 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
     let mut queued = Vec::new();
     for _ in 0..count {
         let conversation_id = read_string(&mut cursor)?;
+        let (source_generation, contract_version) = if version_two {
+            (read_u64(&mut cursor)?, read_u32(&mut cursor)?)
+        } else {
+            (0, 0)
+        };
         let turn_count = read_u64(&mut cursor)?;
         if turn_count > MAX_FIXTURE_TURNS as u64 || turn_count > (bytes.len() / 18) as u64 {
             return Err(io::Error::new(
@@ -714,6 +942,8 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
         }
         queued.push(P7DevCompletedConversation {
             conversation_id,
+            source_generation,
+            contract_version,
             turns,
         });
     }
@@ -728,10 +958,12 @@ fn read_completion_queue(path: &Path) -> io::Result<Vec<P7DevCompletedConversati
 
 fn write_completion_queue(path: &Path, queued: &[P7DevCompletedConversation]) -> io::Result<()> {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"SEREAQC1");
+    bytes.extend_from_slice(b"SEREAQC2");
     write_u64(&mut bytes, queued.len() as u64);
     for conversation in queued {
         write_string(&mut bytes, &conversation.conversation_id)?;
+        write_u64(&mut bytes, conversation.source_generation);
+        write_u32(&mut bytes, conversation.contract_version);
         write_u64(&mut bytes, conversation.turns.len() as u64);
         for turn in &conversation.turns {
             write_string(&mut bytes, &turn.turn_id)?;
@@ -765,6 +997,16 @@ fn write_completion_queue(path: &Path, queued: &[P7DevCompletedConversation]) ->
         File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+fn write_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u32(cursor: &mut Cursor<&[u8]>) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    cursor.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn write_u64(bytes: &mut Vec<u8>, value: u64) {
@@ -809,37 +1051,130 @@ fn read_string(cursor: &mut Cursor<&[u8]>) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn stable_extraction_request_id(conversation: &P7DevCompletedConversation) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"serea-core-p7-dev-extraction-request-v1");
-    hash_field(&mut digest, conversation.conversation_id.as_bytes());
-    for turn in &conversation.turns {
-        hash_field(&mut digest, turn.turn_id.as_bytes());
-        hash_field(&mut digest, turn.text.as_bytes());
-        hash_field(
-            &mut digest,
-            match turn.role {
-                serea_storage::P7DevTurnRole::User => b"user",
-                serea_storage::P7DevTurnRole::Assistant => b"assistant",
-            },
-        );
-        hash_field(
-            &mut digest,
-            match turn.class {
-                P7DevTurnClass::Public => b"public",
-                P7DevTurnClass::Personal => b"personal",
-            },
-        );
+fn is_canonical_synthetic_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Content-free operation identifier used by the synthetic deletion journal.
+pub fn stable_synthetic_deletion_operation_id(
+    conversation_id: &str,
+    source_generation: u64,
+    tombstone_generation: u64,
+) -> Option<String> {
+    if !is_canonical_synthetic_identifier(conversation_id)
+        || source_generation > i64::MAX as u64
+        || tombstone_generation > i64::MAX as u64
+        || tombstone_generation <= source_generation
+    {
+        return None;
     }
+    let mut digest = Sha256::new();
+    digest.update(b"serea.core.p7.dev.deletion-receipt.v1\0");
+    digest.update((conversation_id.len() as u64).to_be_bytes());
+    digest.update(conversation_id.as_bytes());
+    digest.update(source_generation.to_be_bytes());
+    digest.update(tombstone_generation.to_be_bytes());
     let encoded = digest
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("core-p7-dev-{encoded}")
+    Some(format!("core-p7-dev-delete-{encoded}"))
 }
 
-fn hash_field(digest: &mut Sha256, value: &[u8]) {
-    digest.update((value.len() as u64).to_le_bytes());
-    digest.update(value);
+fn stable_extraction_request_id(
+    conversation: &P7DevCompletedConversation,
+) -> Result<String, P7DevExtractionError> {
+    stable_extraction_receipt(conversation).map(|receipt| receipt.operation_id().to_owned())
+}
+
+fn stable_extraction_receipt(
+    conversation: &P7DevCompletedConversation,
+) -> Result<MemoryOperationReceipt, P7DevExtractionError> {
+    const OWNER: &str = "own_00000000000000000000000000000071";
+    if conversation.source_generation == 0
+        || conversation.source_generation > i64::MAX as u64
+        || conversation.contract_version == 0
+    {
+        return Err(P7DevExtractionError::InvalidRequestId);
+    }
+    if conversation.turns.is_empty() {
+        return Err(P7DevExtractionError::NoEligibleTurns);
+    }
+    if conversation.turns.len() % 2 != 0
+        || !conversation.turns.chunks_exact(2).all(|pair| {
+            pair[0].role == serea_storage::P7DevTurnRole::User
+                && pair[1].role == serea_storage::P7DevTurnRole::Assistant
+        })
+    {
+        return Err(P7DevExtractionError::ConversationNotComplete);
+    }
+
+    let mut sources = Vec::with_capacity(conversation.turns.len() / 2);
+    for pair in conversation.turns.chunks_exact(2) {
+        let classification = match pair[0].class {
+            P7DevTurnClass::Public => DataClass::Public,
+            P7DevTurnClass::Personal => DataClass::Personal,
+        };
+        sources.push(
+            MemorySourceMetadata::new(
+                OWNER,
+                &conversation.conversation_id,
+                &pair[0].turn_id,
+                classification,
+                MemorySourceOrigin::UserAuthored,
+            )
+            .map_err(|_| P7DevExtractionError::InvalidSourceLineage)?,
+        );
+    }
+
+    let mut receipt = Sha256::new();
+    receipt.update(b"serea.core.p7.dev.extraction-receipt.v1\0");
+    let mut identities = Sha256::new();
+    identities.update(b"serea.core.p7.dev.operation-identities.v1\0");
+    identities.update(((conversation.turns.len() / 2) as u64).to_be_bytes());
+    let mut lineage_digest: Option<[u8; 32]> = None;
+    for pair in conversation.turns.chunks_exact(2) {
+        let preflight = preflight_memory_operation(
+            OWNER,
+            &conversation.conversation_id,
+            &pair[0].turn_id,
+            &pair[1].turn_id,
+            conversation.source_generation,
+            conversation.contract_version,
+            &sources,
+        )
+        .map_err(|error| match error {
+            MemoryPreflightError::Identity(_) => P7DevExtractionError::InvalidRequestId,
+            MemoryPreflightError::Source(_) => P7DevExtractionError::InvalidSourceLineage,
+        })?;
+        receipt.update(preflight.identity().as_bytes());
+        receipt.update(preflight.lineage_identity().as_bytes());
+        identities.update(preflight.identity().as_bytes());
+        match lineage_digest {
+            Some(previous) if previous != *preflight.lineage_identity().as_bytes() => {
+                return Err(P7DevExtractionError::InvalidSourceLineage);
+            }
+            None => lineage_digest = Some(*preflight.lineage_identity().as_bytes()),
+            _ => {}
+        }
+    }
+    let encoded = receipt
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let identity_digest = identities.finalize().into();
+    let lineage_digest = lineage_digest.ok_or(P7DevExtractionError::NoEligibleTurns)?;
+    MemoryOperationReceipt::new(
+        format!("core-p7-dev-{encoded}"),
+        identity_digest,
+        lineage_digest,
+        conversation.source_generation,
+        conversation.contract_version,
+    ).map_err(|_| P7DevExtractionError::InvalidRequestId)
 }

@@ -208,9 +208,9 @@ data class ChatMessage(
     val sourceLineage: Set<DataOrigin> = defaultSourceLineage(origin),
 )
 
-enum class MessageRole { USER, ASSISTANT }
+enum class MessageRole { SYSTEM, USER, ASSISTANT }
 enum class DataClassification { PUBLIC, PERSONAL, PRIVATE, SECRET, CREDENTIAL, UNKNOWN }
-enum class DataOrigin { USER_AUTHORED, MODEL_OUTPUT, CALENDAR, GMAIL, DEVICE, UNKNOWN }
+enum class DataOrigin { USER_AUTHORED, MODEL_OUTPUT, MEMORY, CALENDAR, GMAIL, DEVICE, UNKNOWN }
 
 data class Conversation(
     val id: String,
@@ -256,6 +256,8 @@ data class ModelChatRequest(
     val bodySourceLineage: Set<DataOrigin> = setOf(DataOrigin.UNKNOWN),
     /** Kept in memory through routing so Egress can consume Google handoff consent before Usage. */
     val localDemoGoogleHandoffAuthorization: LocalDemoGoogleHandoffAuthorization? = null,
+    /** One-use durable source-scope authorization for Memory-derived local Demo context. */
+    val memoryDispatchAuthorization: MemoryContextDispatchAuthorization? = null,
 )
 data class ModelChatResponse(val text: String, val usage: ProviderUsage? = null)
 
@@ -497,14 +499,19 @@ internal class ChatViewModel(
                     val provided = memoryContextPort.contextFor(conversationId, messageText)
                     provided.takeIf { items ->
                         items.size <= ChatContextBuilder.MAX_MEMORY_CONTEXT_ITEMS && items.all { item ->
-                            fun validId(value: String?): Boolean = value != null && value.length in 1..128 &&
+                            fun validId(value: String): Boolean = value.length in 1..128 &&
                                 value.all { it.isLetterOrDigit() || it in "._:-" }
-                            item.conversationId == conversationId && item.status == "COMPLETED" &&
-                                item.text.isNotBlank() && item.text.length <= ChatContextBuilder.MAX_CONTEXT_CHARS &&
-                                validId(item.sourceMessageId) && validId(item.memoryId) &&
-                                validId(item.sourceConversationId) && item.sourceLineage.isNotEmpty() &&
+                            item.status == "COMPLETED" && item.text.isNotBlank() &&
+                                item.text.length <= ChatContextBuilder.MAX_CONTEXT_CHARS &&
+                                validId(item.sourceMessageId) && item.sourceLineage.isNotEmpty() &&
                                 item.sourceLineage.size <= DataOrigin.entries.size &&
-                                item.sourceLineage.contains(item.origin)
+                                item.sourceLineage.contains(item.origin) &&
+                                if (item.carriesMemoryMetadata()) {
+                                    item.origin == DataOrigin.MEMORY &&
+                                        item.isVerifiedMemoryFor(conversationId, System.currentTimeMillis())
+                                } else {
+                                    item.conversationId == conversationId
+                                }
                         }
                     }.orEmpty()
                 } catch (cancelled: CancellationException) {
@@ -512,18 +519,50 @@ internal class ChatViewModel(
                 } catch (_: Exception) {
                     emptyList()
                 }
-                val context = ChatContextBuilder.build(
+                var context = ChatContextBuilder.build(
                     snapshot.conversation.messages,
                     messageText,
                     conversationId,
                     additionalContext = memoryContext,
                 )
-                val request = ModelChatRequest(
+                val memoryInContext = context.filter { it.carriesMemoryMetadata() }
+                val baseRequest = ModelChatRequest(
                     conversationId, messageText, sendId = userMessage.id, context = context,
                     bodySourceLineage = userMessage.sourceLineage,
                     localDemoGoogleHandoffAuthorization = googleHandoffAuthorization,
                 )
-                val reply = withTimeout(request.timeoutMillis) { modelChat.send(request) }
+                val memoryAuthorization = if (memoryInContext.isEmpty()) null else try {
+                    memoryContextPort.authorizeForDispatch(baseRequest)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                val request = if (memoryInContext.isNotEmpty() && memoryAuthorization == null) {
+                    context = ChatContextBuilder.build(
+                        snapshot.conversation.messages,
+                        messageText,
+                        conversationId,
+                        additionalContext = memoryContext.filterNot { it.carriesMemoryMetadata() },
+                    )
+                    baseRequest.copy(context = context)
+                } else {
+                    baseRequest.copy(memoryDispatchAuthorization = memoryAuthorization)
+                }
+                val reply = try {
+                    withTimeout(request.timeoutMillis) { modelChat.send(request) }
+                } catch (cancelled: CancellationException) {
+                    memoryAuthorization?.cancel()
+                    throw cancelled
+                } catch (failure: Exception) {
+                    memoryAuthorization?.cancel()
+                    throw failure
+                }
+                if (memoryAuthorization != null && !memoryAuthorization.crossedBoundary() &&
+                    !memoryAuthorization.wasOmitted()) {
+                    memoryAuthorization.cancel()
+                    throw PreDispatchModelChatFailure("Memory context did not cross the durable dispatch fence.")
+                }
                 currentCoroutineContext().ensureActive()
                 if (activeMessageId != userMessage.id || mutableState.value.conversation.id != conversationId) {
                     markUnknown(userMessage, conversationId, "Request cancelled. A transmitted request may still have completed remotely.")

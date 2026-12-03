@@ -27,6 +27,8 @@ fn memory_operation_holds_owner_lock_until_completion() {
         "synthetic-chat-text".into(),
         "aa".into(),
         "bb".into(),
+        1,
+        1,
         "Synthetic preference: Lisbon".into(),
         "PERSONAL".into(),
         "USER_AUTHORED".into(),
@@ -41,11 +43,32 @@ fn memory_operation_holds_owner_lock_until_completion() {
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[1], "Synthetic note: Synthetic preference: Lisbon");
     assert_eq!(fields[2], "aa");
+    let context = synthetic_memory_search_context_fixture(handle, "Lisbon".into(), "PERSONAL".into())
+        .unwrap().unwrap();
+    assert_eq!(context.memory_id, fields[0]);
+    assert_eq!(context.source_conversation_id, "synthetic-chat-text");
+    assert_eq!(context.source_message_ids, vec!["aa"]);
+    assert_eq!(context.operation_id, request);
+    assert_eq!(context.source_generation, 1);
+    assert_eq!(context.contract_version, 1);
+    assert!(synthetic_memory_context_is_current(
+        handle, context.operation_id.clone(), context.memory_id.clone(),
+        context.source_conversation_id.clone(), context.source_generation,
+        context.contract_version, context.identity_digest.clone(), context.lineage_digest.clone(),
+    ).unwrap());
     assert!(matches!(
         synthetic_memory_search_text_fixture(handle, "unapproved query".into(), "PERSONAL".into()),
         Err(BridgeError::InvalidSyntheticInput)
     ));
-    synthetic_memory_delete_conversation(handle, "synthetic-chat-text".into()).unwrap();
+    let deletion_id = serea_core::dev_memory::stable_synthetic_deletion_operation_id(
+        "synthetic-chat-text", 1, 2,
+    ).unwrap();
+    synthetic_memory_delete_conversation(handle, "synthetic-chat-text".into(), 1, 2, deletion_id).unwrap();
+    assert!(!synthetic_memory_context_is_current(
+        handle, context.operation_id.clone(), context.memory_id.clone(),
+        context.source_conversation_id.clone(), context.source_generation,
+        context.contract_version, context.identity_digest.clone(), context.lineage_digest.clone(),
+    ).unwrap());
     assert!(
         synthetic_memory_search_text_fixture(handle, "Lisbon".into(), "PERSONAL".into())
             .unwrap()
@@ -57,13 +80,18 @@ fn memory_operation_holds_owner_lock_until_completion() {
             "synthetic-chat-text".into(),
             "aa".into(),
             "bb".into(),
+            1,
+            1,
             "unapproved data".into(),
             "PERSONAL".into(),
             "USER_AUTHORED".into(),
         ),
         Err(BridgeError::InvalidSyntheticInput)
     ));
-    synthetic_memory_delete_conversation(handle, "synthetic-chat-deleted".into()).unwrap();
+    let deletion_id = serea_core::dev_memory::stable_synthetic_deletion_operation_id(
+        "synthetic-chat-deleted", 0, 1,
+    ).unwrap();
+    synthetic_memory_delete_conversation(handle, "synthetic-chat-deleted".into(), 0, 1, deletion_id).unwrap();
     assert!(matches!(
         synthetic_memory_queue_completed_chat(
             handle,

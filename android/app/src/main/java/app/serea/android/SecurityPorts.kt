@@ -90,14 +90,25 @@ object ChatEgressGate {
             }
             val locallyAllowed = setOf(DataClassification.PUBLIC, DataClassification.PERSONAL, DataClassification.UNKNOWN)
             if (contract.classification !in locallyAllowed) return denied(EgressContractDecision.CLASSIFICATION_DENIED)
-            if (contract.context.any { it.origin !in setOf(DataOrigin.USER_AUTHORED, DataOrigin.MODEL_OUTPUT) }) {
+            if (contract.context.any { item ->
+                    if (item.carriesMemoryMetadata()) {
+                        item.origin != DataOrigin.MEMORY || !item.isVerifiedMemoryFor(contract.conversationId, nowMillis)
+                    } else {
+                        item.origin !in setOf(DataOrigin.USER_AUTHORED, DataOrigin.MODEL_OUTPUT)
+                    }
+                }) {
                 return denied(EgressContractDecision.ORIGIN_DENIED)
             }
             if (contract.context.any { it.classification !in locallyAllowed }) {
                 return denied(EgressContractDecision.CLASSIFICATION_DENIED)
             }
-            if (contract.plannedBody.isBlank() || contract.context.any {
-                    it.status != "COMPLETED" || it.sourceMessageId.isBlank() || it.conversationId != contract.conversationId
+            if (contract.plannedBody.isBlank() || contract.context.any { item ->
+                    item.status != "COMPLETED" || item.sourceMessageId.isBlank() ||
+                        if (item.carriesMemoryMetadata()) {
+                            !item.isVerifiedMemoryFor(contract.conversationId, nowMillis)
+                        } else {
+                            item.conversationId != contract.conversationId
+                        }
                 }) {
                 return denied(EgressContractDecision.CONTENT_MISMATCH)
             }
@@ -143,6 +154,9 @@ object ChatEgressGate {
                     consent.providerHandoff.approvedChatBodySha256 != sha256Utf8(contract.plannedBody))) {
                 return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
             }
+            if (contract.context.any { it.carriesMemoryMetadata() }) {
+                return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
+            }
             if (contract.preparation != PayloadPreparation.RAW || contract.plannedBody.isBlank() ||
                 contract.context.any { it.status != "COMPLETED" || it.sourceMessageId.isBlank() ||
                     it.conversationId != contract.conversationId ||
@@ -178,6 +192,9 @@ object ChatEgressGate {
             contract.origin !in plannedBodyLineage ||
             DataOrigin.USER_AUTHORED !in plannedBodyLineage ||
             plannedBodyLineage.any { it !in cloudLineageSources }) {
+            return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
+        }
+        if (contract.context.any { it.carriesMemoryMetadata() }) {
             return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
         }
         if (contract.context.any { item ->
@@ -281,6 +298,17 @@ internal class EgressCheckedModelChatPort(
                     authorization.origin !in googleLineage || !authorization.consume(request))) {
                 throw PreDispatchModelChatFailure("Google handoff is stale, mismatched, or already used.")
             }
+        }
+        val memoryContexts = request.context.filter { it.carriesMemoryMetadata() }
+        val memoryAuthorization = request.memoryDispatchAuthorization
+        if (memoryContexts.isEmpty()) {
+            if (memoryAuthorization != null) {
+                memoryAuthorization.cancel()
+                throw PreDispatchModelChatFailure("Unused Memory dispatch authorization is not allowed.")
+            }
+        } else if (boundContract.target != EgressTarget.LOCAL_DEMO || memoryContexts.size != 1 || memoryAuthorization == null) {
+            memoryAuthorization?.cancel()
+            throw PreDispatchModelChatFailure("Memory context requires an authorized local Demo dispatch.")
         }
         return delegate.send(request)
     }

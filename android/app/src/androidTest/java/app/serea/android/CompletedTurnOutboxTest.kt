@@ -13,6 +13,153 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class CompletedTurnOutboxTest {
+    @Test fun completedTurnGenerationIsMonotonicPerConversation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+        try {
+            val dao = db.historyDao()
+            val firstConversation = "synthetic-chat-generation-a"
+            dao.createConversationWithFirstMessage(
+                ConversationRow(firstConversation, "ciphertext", 1, 1, "fixture"),
+                MessageRow("generation-a-u1", firstConversation, "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            dao.completePendingTurn(
+                "generation-a-u1",
+                MessageRow("generation-a-a1", firstConversation, "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"),
+                recordCompletion = true,
+            )
+            val first = checkNotNull(dao.completedTurn("generation-a-u1"))
+            assertEquals(1L, first.sourceGeneration)
+            assertEquals(1, first.contractVersion)
+
+            dao.putMessageIfConversationIsActive(
+                MessageRow("generation-a-u2", firstConversation, "USER", "ciphertext", "PUBLIC", 4, "PENDING"),
+            )
+            dao.completePendingTurn(
+                "generation-a-u2",
+                MessageRow("generation-a-a2", firstConversation, "ASSISTANT", "ciphertext", "PUBLIC", 5, "COMPLETED"),
+                recordCompletion = true,
+            )
+            assertEquals(2L, checkNotNull(dao.completedTurn("generation-a-u2")).sourceGeneration)
+            assertEquals(2L, dao.syntheticMemoryGeneration(firstConversation))
+
+            val secondConversation = "synthetic-chat-generation-b"
+            dao.createConversationWithFirstMessage(
+                ConversationRow(secondConversation, "ciphertext", 1, 1, "fixture"),
+                MessageRow("generation-b-u1", secondConversation, "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            dao.completePendingTurn(
+                "generation-b-u1",
+                MessageRow("generation-b-a1", secondConversation, "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"),
+                recordCompletion = true,
+            )
+            assertEquals(1L, checkNotNull(dao.completedTurn("generation-b-u1")).sourceGeneration)
+            assertEquals(1L, dao.syntheticMemoryGeneration(secondConversation))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test fun completedTurnGenerationAndOutboxRollBackTogetherOnOverflow() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+        try {
+            val dao = db.historyDao()
+            val conversationId = "synthetic-chat-generation-overflow"
+            dao.createConversationWithFirstMessage(
+                ConversationRow(conversationId, "ciphertext", 1, 1, "fixture"),
+                MessageRow("overflow-user", conversationId, "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            dao.putSyntheticMemoryGeneration(SyntheticMemoryGenerationRow(conversationId, Long.MAX_VALUE))
+            val before = checkNotNull(dao.conversation(conversationId))
+            assertTrue(runCatching {
+                dao.completePendingTurn(
+                    "overflow-user",
+                    MessageRow("overflow-assistant", conversationId, "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"),
+                    recordCompletion = true,
+                )
+            }.isFailure)
+            assertEquals("PENDING", dao.messageStatus("overflow-user", conversationId))
+            assertEquals(null, dao.message("overflow-assistant"))
+            assertEquals(null, dao.completedTurn("overflow-user"))
+            assertEquals(Long.MAX_VALUE, dao.syntheticMemoryGeneration(conversationId))
+            assertEquals(before, dao.conversation(conversationId))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test fun syntheticDeletionPersistsGenerationBoundIdentityAcrossRetry() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+        try {
+            val dao = db.historyDao()
+            val conversationId = "synthetic-chat-delete"
+            dao.createConversationWithFirstMessage(
+                ConversationRow(conversationId, "ciphertext", 1, 1, "fixture"),
+                MessageRow("delete-user", conversationId, "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            dao.completePendingTurn(
+                "delete-user",
+                MessageRow("delete-assistant", conversationId, "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"),
+                recordCompletion = true,
+            )
+            assertEquals(1L, dao.syntheticMemoryGeneration(conversationId))
+
+            dao.beginSyntheticDeletion(conversationId, 10)
+            val first = dao.pendingSyntheticDeletions().single()
+            assertEquals(1L, first.sourceGeneration)
+            assertEquals(2L, first.tombstoneGeneration)
+            assertEquals(
+                "core-p7-dev-delete-ae49407eb572d5c477369d0081262cbf755950fd0f29566dbd20232221593a95",
+                first.operationId,
+            )
+            assertEquals(2L, dao.syntheticMemoryGeneration(conversationId))
+
+            dao.beginSyntheticDeletion(conversationId, 20)
+            val retried = dao.pendingSyntheticDeletions().single()
+            assertEquals(first.sourceGeneration, retried.sourceGeneration)
+            assertEquals(first.tombstoneGeneration, retried.tombstoneGeneration)
+            assertEquals(first.operationId, retried.operationId)
+            assertTrue(dao.completeSyntheticDeletion(conversationId, checkNotNull(first.operationId)))
+            assertTrue(dao.pendingSyntheticDeletions().isEmpty())
+            assertTrue(dao.syntheticDeletionExists(conversationId))
+            assertTrue(runCatching {
+                dao.createConversationWithFirstMessage(
+                    ConversationRow(conversationId, "ciphertext", 30, 30, "fixture"),
+                    MessageRow("delete-new-user", conversationId, "USER", "ciphertext", "PUBLIC", 31, "PENDING"),
+                )
+            }.isFailure)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test fun syntheticGenerationCannotBeRecordedForAnOrdinaryConversation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
+        try {
+            val dao = db.historyDao()
+            dao.createConversationWithFirstMessage(
+                ConversationRow("ordinary-conversation", "ciphertext", 1, 1, "fixture"),
+                MessageRow("ordinary-user", "ordinary-conversation", "USER", "ciphertext", "PUBLIC", 2, "PENDING"),
+            )
+            val failed = runCatching {
+                dao.completePendingTurn(
+                    "ordinary-user",
+                    MessageRow("ordinary-assistant", "ordinary-conversation", "ASSISTANT", "ciphertext", "PUBLIC", 3, "COMPLETED"),
+                    recordCompletion = true,
+                )
+            }.isFailure
+            assertTrue(failed)
+            assertEquals("PENDING", dao.messageStatus("ordinary-user", "ordinary-conversation"))
+            assertEquals(null, dao.syntheticMemoryGeneration("ordinary-conversation"))
+            assertTrue(dao.pendingCompletedTurns().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
     @Test fun failedEventInsertionRollsBackChatCompletion() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = Room.inMemoryDatabaseBuilder(context, SereaHistoryDatabase::class.java).build()
@@ -31,6 +178,7 @@ class CompletedTurnOutboxTest {
             assertTrue(failed)
             assertEquals("PENDING", dao.messageStatus("synthetic-u", "synthetic-c"))
             assertEquals(listOf("synthetic-u"), dao.messages("synthetic-c").map { it.id })
+            assertEquals(null, dao.syntheticMemoryGeneration("synthetic-c"))
         } finally {
             db.close()
         }
@@ -90,8 +238,12 @@ class CompletedTurnOutboxTest {
             assertEquals(listOf("synthetic-chat-delete"), recovered.pendingSyntheticDeletions().map { it.conversationId })
             db.close()
             db = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name).build()
-            assertEquals(listOf("synthetic-chat-delete"), db.historyDao().pendingSyntheticDeletions().map { it.conversationId })
-            assertTrue(db.historyDao().completeSyntheticDeletion("synthetic-chat-delete"))
+            val pendingDeletion = db.historyDao().pendingSyntheticDeletions().single()
+            assertEquals("synthetic-chat-delete", pendingDeletion.conversationId)
+            assertTrue(db.historyDao().completeSyntheticDeletion(
+                "synthetic-chat-delete",
+                checkNotNull(pendingDeletion.operationId),
+            ))
             assertTrue(db.historyDao().pendingSyntheticDeletions().isEmpty())
             assertTrue(runCatching {
                 db.historyDao().createConversationWithFirstMessage(
@@ -124,7 +276,11 @@ class CompletedTurnOutboxTest {
             assertTrue(afterRestart.finishCompletedTurn(claimed.userMessageId, "capacity-lease", claimed.attempts, 40_001L, CompletedTurnOutcome.SUCCESS))
             assertEquals(1, afterRestart.refillSyntheticOutbox())
             assertEquals(64, afterRestart.activeSyntheticOutboxCount())
-            assertEquals("capacity-assistant-064", checkNotNull(afterRestart.completedTurn("capacity-user-064")).assistantMessageId)
+            val refilled = checkNotNull(afterRestart.completedTurn("capacity-user-064"))
+            assertEquals("capacity-assistant-064", refilled.assistantMessageId)
+            assertEquals(1L, refilled.sourceGeneration)
+            assertEquals(1, refilled.contractVersion)
+            assertEquals(1L, afterRestart.syntheticMemoryGeneration("synthetic-chat-capacity-064"))
             assertEquals(null, afterRestart.completedTurn("capacity-user-065"))
             repeat(5) { attempt ->
                 val now = 50_000L + attempt * 10L
@@ -148,12 +304,14 @@ class CompletedTurnOutboxTest {
             assertEquals("COMPLETED", archived.syntheticMemoryState)
             assertEquals(1, archived.syntheticMemoryAttempts)
             assertEquals(40_001L, archived.syntheticMemoryNextAttemptAtMs)
-            afterRestart.putMessageIfConversationIsActive(archived.copy(encryptedBody = "replacement", syntheticMemoryAssistantId = null, syntheticMemoryState = null, syntheticMemoryAttempts = null, syntheticMemoryNextAttemptAtMs = null))
+            afterRestart.putMessageIfConversationIsActive(archived.copy(encryptedBody = "replacement", syntheticMemoryAssistantId = null, syntheticMemoryState = null, syntheticMemoryAttempts = null, syntheticMemoryNextAttemptAtMs = null, syntheticMemorySourceGeneration = null, syntheticMemoryContractVersion = null))
             val replaced = afterRestart.messages("synthetic-chat-capacity-000").single { it.id == "capacity-user-000" }
             assertEquals(archived.syntheticMemoryAssistantId, replaced.syntheticMemoryAssistantId)
             assertEquals(archived.syntheticMemoryState, replaced.syntheticMemoryState)
             assertEquals(archived.syntheticMemoryAttempts, replaced.syntheticMemoryAttempts)
             assertEquals(archived.syntheticMemoryNextAttemptAtMs, replaced.syntheticMemoryNextAttemptAtMs)
+            assertEquals(archived.syntheticMemorySourceGeneration, replaced.syntheticMemorySourceGeneration)
+            assertEquals(archived.syntheticMemoryContractVersion, replaced.syntheticMemoryContractVersion)
             // A terminal row without a matching durable marker is never silently discarded.
             assertEquals("REJECTED", checkNotNull(afterRestart.completedTurn("synthetic-u2")).state)
             afterRestart.createConversationWithFirstMessage(

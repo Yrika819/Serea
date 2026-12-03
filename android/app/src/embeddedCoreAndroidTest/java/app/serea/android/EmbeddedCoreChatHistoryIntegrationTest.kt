@@ -299,7 +299,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val deletion = SyntheticMemoryDeletionCoordinator(database)
                     deletion.begin("synthetic-chat-second", 700L)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
-                    assertTrue(runCatching { SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto") }.isFailure)
+                    assertNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto"))
                     assertEquals(null, SyntheticMemoryOutboxWorker(database, clock = { 701L }).processOne(reopenedHandle, "synthetic-blocked-by-deletion", 100L))
                     database.close()
                     database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()

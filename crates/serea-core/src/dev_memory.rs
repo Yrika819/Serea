@@ -342,7 +342,9 @@ impl DevMemoryAdapter {
     ) -> io::Result<String> {
         if !matches!(
             user_text.as_str(),
-            "Synthetic preference: Kyoto" | "Synthetic preference: Lisbon"
+            "Synthetic preference: Kyoto"
+                | "Synthetic preference: Lisbon"
+                | "Synthetic preference: Sapporo"
         ) || !matches!(memory_class.as_str(), "PUBLIC" | "PERSONAL")
             || user_source_origin != "USER_AUTHORED"
         {

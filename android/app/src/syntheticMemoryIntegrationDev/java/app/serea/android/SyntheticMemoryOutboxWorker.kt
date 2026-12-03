@@ -69,7 +69,7 @@ internal class SyntheticMemoryOutboxWorker(
             candidate
         } ?: return null
 
-        // Only the two literal synthetic fixtures may cross the native boundary.
+        // Only these literal synthetic fixtures may cross the native boundary.
         var decryptionFailed = false
         val userText = try {
             val clear = cipher.decrypt(user.encryptedBody, historyMessageBodyAad(user.id).toByteArray(Charsets.UTF_8))
@@ -78,7 +78,8 @@ internal class SyntheticMemoryOutboxWorker(
             decryptionFailed = true
             null
         }
-        var permanentlyRejected = !decryptionFailed && userText != "Synthetic preference: Kyoto" && userText != "Synthetic preference: Lisbon"
+        var permanentlyRejected = !decryptionFailed && userText != "Synthetic preference: Kyoto" &&
+            userText != "Synthetic preference: Lisbon" && userText != "Synthetic preference: Sapporo"
         val result = if (decryptionFailed || permanentlyRejected) null else {
             beforeNative()
             // A committed deletion intent blocks dispatch; Rust also checks its own

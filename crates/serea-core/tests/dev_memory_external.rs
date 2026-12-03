@@ -758,6 +758,22 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
             "USER_AUTHORED".into(),
         )
         .unwrap();
+    let third = adapter
+        .queue_android_synthetic_text_fixture(
+            "synthetic-chat-sapporo".into(),
+            "c3".into(),
+            "c4".into(),
+            1,
+            1,
+            "Synthetic preference: Sapporo".into(),
+            "PUBLIC".into(),
+            "USER_AUTHORED".into(),
+        )
+        .unwrap();
+    let third_memory = adapter
+        .process_android_synthetic_fixture_for(&third, &clock)
+        .unwrap()
+        .unwrap();
     let second_memory = adapter
         .process_android_synthetic_fixture_for(&second, &clock)
         .unwrap()
@@ -769,6 +785,9 @@ fn android_synthetic_text_fixture_uses_allowlisted_turn_content_and_rejects_othe
     assert!(first_memory.2.contains("Kyoto"));
     assert!(second_memory.2.contains("Lisbon"));
     assert_ne!(first_memory.1, second_memory.1);
+    assert_ne!(first_memory.1, third_memory.1);
+    assert_ne!(second_memory.1, third_memory.1);
+    assert!(third_memory.2.contains("Sapporo"));
     let retrieved = adapter
         .search_android_synthetic_text_fixture("Kyoto", "PUBLIC", &clock)
         .unwrap();

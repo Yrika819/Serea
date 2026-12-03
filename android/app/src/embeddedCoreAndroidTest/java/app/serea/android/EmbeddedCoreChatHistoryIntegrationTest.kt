@@ -273,6 +273,36 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(secondExpected, retried.substringBefore('|'))
                     assertTrue(retried.contains("Lisbon"))
                     assertEquals("COMPLETED", outbox.completedTurn("b1")!!.state)
+                    // This distinct allowlisted outbox-only fact cannot shadow Kyoto retrieval/Forget assertions below.
+                    outbox.createConversationWithFirstMessage(
+                        syntheticConversationRow(alias, "synthetic-chat-third", 1L),
+                        syntheticPublicUserMessageRow(alias, "c1", "synthetic-chat-third", "Synthetic preference: Sapporo", 2L),
+                    )
+                    outbox.completePendingTurn("c1", syntheticAssistantMessageRow(alias, "c2", "synthetic-chat-third", 3L), recordCompletion = true)
+                    var cancellationReachedNativeFence = false
+                    val cancellation = runCatching {
+                        SyntheticMemoryOutboxWorker(
+                            database,
+                            cipher = KeystoreAesGcm(alias),
+                            clock = { 500L },
+                            beforeNative = {
+                                cancellationReachedNativeFence = true
+                                throw kotlinx.coroutines.CancellationException("synthetic cancellation")
+                            },
+                        ).processOne(reopenedHandle, "synthetic-cancelled", 100L)
+                    }.exceptionOrNull()
+                    assertTrue(
+                        "Cancellation was not reached before JNI: completedTurn=${outbox.completedTurn("c1")}, " +
+                            "pending=${outbox.pendingCompletedTurns().map { it.userMessageId }}, " +
+                            "unresolvedDeletion=${outbox.hasUnresolvedSyntheticDeletion()}",
+                        cancellationReachedNativeFence,
+                    )
+                    assertTrue("Expected cancellation, got ${cancellation?.javaClass?.name}",
+                        cancellation is kotlinx.coroutines.CancellationException)
+                    assertEquals("IN_FLIGHT", outbox.completedTurn("c1")!!.state)
+                    assertEquals(1, outbox.completedTurn("c1")!!.attempts)
+                    assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 601L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
+                    assertEquals("COMPLETED", outbox.completedTurn("c1")!!.state)
                     val deletion = SyntheticMemoryDeletionCoordinator(database)
                     deletion.begin("synthetic-chat-second", 700L)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
@@ -592,36 +622,6 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(listOf(forgottenText, "synthetic core chat reply"), forgottenSaved.messages.map { it.text })
                     assertEquals(3L, usage.snapshot().dailyRequests)
 
-                    // Run this unrelated cancellation fixture after all Kyoto Forget assertions.
-                    outbox.createConversationWithFirstMessage(
-                        syntheticConversationRow(alias, "synthetic-chat-third", 1L),
-                        syntheticPublicUserMessageRow(alias, "c1", "synthetic-chat-third", "Synthetic preference: Kyoto", 2L),
-                    )
-                    outbox.completePendingTurn("c1", syntheticAssistantMessageRow(alias, "c2", "synthetic-chat-third", 3L), recordCompletion = true)
-                    var cancellationReachedNativeFence = false
-                    val cancellation = runCatching {
-                        SyntheticMemoryOutboxWorker(
-                            database,
-                            cipher = KeystoreAesGcm(alias),
-                            clock = { 500L },
-                            beforeNative = {
-                                cancellationReachedNativeFence = true
-                                throw kotlinx.coroutines.CancellationException("synthetic cancellation")
-                            },
-                        ).processOne(reopenedHandle, "synthetic-cancelled", 100L)
-                    }.exceptionOrNull()
-                    assertTrue(
-                        "Cancellation was not reached before JNI: completedTurn=${outbox.completedTurn("c1")}, " +
-                            "pending=${outbox.pendingCompletedTurns().map { it.userMessageId }}, " +
-                            "unresolvedDeletion=${outbox.hasUnresolvedSyntheticDeletion()}",
-                        cancellationReachedNativeFence,
-                    )
-                    assertTrue("Expected cancellation, got ${cancellation?.javaClass?.name}",
-                        cancellation is kotlinx.coroutines.CancellationException)
-                    assertEquals("IN_FLIGHT", outbox.completedTurn("c1")!!.state)
-                    assertEquals(1, outbox.completedTurn("c1")!!.attempts)
-                    assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 601L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
-                    assertEquals("COMPLETED", outbox.completedTurn("c1")!!.state)
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

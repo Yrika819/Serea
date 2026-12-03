@@ -77,13 +77,19 @@ fn ensure_deletion_journal_schema(tx: &mut Tx<'_>) -> Result<(), StoreError> {
 
 fn valid_core_operation_id(value: &str) -> bool {
     value.strip_prefix("core-p7-dev-").is_some_and(|digest| {
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     })
 }
 
 fn valid_core_memory_id(value: &str) -> bool {
     value.strip_prefix("mem-").is_some_and(|digest| {
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     })
 }
 
@@ -457,9 +463,15 @@ impl P7DevConnection {
         lineage_digest: &[u8; 32],
         now: EpochMillis,
     ) -> Result<bool, StoreError> {
-        if !valid_core_operation_id(operation_id) || !valid_core_memory_id(memory_id) ||
-            conversation_id.is_empty() || conversation_id.len() > 128 || source_generation == 0 || contract_version == 0
-        { return Ok(false); }
+        if !valid_core_operation_id(operation_id)
+            || !valid_core_memory_id(memory_id)
+            || conversation_id.is_empty()
+            || conversation_id.len() > 128
+            || source_generation == 0
+            || contract_version == 0
+        {
+            return Ok(false);
+        }
         let source_generation = match i64::try_from(source_generation) {
             Ok(generation) => generation,
             Err(_) => return Ok(false),
@@ -1730,7 +1742,9 @@ fn p7_dev_connection_rejects_extraction_after_conversation_deletion_intent() {
 fn p7_dev_deletion_journal_migration_preserves_and_binds_legacy_pending_row() {
     let scratch = Scratch::new();
     {
-        let coordinator = SyntheticCoordinator::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+        let coordinator =
+            SyntheticCoordinator::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
+                .unwrap();
         coordinator.store.transact(|tx| {
             tx.inner.execute_batch("CREATE TABLE p7_dev_conversation_deletions (owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')), PRIMARY KEY(owner_id,conversation_id)) STRICT")?;
             tx.inner.execute(
@@ -1742,31 +1756,43 @@ fn p7_dev_deletion_journal_migration_preserves_and_binds_legacy_pending_row() {
     }
 
     let operation_id = format!("core-p7-dev-delete-{}", "f".repeat(64));
-    let connection = P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
-    assert!(connection.conversation_deleted("synthetic-legacy-deletion").unwrap());
+    let connection =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    assert!(
+        connection
+            .conversation_deleted("synthetic-legacy-deletion")
+            .unwrap()
+    );
     assert!(connection.pending_conversation_deletion().unwrap());
     connection
         .begin_conversation_deletion("synthetic-legacy-deletion", 1, 2, &operation_id)
         .unwrap();
     drop(connection);
 
-    let recovered = P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    let recovered =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
     recovered
         .begin_conversation_deletion("synthetic-legacy-deletion", 1, 2, &operation_id)
         .unwrap();
-    assert!(recovered
-        .begin_conversation_deletion(
-            "synthetic-legacy-deletion",
-            2,
-            3,
-            &format!("core-p7-dev-delete-{}", "e".repeat(64)),
-        )
-        .is_err());
+    assert!(
+        recovered
+            .begin_conversation_deletion(
+                "synthetic-legacy-deletion",
+                2,
+                3,
+                &format!("core-p7-dev-delete-{}", "e".repeat(64)),
+            )
+            .is_err()
+    );
     recovered
         .complete_conversation_deletion("synthetic-legacy-deletion", &operation_id)
         .unwrap();
     assert!(!recovered.pending_conversation_deletion().unwrap());
-    assert!(recovered.conversation_deleted("synthetic-legacy-deletion").unwrap());
+    assert!(
+        recovered
+            .conversation_deleted("synthetic-legacy-deletion")
+            .unwrap()
+    );
 }
 
 #[cfg(test)]

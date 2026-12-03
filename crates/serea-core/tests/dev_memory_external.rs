@@ -6,7 +6,7 @@ use serea_core::dev_memory::{DevMemoryAdapter, stable_synthetic_deletion_operati
 use serea_protocol::{Clock, EpochMillis};
 use serea_storage::{
     MemoryClass, P7DevCompletedConversation, P7DevConnection, P7DevExtractionError,
-    P7DevForgetStatus, P7DevTurn, P7DevTurnClass, P7DevTurnRole,
+    P7DevForgetStatus, P7DevTurn, P7DevTurnClass, P7DevTurnRole, StoreError,
 };
 use serea_testkit::TestClock;
 use std::fs;
@@ -39,6 +39,22 @@ fn retry_transient_queue_lock<T>(
     unreachable!("the last attempt always returns")
 }
 
+/// `retrieve` maps the same short-lived inherited queue lock to StoreError::Busy.
+/// Retry only that documented retryable category; all authority/refusal errors remain immediate.
+fn retry_transient_store_busy<T>(
+    mut action: impl FnMut() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    for attempt in 0..=50 {
+        match action() {
+            Err(StoreError::Busy) if attempt < 50 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the last attempt always returns")
+}
+
 #[test]
 fn transient_lock_retry_is_bounded_and_never_retries_queue_full() {
     let mut calls = 0;
@@ -62,6 +78,24 @@ fn transient_lock_retry_is_bounded_and_never_retries_queue_full() {
     });
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(full_calls, 1);
+    let mut busy_calls = 0;
+    let busy_retry = retry_transient_store_busy(|| {
+        busy_calls += 1;
+        if busy_calls < 3 {
+            Err(StoreError::Busy)
+        } else {
+            Ok(9)
+        }
+    });
+    assert_eq!(busy_retry.unwrap(), 9);
+    assert_eq!(busy_calls, 3);
+    let mut fenced_calls = 0;
+    let fenced: Result<(), StoreError> = retry_transient_store_busy(|| {
+        fenced_calls += 1;
+        Err(StoreError::LeaseFenced)
+    });
+    assert_eq!(fenced.unwrap_err(), StoreError::LeaseFenced);
+    assert_eq!(fenced_calls, 1);
     let mut lock_calls = 0;
     let result: std::io::Result<()> = retry_transient_queue_lock(|| {
         lock_calls += 1;
@@ -402,28 +436,30 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
     )
     .unwrap();
     assert!(
-        reopened
-            .retrieve(
+        retry_transient_store_busy(|| {
+            reopened.retrieve(
                 P7DevTurnClass::Personal,
                 "Kyoto",
                 clock.now_ms().unwrap(),
-                4096
+                4096,
             )
-            .unwrap()
-            .entries
-            .is_empty()
+        })
+        .unwrap()
+        .entries
+        .is_empty()
     );
     assert_eq!(
-        reopened
-            .retrieve(
+        retry_transient_store_busy(|| {
+            reopened.retrieve(
                 P7DevTurnClass::Personal,
                 "Lisbon",
                 clock.now_ms().unwrap(),
-                4096
+                4096,
             )
-            .unwrap()
-            .entries
-            .len(),
+        })
+        .unwrap()
+        .entries
+        .len(),
         1
     );
     let replay = retry_transient_queue_lock(|| reopened.queue_completed(&first));

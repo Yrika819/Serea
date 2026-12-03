@@ -547,11 +547,19 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         override suspend fun authorizeForDispatch(request: ModelChatRequest) =
                             followupMemory.authorizeForDispatch(request)
                     }
+                    val afterForgetConversationId = "synthetic-chat-after-forget"
+                    runBlocking {
+                        history.create(
+                            afterForgetConversationId,
+                            "Synthetic Memory after Forget",
+                            now = System.currentTimeMillis(),
+                        )
+                    }
                     val forgottenViewModel = ChatViewModel(
                         followupCoreChat,
                         history,
                         usage,
-                        initialConversation = Conversation("synthetic-chat-after-forget"),
+                        initialConversation = Conversation(afterForgetConversationId),
                         completedTurnObserver = null,
                         memoryContextPort = staleMemoryPort,
                     )
@@ -580,7 +588,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     ))
                     assertEquals(3, server.requestCount)
                     assertFalse(requestBodies[2].contains(memoryContext.text))
-                    val forgottenSaved = history.get("synthetic-chat-after-forget")!!
+                    val forgottenSaved = history.get(afterForgetConversationId)!!
                     assertEquals(listOf(forgottenText, "synthetic core chat reply"), forgottenSaved.messages.map { it.text })
                     assertEquals(3L, usage.snapshot().dailyRequests)
 

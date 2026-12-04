@@ -139,9 +139,9 @@ class ChatHttpE2ETest {
             (0 until secondMessages.size()).map { secondMessages[it].asJsonObject.get("content").asString })
         assertEquals(modelIds.last(), secondPayload.get("model").asString)
         val secondContract = loopbackProvider.acceptedContracts[1]
-        assertEquals(3, secondContract.context.size)
-        assertTrue(secondContract.context[0].sourceMessageId.isNotBlank())
-        assertFalse(secondMessages[0].asJsonObject.has("source_message_id"))
+        assertEquals(2, secondContract.context.size)
+        assertTrue(secondContract.context.all { it.sourceMessageId.isNotBlank() })
+        assertTrue(secondMessages.none { it.asJsonObject.has("source_message_id") })
         assertEquals(2, server.requestCount)
         runBlocking {
             assertEquals(1L, usage.modelUsage(modelIds.first()).single().requestCount)

@@ -13,7 +13,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.tls.HandshakeCertificates
 import java.util.concurrent.TimeUnit
 
-/** Test-only HTTP provider. It accepts loopback MockWebServer endpoints and has no credentials. */
+/** Test-only Ollama-shaped provider. It accepts loopback MockWebServer endpoints and has no credentials. */
 internal class MockHttpChatPort(endpoint: HttpUrl, certificates: HandshakeCertificates) : ModelChatPort {
     private val endpoint = endpoint.also {
         require(it.isHttps && it.host in setOf("127.0.0.1", "localhost"))
@@ -28,12 +28,15 @@ internal class MockHttpChatPort(endpoint: HttpUrl, certificates: HandshakeCertif
         val evaluation = ChatEgressGate.evaluate(contract, System.currentTimeMillis())
         val approved = evaluation.payload
             ?: throw PreDispatchModelChatFailure("Loopback HTTP rejected the Egress contract: ${evaluation.decision}.")
-        if (approved.target != EgressTarget.LOCAL_DEMO ||
-            approved.destination != ChatEgressGate.LOCAL_DEMO_DESTINATION ||
+        if (approved.target != EgressTarget.CLOUD ||
+            approved.destination != "https://ollama.com/api/chat" ||
+            contract.destination != approved.destination ||
             approved.selectedModelId != request.selectedModelId ||
             contract.conversationId != request.conversationId || contract.currentMessageId != request.sendId ||
-            contract.plannedBody != request.message || contract.context != request.context) {
-            throw PreDispatchModelChatFailure("Loopback HTTP accepts only the exact local Demo-approved payload.")
+            contract.plannedBody != request.message || contract.context != request.context ||
+            contract.classification != request.classification ||
+            contract.plannedBodySourceLineage != request.bodySourceLineage.toSet()) {
+            throw PreDispatchModelChatFailure("Loopback HTTP accepts only the exact approved Ollama Cloud payload.")
         }
         val messages = JsonArray().apply {
             approved.messages.forEach { (role, content) -> add(JsonObject().apply {

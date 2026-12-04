@@ -742,7 +742,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         self.assertIn('sentinel_seed_result" -eq 0 && -z "$(adb shell pm path "$isolated_package"', campaign)
         self.assertIn('[[ "$sdk_ok" == true && "$data_isolation_result" == PASS && "$process_death_target_ready" == true ]]', campaign)
         self.assertIn('"$data_isolation_result" == PASS', campaign)
-        self.assertIn('--minimum 108', campaign)
+        self.assertIn('--minimum 114', campaign)
         self.assertIn('timeout --signal=INT --kill-after=120s 40m ./gradlew', campaign)
 
     def test_api_instrumentation_evidence_has_distinct_artifact_names(self) -> None:

@@ -50,6 +50,37 @@ class ChatHttpE2ETest {
     private val usage = UsageRepository(db.usageDao())
     private companion object { const val DIAG_TAG = "SereaChatInputRegression" }
 
+    private fun syntheticCloudContract(request: ModelChatRequest, model: ModelDescriptor): EgressContract {
+        val now = System.currentTimeMillis()
+        return EgressContract(
+            conversationId = request.conversationId,
+            currentMessageId = request.sendId,
+            origin = DataOrigin.USER_AUTHORED,
+            classification = request.classification,
+            destination = "https://ollama.com/api/chat",
+            plannedBody = request.message,
+            context = request.context,
+            preparation = PayloadPreparation.RAW,
+            explicitSendIntentAtMillis = now,
+            expiresAtMillis = now + 30_000,
+            selectedModelId = model.id,
+            target = EgressTarget.CLOUD,
+            plannedBodySourceLineage = request.bodySourceLineage.toSet(),
+        )
+    }
+
+    private fun syntheticPublicInputPort(delegate: ModelChatPort): ModelChatPort = object : ModelChatPort {
+        override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+            check(DataOrigin.USER_AUTHORED in request.bodySourceLineage) {
+                "Compose fixture input must retain USER_AUTHORED lineage."
+            }
+            return delegate.send(request.copy(
+                classification = DataClassification.PUBLIC,
+                context = request.context.map { it.copy(classification = DataClassification.PUBLIC) },
+            ))
+        }
+    }
+
     @After fun close() {
         db.close()
         server.shutdown()
@@ -71,9 +102,15 @@ class ChatHttpE2ETest {
         var policy = ModelRoutingPolicy(ModelSelectionMode.MANUAL, manualModelId = modelIds.first(), allowedProviderIds = setOf("fixture"))
         val usagePort = UsageControlledModelChatPort(MockHttpChatPort(server.url("/api/chat"), clientCertificates), usage,
             attributionResolver = CatalogUsageAttributionResolver(catalog, clock = { catalogNow }))
-        // Router must be outside accounting so its explicit selectedModelId reaches the atomic reservation.
-        val routedPort = RoutedModelChatPort(usagePort, router) { policy }
-        activeVm = ChatViewModel(routedPort,
+        // The test fixture explicitly marks its synthetic public input, then preserves Egress -> Usage -> Dispatch.
+        val egressPort = EgressCheckedModelChatPort(usagePort, expectedTarget = EgressTarget.CLOUD)
+        val routedPort = RoutedModelChatPort(
+            delegate = egressPort,
+            router = router,
+            contractFactory = ::syntheticCloudContract,
+            policy = { policy },
+        )
+        activeVm = ChatViewModel(syntheticPublicInputPort(routedPort),
             history, usage, Conversation(conversationId))
         compose.setContent { SereaTheme { ChatScreen(activeVm, usage = usage) } }
 
@@ -124,18 +161,28 @@ class ChatHttpE2ETest {
             ModelPricing(Knowledge.UNKNOWN, Knowledge.UNKNOWN, Knowledge.UNKNOWN), ModelAvailability.AVAILABLE, authorized = true,
             lastVerifiedAt = catalogNow.minusSeconds(30).toString(), source = "instrumentation fixture (fictional)", verificationStatus = ModelVerificationStatus.TEST_FIXTURE)
         val router = AdaptiveModelRouter(FakeModelCatalog(listOf(descriptor), clock = { catalogNow }))
-        val routed = RoutedModelChatPort(MockHttpChatPort(server.url("/api/chat"), clientCertificates), router) {
-            ModelRoutingPolicy(mode = ModelSelectionMode.MANUAL, manualModelId = "fixture/manual-v1", allowedProviderIds = setOf("fixture"))
-        }
-        val result = routed.send(ModelChatRequest("route-conversation", "hello"))
+        fun routed(modelId: String) = RoutedModelChatPort(
+            delegate = EgressCheckedModelChatPort(
+                MockHttpChatPort(server.url("/api/chat"), clientCertificates),
+                expectedTarget = EgressTarget.CLOUD,
+            ),
+            router = router,
+            contractFactory = ::syntheticCloudContract,
+            policy = {
+                ModelRoutingPolicy(mode = ModelSelectionMode.MANUAL, manualModelId = modelId, allowedProviderIds = setOf("fixture"))
+            },
+        )
+        val request = ModelChatRequest(
+            "route-conversation", "hello", sendId = "route-send-1",
+            classification = DataClassification.PUBLIC,
+            bodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val result = routed("fixture/manual-v1").send(request)
         assertEquals("routed answer", result.text)
         val sent = JsonParser.parseString(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()).asJsonObject
         assertEquals("fixture/manual-v1", sent.get("model").asString)
 
-        val unavailable = RoutedModelChatPort(MockHttpChatPort(server.url("/api/chat"), clientCertificates), router) {
-            ModelRoutingPolicy(mode = ModelSelectionMode.MANUAL, manualModelId = "missing", allowedProviderIds = setOf("fixture"))
-        }
-        runCatching { unavailable.send(ModelChatRequest("route-conversation", "hello")) }
+        runCatching { routed("missing").send(request.copy(sendId = "unavailable-manual-send")) }
             .onSuccess { throw AssertionError("missing manual model must fail") }
         assertEquals("unavailable manual selection made no HTTP request", 1, server.requestCount)
     }

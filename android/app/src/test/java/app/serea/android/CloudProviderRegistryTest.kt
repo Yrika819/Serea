@@ -19,6 +19,9 @@ private const val SYNTHETIC_DEFAULT_DESTINATION = "https://ollama.com/api/chat"
 class CloudProviderRegistryTest {
     private val ollamaDestination = SYNTHETIC_DEFAULT_DESTINATION
     private val now = System.currentTimeMillis()
+    private val ollamaCatalogNow = Instant.parse("2026-12-03T23:59:00Z").toEpochMilli()
+
+    private fun ollamaCatalog() = OllamaGemma4CloudCatalog.create { Instant.ofEpochMilli(ollamaCatalogNow) }
 
     private fun descriptor(id: String, providerId: String) = ModelDescriptor(
         id = id,
@@ -148,6 +151,7 @@ class CloudProviderRegistryTest {
                 usage = UsageRepository(dao),
                 testEndpoint = server.url("/api/chat"),
                 testClient = OkHttpClient(),
+                clock = { ollamaCatalogNow },
             )
 
             var preparedSendId: String? = null
@@ -189,7 +193,7 @@ class CloudProviderRegistryTest {
             },
             usage = UsageRepository(dao) { now },
             settings = CloudSettings(enabled = true, modelId = OllamaGemma4CloudCatalog.MODEL_ID),
-            catalog = OllamaGemma4CloudCatalog.create { Instant.ofEpochMilli(now) },
+            catalog = ollamaCatalog(),
             routingPolicy = {
                 ModelRoutingPolicy(
                     mode = ModelSelectionMode.MANUAL,
@@ -280,7 +284,7 @@ class CloudProviderRegistryTest {
                 }
             },
             usage = UsageRepository(dao) { now },
-            clock = { now },
+            clock = { ollamaCatalogNow },
         )
 
         val failure = runCatching { candidate.runFixedPublicContractProbe() }.exceptionOrNull()
@@ -304,7 +308,7 @@ class CloudProviderRegistryTest {
             },
             usage = UsageRepository(dao) { now },
             settings = CloudSettings(enabled = true, modelId = OllamaGemma4CloudCatalog.MODEL_ID),
-            catalog = OllamaGemma4CloudCatalog.create { Instant.ofEpochMilli(now) },
+            catalog = ollamaCatalog(),
             routingPolicy = {
                 ModelRoutingPolicy(
                     mode = ModelSelectionMode.MANUAL,
@@ -356,7 +360,7 @@ class CloudProviderRegistryTest {
             },
             usage = UsageRepository(dao) { now },
             settings = CloudSettings(enabled = true, modelId = OllamaGemma4CloudCatalog.MODEL_ID),
-            catalog = OllamaGemma4CloudCatalog.create { Instant.ofEpochMilli(now) },
+            catalog = ollamaCatalog(),
             routingPolicy = {
                 ModelRoutingPolicy(
                     mode = ModelSelectionMode.MANUAL,

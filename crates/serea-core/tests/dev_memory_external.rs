@@ -584,18 +584,16 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
 
     let request_id = adapter.queue_completed(&conversation).unwrap();
     assert_eq!(adapter.queue_completed(&conversation).unwrap(), request_id);
-    assert!(
-        adapter
-            .retrieve(
-                P7DevTurnClass::Personal,
-                "Kyoto",
-                clock.now_ms().unwrap(),
-                4096,
-            )
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    let initial = retry_transient_store_busy(|| {
+        adapter.retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+    })
+    .unwrap();
+    assert!(initial.entries.is_empty());
 
     drop(adapter);
     let reopened = DevMemoryAdapter::open_or_recover(
@@ -624,14 +622,15 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
             .is_empty()
     );
 
-    let found = recovered
-        .retrieve(
+    let found = retry_transient_store_busy(|| {
+        recovered.retrieve(
             P7DevTurnClass::Personal,
             "Kyoto",
             clock.now_ms().unwrap(),
             4096,
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(found.entries.len(), 1);
     let memory_id = found.entries[0].record.memory_id.clone();
     assert_eq!(
@@ -654,18 +653,16 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        after_forget
-            .retrieve(
-                P7DevTurnClass::Personal,
-                "Kyoto",
-                clock.now_ms().unwrap(),
-                4096,
-            )
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    let after_forget_page = retry_transient_store_busy(|| {
+        after_forget.retrieve(
+            P7DevTurnClass::Personal,
+            "Kyoto",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+    })
+    .unwrap();
+    assert!(after_forget_page.entries.is_empty());
 }
 
 #[test]

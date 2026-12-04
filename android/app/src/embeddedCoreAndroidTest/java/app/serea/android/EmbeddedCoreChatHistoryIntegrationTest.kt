@@ -622,6 +622,32 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(listOf(forgottenText, "synthetic core chat reply"), forgottenSaved.messages.map { it.text })
                     assertEquals(3L, usage.snapshot().dailyRequests)
 
+                    val recoveryConversationId = "synthetic-chat-background-delete-recovery"
+                    history.create(recoveryConversationId, "Synthetic deletion recovery")
+                    val deletion = SyntheticMemoryDeletionCoordinator(database)
+                    deletion.begin(recoveryConversationId, System.currentTimeMillis())
+                    val pendingDeletion = checkNotNull(database.historyDao().syntheticDeletion(recoveryConversationId))
+                    assertEquals("PENDING", pendingDeletion.state)
+                    val deletionOperationId = checkNotNull(pendingDeletion.operationId)
+                    // Repeated persisted scheduling must still drive one idempotent Room–Rust recovery.
+                    memoryScheduler.scheduleStartupRecovery()
+                    memoryScheduler.scheduleStartupRecovery()
+                    try {
+                        withTimeout(20_000) {
+                            while (database.historyDao().syntheticDeletion(recoveryConversationId)?.state != "COMPLETE") {
+                                kotlinx.coroutines.delay(100)
+                            }
+                        }
+                    } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                        throw AssertionError(
+                            "Persisted JobScheduler pass left a Room deletion intent pending after duplicate scheduling.",
+                            timeout,
+                        )
+                    }
+                    val completedDeletion = checkNotNull(database.historyDao().syntheticDeletion(recoveryConversationId))
+                    assertEquals("COMPLETE", completedDeletion.state)
+                    assertEquals(deletionOperationId, completedDeletion.operationId)
+                    assertFalse(database.historyDao().hasUnresolvedSyntheticDeletion())
                 }
             } finally {
                 coreChat?.let { runBlocking { it.close() } }

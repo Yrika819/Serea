@@ -27,7 +27,13 @@ internal class SyntheticMemoryOutboxScheduler(
 
     override suspend fun onCompleted(turn: CompletedTurnIdentity) {
         if (!turn.conversationId.startsWith("synthetic-chat-")) return
-        schedule(ONE_SHOT_JOB_ID, periodic = false)
+        onRecoveryNeeded()
+    }
+
+    /** Persist an immediate scan after a durable deletion intent or completed turn. */
+    fun onRecoveryNeeded(minimumLatencyMs: Long = 0L) {
+        require(minimumLatencyMs >= 0L)
+        schedule(ONE_SHOT_JOB_ID, periodic = false, minimumLatencyMs = minimumLatencyMs)
     }
 
     fun cancel() {
@@ -37,7 +43,7 @@ internal class SyntheticMemoryOutboxScheduler(
         scheduler.cancel(ONE_SHOT_JOB_ID)
     }
 
-    private fun schedule(jobId: Int, periodic: Boolean) {
+    private fun schedule(jobId: Int, periodic: Boolean, minimumLatencyMs: Long = 0L) {
         val extras = PersistableBundle().apply {
             putString(EXTRA_DATABASE_NAME, databaseName)
             putString(EXTRA_KEY_ALIAS, keyAlias)
@@ -48,7 +54,7 @@ internal class SyntheticMemoryOutboxScheduler(
         if (periodic) {
             builder.setPeriodic(PERIODIC_INTERVAL_MS)
         } else {
-            builder.setMinimumLatency(0L)
+            builder.setMinimumLatency(minimumLatencyMs)
                 .setOverrideDeadline(ONE_SHOT_DEADLINE_MS)
                 .setBackoffCriteria(RETRY_BACKOFF_MS, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
         }

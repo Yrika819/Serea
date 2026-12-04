@@ -10,6 +10,7 @@ import uniffi.serea_android_bridge.syntheticMemoryForgetFixture
  */
 internal class SyntheticMemoryItemForgetCoordinator(
     private val database: SereaHistoryDatabase,
+    private val onRecoveryNeeded: () -> Unit,
 ) {
     suspend fun begin(context: ContextMessage): SyntheticMemoryItemDeletionRow? {
         val proof = context.memoryProvenance ?: return null
@@ -18,7 +19,7 @@ internal class SyntheticMemoryItemForgetCoordinator(
         if (!proof.verifies(context, proof.targetConversationId, now) ||
             proof.operationId.isBlank() || proof.sourceConversationId != context.sourceConversationId
         ) return null
-        return database.withTransaction {
+        val intent = database.withTransaction {
             database.historyDao().beginSyntheticMemoryItemDeletion(
                 SyntheticMemoryItemDeletionRow(
                     memoryId = memoryId,
@@ -30,6 +31,8 @@ internal class SyntheticMemoryItemForgetCoordinator(
                 ),
             )
         }
+        if (intent != null) onRecoveryNeeded()
+        return intent
     }
 
     suspend fun complete(handle: ULong, intent: SyntheticMemoryItemDeletionRow): Boolean {

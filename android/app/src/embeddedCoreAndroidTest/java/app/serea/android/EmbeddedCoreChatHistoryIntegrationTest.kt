@@ -303,7 +303,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(1, outbox.completedTurn("c1")!!.attempts)
                     assertTrue(checkNotNull(SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 601L }).processOne(reopenedHandle, "synthetic-after-cancel", 100L)).contains("|"))
                     assertEquals("COMPLETED", outbox.completedTurn("c1")!!.state)
-                    val deletion = SyntheticMemoryDeletionCoordinator(database)
+                    val deletion = SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {})
                     deletion.begin("synthetic-chat-second", 700L)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
                     assertNull(SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Kyoto"))
@@ -329,13 +329,13 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     routed = routedPortForCurrentDatabase()
                     outbox = database.historyDao()
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
-                    assertTrue(SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
+                    assertTrue(SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {}).recoverOne(reopenedHandle))
                     assertTrue(!outbox.hasUnresolvedSyntheticDeletion())
                     assertEquals(null, SyntheticMemoryContextProvider(database).read(reopenedHandle, "synthetic-chat-followup", "Lisbon"))
                     assertTrue(checkNotNull(SyntheticMemoryContextProvider(database, reopenedHandle, KeystoreAesGcm(alias)).read(reopenedHandle, "synthetic-chat-followup", "Kyoto")).text.contains("Kyoto"))
                     val deletedRetry = runCatching { syntheticMemoryQueueCompletedChat(reopenedHandle, "synthetic-chat-second", "b1", "b2") }.exceptionOrNull()
                     assertTrue(deletedRetry is uniffi.serea_android_bridge.BridgeException.SyntheticConversationDeleted)
-                    assertTrue(!SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
+                    assertTrue(!SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {}).recoverOne(reopenedHandle))
                     val beforeJniConversation = "synthetic-chat-before-jni"
                     outbox.createConversationWithFirstMessage(
                         syntheticConversationRow(alias, beforeJniConversation, 1L),
@@ -360,7 +360,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     assertEquals(null, beforeJniWorker.processOne(reopenedHandle, "synthetic-delete-before-jni", 100L))
                     assertTrue(beforeJniCallbackReached)
                     assertTrue(outbox.hasUnresolvedSyntheticDeletion())
-                    assertTrue(SyntheticMemoryDeletionCoordinator(database).recoverOne(reopenedHandle))
+                    assertTrue(SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {}).recoverOne(reopenedHandle))
                     val beforeJniQueueFailure = runCatching {
                         syntheticMemoryQueueCompletedChatText(
                             reopenedHandle,
@@ -388,7 +388,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val raceWorker = SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(alias), clock = { 900L }, afterNative = {
                         raceCallbackReached = true
                         val deletionJob = CoroutineScope(Dispatchers.IO).async {
-                            val raceDeletion = SyntheticMemoryDeletionCoordinator(database)
+                            val raceDeletion = SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {})
                             ConversationRepository(outbox, KeystoreAesGcm(alias), recordSyntheticCompletions = true)
                                 .delete("synthetic-chat-race", 901L)
                             raceDeletion.recoverOne(reopenedHandle)
@@ -535,7 +535,7 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                         bodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
                     )
                     val raceAuthorization = checkNotNull(followupMemory.authorizeForDispatch(raceRequest))
-                    val forgetCoordinator = SyntheticMemoryItemForgetCoordinator(database)
+                    val forgetCoordinator = SyntheticMemoryItemForgetCoordinator(database, onRecoveryNeeded = {})
                     val forgetIntent = checkNotNull(forgetCoordinator.begin(memoryContext))
                     val raceContract = EgressContract(
                         conversationId = followupId,
@@ -621,19 +621,24 @@ class EmbeddedCoreChatHistoryIntegrationTest {
                     val forgottenSaved = history.get(afterForgetConversationId)!!
                     assertEquals(listOf(forgottenText, "synthetic core chat reply"), forgottenSaved.messages.map { it.text })
                     assertEquals(3L, usage.snapshot().dailyRequests)
+                    // Release the foreground Core generation so JobService can acquire its cleanup lease.
+                    followupCoreChat.close()
+                    coreChat = null
 
                     val recoveryConversationId = "synthetic-chat-background-delete-recovery"
                     history.create(recoveryConversationId, "Synthetic deletion recovery")
-                    val backgroundDeletionCoordinator = SyntheticMemoryDeletionCoordinator(database)
+                    val backgroundDeletionCoordinator = SyntheticMemoryDeletionCoordinator(database) {
+                        memoryScheduler.onRecoveryNeeded(minimumLatencyMs = 10_000L)
+                    }
                     backgroundDeletionCoordinator.begin(recoveryConversationId, System.currentTimeMillis())
                     val pendingDeletion = checkNotNull(database.historyDao().syntheticDeletion(recoveryConversationId))
                     assertEquals("PENDING", pendingDeletion.state)
                     val deletionOperationId = checkNotNull(pendingDeletion.operationId)
                     // Repeated persisted scheduling must still drive one idempotent Room–Rust recovery.
-                    memoryScheduler.scheduleStartupRecovery()
-                    memoryScheduler.scheduleStartupRecovery()
+                    memoryScheduler.onRecoveryNeeded()
+                    memoryScheduler.onRecoveryNeeded()
                     try {
-                        withTimeout(20_000) {
+                        withTimeout(30_000) {
                             while (database.historyDao().syntheticDeletion(recoveryConversationId)?.state != "COMPLETE") {
                                 kotlinx.coroutines.delay(100)
                             }

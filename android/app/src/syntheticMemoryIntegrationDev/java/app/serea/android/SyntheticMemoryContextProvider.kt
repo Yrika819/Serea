@@ -27,7 +27,7 @@ internal class SyntheticMemoryContextProvider(
             else -> return emptyList()
         }
         val nativeHandle = handle ?: return emptyList()
-        SyntheticMemoryItemForgetCoordinator(database).recoverPending(nativeHandle)
+        SyntheticMemoryItemForgetCoordinator(database, onRecoveryNeeded = {}).recoverPending(nativeHandle)
         database.withTransaction {
             val dao = database.historyDao()
             dao.abandonPriorSessionMemoryDispatchAuthorizations(SYNTHETIC_MEMORY_DISPATCH_SESSION)

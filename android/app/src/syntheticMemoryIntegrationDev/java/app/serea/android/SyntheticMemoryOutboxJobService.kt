@@ -86,20 +86,38 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
         try {
             database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
             val dao = database.historyDao()
-            val hasWork = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
-            if (!hasWork) return false
+            val hasOutboxWork = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
+            val hasDeletionWork = dao.hasUnresolvedSyntheticDeletion() || dao.hasUnresolvedSyntheticMemoryItemDeletion()
+            if (!hasOutboxWork && !hasDeletionWork) return false
 
             val adapter = EmbeddedCoreAdapter(context)
             core = adapter
             val initialization = adapter.initializeForCleanup()
             coreInitialization = initialization
             val lease = initialization.get(30, TimeUnit.SECONDS)
-            SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(keyAlias)).processOne(
-                handle = lease.handle,
-                token = UUID.randomUUID().toString(),
-                leaseDurationMs = LEASE_DURATION_MS,
-            )
-            reschedule = dao.activeSyntheticOutboxCount() > 0 || dao.deferredSyntheticCompletions(64).isNotEmpty()
+            if (hasDeletionWork) {
+                val deletionCoordinator = SyntheticMemoryDeletionCoordinator(database, onRecoveryNeeded = {})
+                var recoveredConversationDeletions = 0
+                while (recoveredConversationDeletions < MAX_CONVERSATION_DELETIONS_PER_PASS) {
+                    if (!deletionCoordinator.recoverOne(lease.handle)) break
+                    recoveredConversationDeletions++
+                }
+                SyntheticMemoryItemForgetCoordinator(database, onRecoveryNeeded = {}).recoverPending(lease.handle)
+            }
+            if (dao.hasUnresolvedSyntheticDeletion() || dao.hasUnresolvedSyntheticMemoryItemDeletion()) {
+                reschedule = true
+                return reschedule
+            }
+            if (hasOutboxWork) {
+                SyntheticMemoryOutboxWorker(database, cipher = KeystoreAesGcm(keyAlias)).processOne(
+                    handle = lease.handle,
+                    token = UUID.randomUUID().toString(),
+                    leaseDurationMs = LEASE_DURATION_MS,
+                )
+            }
+            reschedule = dao.activeSyntheticOutboxCount() > 0 ||
+                dao.deferredSyntheticCompletions(64).isNotEmpty() ||
+                dao.hasUnresolvedSyntheticDeletion() || dao.hasUnresolvedSyntheticMemoryItemDeletion()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -122,6 +140,7 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
     companion object {
         private const val TAG = "SereaMemoryOutboxJob"
         private const val LEASE_DURATION_MS = 60_000L
+        private const val MAX_CONVERSATION_DELETIONS_PER_PASS = 16
         private val DATABASE_NAME_PATTERN = Regex("synthetic-joined-[0-9a-fA-F-]{36}\\.db")
         private val KEY_ALIAS_PATTERN = Regex("core-chat-history-[0-9a-fA-F-]{36}")
     }

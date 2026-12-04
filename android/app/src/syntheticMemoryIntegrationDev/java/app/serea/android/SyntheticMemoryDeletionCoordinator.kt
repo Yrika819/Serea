@@ -7,9 +7,13 @@ import uniffi.serea_android_bridge.syntheticMemoryDeleteConversation
  * Room intent commits before native tombstoning. While pending, this fixture's worker
  * refuses to dispatch. Repeating the native operation after a crash is idempotent.
  */
-internal class SyntheticMemoryDeletionCoordinator(private val database: SereaHistoryDatabase) {
+internal class SyntheticMemoryDeletionCoordinator(
+    private val database: SereaHistoryDatabase,
+    private val onRecoveryNeeded: () -> Unit,
+) {
     suspend fun begin(conversationId: String, now: Long) {
         database.historyDao().beginSyntheticDeletion(conversationId, now)
+        onRecoveryNeeded()
     }
 
     suspend fun recoverOne(handle: ULong): Boolean {

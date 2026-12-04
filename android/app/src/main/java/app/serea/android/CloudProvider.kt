@@ -444,9 +444,10 @@ internal class CloudCandidatePort(
             testEndpoint: HttpUrl? = null,
             testClient: OkHttpClient? = null,
             clock: () -> Long = System::currentTimeMillis,
+            catalogClock: () -> Long = System::currentTimeMillis,
             chatWrapper: ((GatedCloudModelChatPort) -> ModelChatPort)? = null,
         ): CloudCandidatePort {
-            val instantClock = { java.time.Instant.ofEpochMilli(clock()) }
+            val instantClock = { java.time.Instant.ofEpochMilli(catalogClock()) }
             val catalog = OllamaGemma4CloudCatalog.create(instantClock)
             val routedCloud = DirectProviderChatComposition.create(
                 credentials = credentials,

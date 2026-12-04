@@ -151,7 +151,7 @@ class CloudProviderRegistryTest {
                 usage = UsageRepository(dao),
                 testEndpoint = server.url("/api/chat"),
                 testClient = OkHttpClient(),
-                clock = { ollamaCatalogNow },
+                catalogClock = { ollamaCatalogNow },
             )
 
             var preparedSendId: String? = null
@@ -284,7 +284,7 @@ class CloudProviderRegistryTest {
                 }
             },
             usage = UsageRepository(dao) { now },
-            clock = { ollamaCatalogNow },
+            catalogClock = { ollamaCatalogNow },
         )
 
         val failure = runCatching { candidate.runFixedPublicContractProbe() }.exceptionOrNull()

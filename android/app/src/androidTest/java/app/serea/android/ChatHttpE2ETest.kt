@@ -100,7 +100,10 @@ class ChatHttpE2ETest {
         val catalog = FakeModelCatalog(models, clock = { catalogNow })
         val router = AdaptiveModelRouter(catalog)
         var policy = ModelRoutingPolicy(ModelSelectionMode.MANUAL, manualModelId = modelIds.first(), allowedProviderIds = setOf("fixture"))
-        val usagePort = UsageControlledModelChatPort(MockHttpChatPort(server.url("/api/chat"), clientCertificates), usage,
+        val loopbackProvider = MockHttpChatPort(
+            server.url("/api/chat"), clientCertificates, expectedTarget = EgressTarget.CLOUD,
+        )
+        val usagePort = UsageControlledModelChatPort(loopbackProvider, usage,
             attributionResolver = CatalogUsageAttributionResolver(catalog, clock = { catalogNow }))
         // The test fixture explicitly marks its synthetic public input, then preserves Egress -> Usage -> Dispatch.
         val egressPort = EgressCheckedModelChatPort(usagePort, expectedTarget = EgressTarget.CLOUD)
@@ -135,7 +138,10 @@ class ChatHttpE2ETest {
         assertEquals(listOf("first question", "first answer", "second question"),
             (0 until secondMessages.size()).map { secondMessages[it].asJsonObject.get("content").asString })
         assertEquals(modelIds.last(), secondPayload.get("model").asString)
-        assertTrue(secondMessages[0].asJsonObject.has("source_message_id"))
+        val secondContract = loopbackProvider.acceptedContracts[1]
+        assertEquals(3, secondContract.context.size)
+        assertTrue(secondContract.context[0].sourceMessageId.isNotBlank())
+        assertFalse(secondMessages[0].asJsonObject.has("source_message_id"))
         assertEquals(2, server.requestCount)
         runBlocking {
             assertEquals(1L, usage.modelUsage(modelIds.first()).single().requestCount)
@@ -163,7 +169,7 @@ class ChatHttpE2ETest {
         val router = AdaptiveModelRouter(FakeModelCatalog(listOf(descriptor), clock = { catalogNow }))
         fun routed(modelId: String) = RoutedModelChatPort(
             delegate = EgressCheckedModelChatPort(
-                MockHttpChatPort(server.url("/api/chat"), clientCertificates),
+                MockHttpChatPort(server.url("/api/chat"), clientCertificates, expectedTarget = EgressTarget.CLOUD),
                 expectedTarget = EgressTarget.CLOUD,
             ),
             router = router,

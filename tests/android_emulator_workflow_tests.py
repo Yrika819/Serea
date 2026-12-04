@@ -1762,7 +1762,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         verification = next(step for step in aggregate["steps"] if step.get("id") == "instrumentation")["run"]
         self.assertIn("verify_android_formal_aggregate.py", verification)
         module = (ROOT / "tools/verify_android_formal_aggregate.py").read_text(encoding="utf-8")
-        for required in ("api26_result", "api35_result", "108", "skipped", "process-death-status.txt", "data-isolation-status.txt", "source_sha", "run_id"):
+        for required in ("api26_result", "api35_result", "114", "11", "skipped", "process-death-status.txt", "data-isolation-status.txt", "source_sha", "run_id"):
             self.assertIn(required, module)
         self.assertIn("result=PASS", module)
         self.assertIn("result=FAIL", module)
@@ -2161,12 +2161,12 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
             self.assertIn("last_test_started=a.Second#blocked", contents)
             self.assertIn("last_test_finished=a.First#done", contents)
             self.assertIn("unfinished_test=a.Second#blocked", contents)
-            self.assertIn("expected_test_cases=108", contents)
+            self.assertIn("expected_test_cases=114", contents)
             self.assertIn("original_required_test_cases=103", contents)
-            self.assertIn("additional_test_cases=5", contents)
+            self.assertIn("additional_test_cases=11", contents)
             self.assertIn("original_required_started=0/103", contents)
-            self.assertIn("additional_started=0/5", contents)
-            self.assertIn("tests_not_started=106", contents)
+            self.assertIn("additional_started=0/11", contents)
+            self.assertIn("tests_not_started=112", contents)
             self.assertIn("tests_started_without_finish=1", contents)
             self.assertIn("runner_test_count=2", contents)
             self.assertIn("runner_failure_count=0", contents)

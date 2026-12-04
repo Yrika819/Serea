@@ -1,9 +1,9 @@
 pluginManagement {
     repositories {
         google()
-        // Prefer Maven Central's primary alternate endpoint when the canonical host is rate-limited.
+        // Keep Maven Central artifacts off the rate-limited canonical host in hosted CI.
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         maven { url = uri("https://repo1.maven.org/maven2/") }
-        mavenCentral()
         gradlePluginPortal()
     }
 }
@@ -11,8 +11,8 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         maven { url = uri("https://repo1.maven.org/maven2/") }
-        mavenCentral()
     }
 }
 rootProject.name = "SereaAndroid"

@@ -91,7 +91,7 @@ jobs:
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Build debug, release, and instrumentation APKs
         working-directory: android
-        run: ./gradlew --no-daemon assembleDebug assembleRelease assembleIsolated assembleIsolatedAndroidTest :r25-ime-test:assembleDebug :app:compileBetaKotlin
+        run: bash ../tools/gradlew_maven429_retry.sh --no-daemon assembleDebug assembleRelease assembleIsolated assembleIsolatedAndroidTest :r25-ime-test:assembleDebug :app:compileBetaKotlin
       - name: Verify default APKs exclude Native inference libraries
         shell: bash
         run: |
@@ -122,7 +122,7 @@ jobs:
           echo "PASS: public Debug and Release APK manifests omit Private Google relay activities"
       - name: Android lint
         working-directory: android
-        run: ./gradlew --no-daemon lintDebug lintIsolated
+        run: bash ../tools/gradlew_maven429_retry.sh --no-daemon lintDebug lintIsolated
       - name: Record Pixel 7a reacceptance APK provenance
         env:
           BUILD_TOOLS_VERSION: 35.0.0

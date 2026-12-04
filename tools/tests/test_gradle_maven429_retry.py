@@ -7,6 +7,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / "tools" / "gradle_maven429_retry.sh"
+CLI_WRAPPER = REPO_ROOT / "tools" / "gradlew_maven429_retry.sh"
 
 
 class GradleMaven429RetryTests(unittest.TestCase):
@@ -70,6 +71,34 @@ class GradleMaven429RetryTests(unittest.TestCase):
         self.assertEqual(attempts, 3)
         self.assertEqual(result.returncode, 1)
         self.assertIn("retrying attempt 3/3", result.stderr)
+
+    def test_gradle_cli_wrapper_retries_in_android_working_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = pathlib.Path(temporary)
+            counter = workdir / "attempts"
+            fake_gradle = workdir / "gradlew"
+            fake_gradle.write_text(
+                "#!/usr/bin/env bash\nset -eu\n"
+                'n=$(cat "$ATTEMPTS_FILE" 2>/dev/null || echo 0); n=$((n + 1)); '
+                'echo "$n" > "$ATTEMPTS_FILE"; '
+                'if (( n == 1 )); then echo "HTTP 429" >&2; exit 1; fi; '
+                'printf "args=%s\\n" "$*"\n',
+                encoding="utf-8",
+            )
+            fake_gradle.chmod(0o755)
+            environment = os.environ.copy()
+            environment["ATTEMPTS_FILE"] = str(counter)
+            result = subprocess.run(
+                ["bash", str(CLI_WRAPPER), "--no-daemon", ":app:assembleDebug"],
+                cwd=workdir,
+                text=True,
+                capture_output=True,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(counter.read_text(encoding="utf-8"), "2\n")
+            self.assertIn("args=--no-daemon :app:assembleDebug", result.stdout)
+            self.assertIn("retrying attempt 2/3", result.stderr)
 
 
 if __name__ == "__main__":

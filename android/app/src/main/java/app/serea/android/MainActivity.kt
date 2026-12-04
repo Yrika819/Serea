@@ -1544,7 +1544,7 @@ internal fun ChatScreen(
             if (!settingsDestination) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val composerModifier = Modifier.weight(1f)
-                        .focusProperties { canFocus = composerFocusAllowed }
+                        .focusProperties { canFocus = composerFocusAllowed && composerRestoreFocusReady }
                         .onFocusChanged { focusState ->
                             if (focusState.isFocused) {
                                 chatViewModel.finishEditorSelectionPreservation()

@@ -258,7 +258,7 @@ pub fn synthetic_memory_queue_completed_chat(
     })
 }
 
-/// Test-only content-derived extraction. Only two hardcoded synthetic user turns are accepted.
+/// Test-only content-derived extraction. Only allowlisted synthetic user turns are accepted.
 // Keep the explicit fields at this UniFFI boundary to preserve Kotlin-side identity attestation.
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[allow(clippy::too_many_arguments)]

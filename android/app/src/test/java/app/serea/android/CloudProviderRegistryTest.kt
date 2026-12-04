@@ -3,8 +3,12 @@ package app.serea.android
 import java.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -271,6 +275,63 @@ class CloudProviderRegistryTest {
         assertTrue(beforeExpiry.ready)
         assertFalse(expired.ready)
         assertEquals("2026-12-04T00:00:00Z", expired.priceExpiresAt)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun catalogFreshnessRefreshesWhileSettingsStayOpenAcrossExpiry() = runTest {
+        fun millis(value: String) = Instant.parse(value).toEpochMilli()
+        var nowMillis = millis("2026-12-03T23:59:59Z")
+        val observed = mutableListOf<CloudProbeCatalogStatus>()
+
+        backgroundScope.launch {
+            pollCloudProbeCatalogStatus(
+                nowMillis = { nowMillis },
+                refreshIntervalMillis = 1_000L,
+            ) { observed += it }
+        }
+        runCurrent()
+        assertTrue(observed.last().ready)
+
+        nowMillis = millis("2026-12-04T00:00:00Z")
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertFalse(observed.last().ready)
+    }
+
+    @Test fun usageSnapshotRefreshesAfterProbeSuccessAndFailure() = runTest {
+        val dao = MemoryUsageDao()
+        val usage = UsageRepository(dao) { now }
+        var snapshot: UsageSnapshot? = null
+        val updateSnapshot: (UsageSnapshot?) -> Unit = { snapshot = it }
+
+        val success = withUsageSnapshotRefresh(
+            snapshotReader = { usage.snapshot() },
+            onSnapshot = updateSnapshot,
+        ) {
+            val reservation = usage.reserve("probe-success", promptChars = 4, maxOutputTokens = 1)
+            usage.complete(reservation.requestId, ProviderUsage(1, 1))
+            "success"
+        }
+        assertEquals("success", success)
+        assertEquals(1L, snapshot?.dailyRequests)
+        assertEquals(1L, snapshot?.monthlyRequests)
+        assertEquals(0L, snapshot?.uncertainRequests)
+
+        snapshot = null
+        val failure = runCatching {
+            withUsageSnapshotRefresh(
+                snapshotReader = { usage.snapshot() },
+                onSnapshot = updateSnapshot,
+            ) {
+                val reservation = usage.reserve("probe-failure", promptChars = 4, maxOutputTokens = 1)
+                usage.outcomeUnknown(reservation.requestId, "synthetic post-dispatch failure")
+                error("synthetic probe failure")
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertEquals(2L, snapshot?.dailyRequests)
+        assertEquals(2L, snapshot?.monthlyRequests)
+        assertEquals(1L, snapshot?.uncertainRequests)
     }
 
     @Test fun fixedExternalProbeStopsAtSyntheticCredentialBarrierWithoutOpeningNetwork() = runBlocking {

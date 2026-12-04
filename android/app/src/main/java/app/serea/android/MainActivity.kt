@@ -1027,7 +1027,7 @@ internal fun ChatScreen(
     var cloudProbeRunning by remember { mutableStateOf(false) }
     var cloudProbeConfirmationVisible by remember { mutableStateOf(false) }
     var cloudProbeReceipt by remember { mutableStateOf<CloudProbeReceipt?>(null) }
-    val cloudProbeCatalogStatus = CloudCandidatePort.catalogStatus(System.currentTimeMillis())
+    var cloudProbeCatalogStatus by remember { mutableStateOf(CloudCandidatePort.catalogStatus(System.currentTimeMillis())) }
 
     var usageSnapshot by remember { mutableStateOf<UsageSnapshot?>(null) }
     val modelSettings = remember(context) { ModelSelectionSettings(context.getSharedPreferences("model_selection", android.content.Context.MODE_PRIVATE)) }
@@ -1053,6 +1053,7 @@ internal fun ChatScreen(
                 monthlyRequestsText = limits.monthlyRequests.toString()
                 monthlyTokensText = limits.monthlyTokens.toString()
             }
+            pollCloudProbeCatalogStatus { cloudProbeCatalogStatus = it }
         } else {
             freeAllowanceConfirmed = false
             cloudProbeConfirmationVisible = false
@@ -1420,7 +1421,13 @@ internal fun ChatScreen(
                                     cloudProbeReceipt = null
                                     settingsMessage = "確認済みの固定合成probeを1回送信中です…"
                                     try {
-                                        val receipt = CloudCandidatePort.create(credentialRepo, usage, chatWrapper = wrapCloudWithCore).runFixedPublicContractProbe()
+                                        val receipt = withUsageSnapshotRefresh(
+                                            snapshotReader = { usage.snapshot() },
+                                            onSnapshot = { usageSnapshot = it },
+                                        ) {
+                                            CloudCandidatePort.create(credentialRepo, usage, chatWrapper = wrapCloudWithCore)
+                                                .runFixedPublicContractProbe()
+                                        }
                                         cloudProbeReceipt = receipt
                                         settingsMessage = "合成probe完了。応答とUsage台帳を以下に表示します。会話履歴には追加していません。"
                                     } catch (cancelled: kotlinx.coroutines.CancellationException) {

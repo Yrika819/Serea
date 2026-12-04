@@ -624,8 +624,8 @@ class EmbeddedCoreChatHistoryIntegrationTest {
 
                     val recoveryConversationId = "synthetic-chat-background-delete-recovery"
                     history.create(recoveryConversationId, "Synthetic deletion recovery")
-                    val deletion = SyntheticMemoryDeletionCoordinator(database)
-                    deletion.begin(recoveryConversationId, System.currentTimeMillis())
+                    val backgroundDeletionCoordinator = SyntheticMemoryDeletionCoordinator(database)
+                    backgroundDeletionCoordinator.begin(recoveryConversationId, System.currentTimeMillis())
                     val pendingDeletion = checkNotNull(database.historyDao().syntheticDeletion(recoveryConversationId))
                     assertEquals("PENDING", pendingDeletion.state)
                     val deletionOperationId = checkNotNull(pendingDeletion.operationId)

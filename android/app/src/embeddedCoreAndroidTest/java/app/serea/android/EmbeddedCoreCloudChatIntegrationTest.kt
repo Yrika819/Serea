@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import android.content.Context
 import app.serea.android.core.EmbeddedCoreAdapter
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -46,7 +47,9 @@ class EmbeddedCoreCloudChatIntegrationTest {
                     )
                 }
             }
-            val catalog = OllamaGemma4CloudCatalog.create()
+            // Keep the synthetic provider test deterministic before the reviewed catalog expires.
+            val testNow = Instant.parse("2026-12-03T23:59:00Z")
+            val catalog = OllamaGemma4CloudCatalog.create(clock = { testNow })
             val cloudPort = DirectProviderChatComposition.create(
                 credentials = object : CredentialReader {
                     override fun readForRequest() = "synthetic-loopback-key"
@@ -65,7 +68,11 @@ class EmbeddedCoreCloudChatIntegrationTest {
                 },
                 testEndpoint = server.url("/api/chat"),
                 testClient = OkHttpClient(),
-                usageAttributionResolver = CatalogUsageAttributionResolver(catalog, OllamaGemma4CloudCatalog.prices()),
+                usageAttributionResolver = CatalogUsageAttributionResolver(
+                    catalog,
+                    OllamaGemma4CloudCatalog.prices(),
+                    clock = { testNow },
+                ),
                 maxConcurrentRequests = OllamaCloudRequestLimits.CONCURRENT_REQUESTS,
             )
             val coreChat = EmbeddedCoreCloudChatComposition.create(core, cloudPort)

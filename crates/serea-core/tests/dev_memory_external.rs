@@ -1104,22 +1104,24 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
         scratch.checkpoint(),
     )
     .unwrap();
-    let first_page = recovered
-        .retrieve(
+    let first_page = retry_transient_store_busy(|| {
+        recovered.retrieve(
             P7DevTurnClass::Personal,
             "Oslo",
             clock.now_ms().unwrap(),
             4096,
         )
-        .unwrap();
-    let second_page = recovered
-        .retrieve(
+    })
+    .unwrap();
+    let second_page = retry_transient_store_busy(|| {
+        recovered.retrieve(
             P7DevTurnClass::Personal,
             "Lima",
             clock.now_ms().unwrap(),
             4096,
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(first_page.entries.len(), 1);
     assert_eq!(second_page.entries.len(), 1);
     let first_entry = &first_page.entries[0];
@@ -1142,31 +1144,26 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
         P7DevForgetStatus::Completed
     );
     let reopened = retry_transient_store_busy(|| recovered.reopen()).unwrap();
-    assert!(
-        reopened
-            .retrieve(
-                P7DevTurnClass::Personal,
-                "Oslo",
-                clock.now_ms().unwrap(),
-                4096
-            )
-            .unwrap()
-            .entries
-            .is_empty()
-    );
-    assert_eq!(
-        reopened
-            .retrieve(
-                P7DevTurnClass::Personal,
-                "Lima",
-                clock.now_ms().unwrap(),
-                4096
-            )
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
+    let reopened_oslo = retry_transient_store_busy(|| {
+        reopened.retrieve(
+            P7DevTurnClass::Personal,
+            "Oslo",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+    })
+    .unwrap();
+    assert!(reopened_oslo.entries.is_empty());
+    let reopened_lima = retry_transient_store_busy(|| {
+        reopened.retrieve(
+            P7DevTurnClass::Personal,
+            "Lima",
+            clock.now_ms().unwrap(),
+            4096,
+        )
+    })
+    .unwrap();
+    assert_eq!(reopened_lima.entries.len(), 1);
 }
 
 #[test]

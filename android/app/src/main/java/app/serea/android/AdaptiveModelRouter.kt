@@ -358,7 +358,13 @@ internal class RoutedModelChatPort(
         val current = policy()
         val relevantContextCharacters = request.context.asSequence()
             .filter { it.status == "COMPLETED" }
-            .filter { it.conversationId == request.conversationId }
+            .filter { item ->
+                if (item.carriesMemoryMetadata()) {
+                    item.origin == DataOrigin.MEMORY && item.isVerifiedMemoryFor(request.conversationId)
+                } else {
+                    item.conversationId == request.conversationId
+                }
+            }
             .fold(0L) { total, item -> Math.addExact(total, item.text.length.toLong()) }
             .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val selected = router.select(
@@ -381,7 +387,22 @@ internal class RoutedModelChatPort(
         if (request.egressContract != null && fittedContext != request.context) {
             throw PreDispatchModelChatFailure("The existing Egress approval does not cover the fitted conversation context.")
         }
-        val routedRequest = request.copy(context = fittedContext, selectedModelId = model.id)
+        val originalMemoryContext = request.context.filter { it.carriesMemoryMetadata() }
+        val fittedMemoryContext = fittedContext.filter { it.carriesMemoryMetadata() }
+        val routedContext = if (originalMemoryContext == fittedMemoryContext) {
+            fittedContext
+        } else {
+            request.memoryDispatchAuthorization?.omitBeforeDispatch()
+            fittedContext.filterNot { it.carriesMemoryMetadata() }
+        }
+        val routedAuthorization = request.memoryDispatchAuthorization.takeIf {
+            originalMemoryContext == fittedMemoryContext
+        }
+        val routedRequest = request.copy(
+            context = routedContext,
+            selectedModelId = model.id,
+            memoryDispatchAuthorization = routedAuthorization,
+        )
         val preparedRequest = if (request.egressContract == null && contractFactory != null) {
             routedRequest.copy(egressContract = contractFactory.invoke(routedRequest, model))
         } else routedRequest

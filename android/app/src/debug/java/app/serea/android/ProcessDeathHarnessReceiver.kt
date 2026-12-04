@@ -89,7 +89,11 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                             "seed-sentinel" -> seedDebugSentinel(context, repository, token)
                             "verify-sentinel" -> verifyDebugSentinel(context, repository, token)
                             "prepare" -> { prepare(context, repository, token); prepareTasks(context) }
-                            "verify" -> { verify(context, repository, token); verifyTasks(context) }
+                            "verify" -> {
+                                verify(context, repository, token) { operation = it }
+                                operation = "verify tasks"
+                                verifyTasks(context)
+                            }
                             "delete-all" -> {
                                 repository.create("process-death-unrelated", "Unrelated history before Delete All")
                                 repository.deleteAll()
@@ -102,10 +106,17 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                             }
                             "task-prepare" -> prepareTasks(context)
                             "task-verify" -> verifyTasks(context)
+                            "native-memory-seed", "native-memory-verify" -> {
+                                operation = phase
+                                // This class exists only in the opt-in synthetic Embedded Core source set.
+                                val harness = Class.forName("app.serea.android.SyntheticNativeProcessDeathHarness")
+                                harness.getMethod("run", Context::class.java, String::class.java, String::class.java, String::class.java)
+                                    .invoke(null, context, phase, token, requestId)
+                            }
                             else -> error("Unknown harness phase")
                     }
                 }
-                if (phase == "verify-empty") consumeProcessDeathAuthorization(context, token)
+                if (phase == "verify-empty" || phase == "native-memory-verify") consumeProcessDeathAuthorization(context, token)
                 Log.i(TAG, "PASS:$token:$phase:$requestId")
             } catch (error: Throwable) {
                 // Keep logs useful without printing fixture values or exception messages.
@@ -130,6 +141,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val expectedPackage = when (phase) {
             "campaign-seed-and-claim" -> PERSONAL_BETA_PACKAGE
             "seed-sentinel", "verify-sentinel" -> DEBUG_DEMO_PACKAGE
+            "native-memory-seed", "native-memory-verify" -> ISOLATED_PACKAGE
             "campaign-seed", "process-death-seed", "campaign-consume", "prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify" -> ISOLATED_PACKAGE
             else -> error("Unknown harness phase")
         }
@@ -418,28 +430,78 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         UsageRepository(database.usageDao()) { base }.reserve("process-death-usage-$token", 30)
         // A database read completes before the external force-stop boundary.
         check(repository.get("process-death-complete")?.messages?.size == 2)
+        if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox(context, token, base)
     }
 
-    private suspend fun verify(context: Context, repository: ConversationRepository, token: String) {
+    private suspend fun verify(context: Context, repository: ConversationRepository, token: String, stage: (String) -> Unit) {
+        stage("verify completed history")
         val completed = checkNotNull(repository.get("process-death-complete"))
         check(completed.messages.map { it.id } == listOf("pd-user", "pd-assistant"))
         check(completed.messages.last().text == "completed answer")
+        stage("verify pending history")
         val pending = checkNotNull(repository.get("process-death-pending"))
         check(pending.messages.count { it.id == "pd-pending" } == 1)
         // MainActivity startup must have converted the orphan and never retried it.
         check(pending.messages.single().status == "OUTCOME_UNKNOWN")
         check(repository.get("process-death-deleted") == null)
+        stage("verify model selection")
         val selection = ModelSelectionSettings(context.getSharedPreferences("model_selection", Context.MODE_PRIVATE)).load()
         check(selection.mode == ModelSelectionMode.MANUAL)
         check(selection.autoPolicy == AutoRoutingPolicy.COST_PRIORITY)
         check(selection.manualModelId == "fixture/deleted-after-upgrade")
         check(selection.maxEstimatedCost == 0.25 && selection.budgetCurrencyCode == "USD")
         check(AdaptiveModelRouter(LocalModelCatalog()).select(RoutingRequest("hello"), selection).model == null)
+        stage("verify usage recovery")
         val usage = UsageRepository(SereaHistoryDatabase.open(context).usageDao())
         check(usage.snapshot().uncertainRequests >= 1)
         check(SereaHistoryDatabase.open(context).usageDao().reservation("process-death-usage-$token")?.state == "OUTCOME_UNKNOWN")
+        if (context.packageName == ISOLATED_PACKAGE) {
+            stage("verify synthetic outbox recovery")
+            verifySyntheticOutbox(context, token)
+        }
     }
 
+    private fun syntheticOutboxIds(token: String): Triple<String, String, String> {
+        val suffix = java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8)).toString()
+        return Triple("synthetic-chat-process-$suffix", "process-outbox-user-$suffix", "process-outbox-assistant-$suffix")
+    }
+
+    private suspend fun prepareSyntheticOutbox(context: Context, token: String, base: Long) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val (conversationId, userId, assistantId) = syntheticOutboxIds(token)
+        val database = SereaHistoryDatabase.open(context)
+        val dao = database.historyDao()
+        check(dao.conversation(conversationId) == null && dao.completedTurn(userId) == null)
+        val history = ConversationRepository(dao, KeystoreAesGcm("serea-history-v1"), recordSyntheticCompletions = true)
+        history.createWithFirstMessage(conversationId, "Synthetic outbox process death", StoredMessage(
+            userId, conversationId, MessageRole.USER, "Synthetic process-death prompt", DataClassification.PUBLIC,
+            base - 2, "PENDING", DataOrigin.USER_AUTHORED,
+        ))
+        history.completeTurn(userId, StoredMessage(
+            assistantId, conversationId, MessageRole.ASSISTANT, "Synthetic process-death answer", DataClassification.PUBLIC,
+            base - 1, "COMPLETED", DataOrigin.MODEL_OUTPUT,
+        ))
+        val first = checkNotNull(dao.claimCompletedTurn("synthetic-process-lease", 10L, 20L))
+        check(first.userMessageId == userId && first.assistantMessageId == assistantId && first.attempts == 1)
+        // Startup recovery deliberately opens the latest pending conversation.
+        check(dao.conversations().firstOrNull()?.id == "process-death-pending")
+    }
+
+    private suspend fun verifySyntheticOutbox(context: Context, token: String) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val (conversationId, userId, assistantId) = syntheticOutboxIds(token)
+        val database = SereaHistoryDatabase.open(context)
+        val dao = database.historyDao()
+        val first = checkNotNull(dao.completedTurn(userId))
+        check(first.conversationId == conversationId && first.assistantMessageId == assistantId)
+        check(first.state == "IN_FLIGHT" && first.attempts == 1)
+        val history = ConversationRepository(dao, KeystoreAesGcm("serea-history-v1"))
+        check(checkNotNull(history.get(conversationId)).messages.map { it.id } == listOf(userId, assistantId))
+        val retry = checkNotNull(dao.claimCompletedTurn("synthetic-process-lease-retry", 20L, 30L))
+        check(retry.userMessageId == userId && retry.attempts == 2)
+        check(!dao.finishCompletedTurn(userId, "synthetic-process-lease", first.attempts, 21L, CompletedTurnOutcome.SUCCESS))
+        check(dao.finishCompletedTurn(userId, "synthetic-process-lease-retry", retry.attempts, 21L, CompletedTurnOutcome.SUCCESS))
+    }
 
     private suspend fun prepareTasks(context: Context) {
         val database = tasksDatabase(context)
@@ -493,7 +555,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         private const val PROCESS_DEATH_AUTHORIZATION = "serea-process-death-authorization"
         private const val DEBUG_SENTINEL_AUTHORIZATION = "serea-debug-sentinel-authorization"
         private const val LOCAL_MODEL_CONSENT_MARKER = "g10-a-test-consent-id"
-        private val DESTRUCTIVE_PHASES = setOf("prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify")
+        private val DESTRUCTIVE_PHASES = setOf("prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify", "native-memory-seed", "native-memory-verify")
         private const val TASK_COMPLETED_ID = "00000000-0000-0000-0000-000000000026"
         private const val TASK_TODO_ID = "00000000-0000-0000-0000-000000000035"
         private const val TASK_DELETED_ID = "00000000-0000-0000-0000-000000000099"

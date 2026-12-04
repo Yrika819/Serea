@@ -52,8 +52,11 @@ internal class EmbeddedCoreModelChatPort(
         }
     }
 
-    /** Development fixture callers must retain this exact Core generation. */
-    internal fun syntheticFixtureHandle(): ULong = checkNotNull(lease).handle
+    /** Test-only preparation returns this exact Core generation for the opt-in synthetic Memory fixture. */
+    internal suspend fun prepareSyntheticFixtureHandle(): ULong {
+        ensureCoreReady()
+        return checkNotNull(lease).handle
+    }
 
     /** Explicit owner cleanup; failure retains the lease so a caller may retry. */
     suspend fun close() = lifecycle.withLock {

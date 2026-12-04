@@ -10,6 +10,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Insert
+import androidx.room.Index
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
@@ -18,7 +19,10 @@ import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -117,16 +121,134 @@ data class MessageRow(
     @ColumnInfo(defaultValue = "'UNKNOWN'") val origin: String = "UNKNOWN",
     /** Ciphertext containing the immutable message source lineage; UNKNOWN marks pre-lineage rows. */
     @ColumnInfo(defaultValue = "'UNKNOWN'") val encryptedSourceLineage: String = LEGACY_SOURCE_LINEAGE,
+    // Synthetic-only durable overflow identity, written atomically with completed Chat.
+    val syntheticMemoryAssistantId: String? = null,
+    val syntheticMemoryState: String? = null,
+    val syntheticMemoryAttempts: Int? = null,
+    val syntheticMemoryNextAttemptAtMs: Long? = null,
+    val syntheticMemorySourceGeneration: Long? = null,
+    val syntheticMemoryContractVersion: Int? = null,
 )
 
+// Disabled unless an explicit synthetic test composition opts in. No message content is copied.
+@Entity(tableName = "completed_turn_outbox")
+data class CompletedTurnOutboxRow(
+    @PrimaryKey val userMessageId: String,
+    val conversationId: String,
+    val assistantMessageId: String,
+    @ColumnInfo(defaultValue = "0") val sourceGeneration: Long = 0,
+    @ColumnInfo(defaultValue = "0") val contractVersion: Int = 0,
+    val state: String = "PENDING",
+    val attempts: Int = 0,
+    val nextAttemptAtMs: Long = 0,
+    val leaseToken: String? = null,
+    val leaseUntilMs: Long? = null,
+)
+
+// Development-only deletion intent; never written by the normal Chat composition.
+@Entity(tableName = "synthetic_memory_generations")
+data class SyntheticMemoryGenerationRow(
+    @PrimaryKey val conversationId: String,
+    val generation: Long,
+)
+
+@Entity(
+    tableName = "synthetic_memory_deletions",
+    indices = [Index(value = ["operationId"], unique = true)],
+)
+data class SyntheticMemoryDeletionRow(
+    @PrimaryKey val conversationId: String,
+    val requestedAt: Long,
+    @ColumnInfo(defaultValue = "0") val sourceGeneration: Long = 0,
+    @ColumnInfo(defaultValue = "0") val tombstoneGeneration: Long = 0,
+    val operationId: String? = null,
+    val state: String = "PENDING",
+)
+
+/** Content-free, one-use Memory dispatch fence; rows never contain Chat or Memory text. */
+@Entity(
+    tableName = "memory_context_dispatch_authorizations",
+    primaryKeys = ["sendId", "memoryId"],
+    indices = [Index(value = ["state", "createdAtMs"])],
+)
+data class MemoryContextDispatchAuthorizationRow(
+    val sendId: String,
+    val memoryId: String,
+    val operationId: String,
+    val sourceConversationId: String,
+    val targetConversationId: String,
+    val sourceGeneration: Long,
+    val contractVersion: Int,
+    val identityDigest: String,
+    val lineageDigest: String,
+    val processSessionId: String,
+    val createdAtMs: Long,
+    val state: String,
+    val dispatchedAtMs: Long?,
+)
+
+/** Durable Room side of the native Forget protocol; COMPLETE rows remain revocation tombstones. */
+@Entity(tableName = "synthetic_memory_item_deletions")
+data class SyntheticMemoryItemDeletionRow(
+    @PrimaryKey val memoryId: String,
+    val sourceConversationId: String,
+    val operationId: String,
+    val requestedAtMs: Long,
+    val state: String,
+    val completedAtMs: Long?,
+)
+
+enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
+
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
+internal const val SYNTHETIC_MEMORY_EXTRACTION_CONTRACT_VERSION = 1
+internal fun historyMessageBodyAad(messageId: String): String = "message:$messageId:body"
+
+internal fun syntheticDeletionOperationId(
+    conversationId: String,
+    sourceGeneration: Long,
+    tombstoneGeneration: Long,
+): String {
+    val id = conversationId.toByteArray(Charsets.UTF_8)
+    require(id.isNotEmpty() && id.size <= 128)
+    require(conversationId.all { (it in 'a'..'z') || (it in 'A'..'Z') || (it in '0'..'9') || it == '-' || it == '_' })
+    require(sourceGeneration >= 0 && tombstoneGeneration > sourceGeneration)
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update("serea.core.p7.dev.deletion-receipt.v1\u0000".toByteArray(Charsets.UTF_8))
+    digest.update(ByteBuffer.allocate(Long.SIZE_BYTES).order(ByteOrder.BIG_ENDIAN).putLong(id.size.toLong()).array())
+    digest.update(id)
+    digest.update(ByteBuffer.allocate(Long.SIZE_BYTES).order(ByteOrder.BIG_ENDIAN).putLong(sourceGeneration).array())
+    digest.update(ByteBuffer.allocate(Long.SIZE_BYTES).order(ByteOrder.BIG_ENDIAN).putLong(tombstoneGeneration).array())
+    return "core-p7-dev-delete-" + digest.digest().joinToString("") {
+        (it.toInt() and 0xff).toString(16).padStart(2, '0')
+    }
+}
 
 @Dao
 interface HistoryDao {
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
+    @Query("SELECT * FROM messages WHERE id = :id") suspend fun message(id: String): MessageRow?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putConversation(row: ConversationRow)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putSyntheticMemoryGeneration(row: SyntheticMemoryGenerationRow)
+    @Query("SELECT generation FROM synthetic_memory_generations WHERE conversationId = :conversationId")
+    suspend fun syntheticMemoryGeneration(conversationId: String): Long?
+    @Transaction
+    suspend fun advanceSyntheticMemoryGeneration(conversationId: String): Long {
+        val current = syntheticMemoryGeneration(conversationId) ?: 0L
+        check(current < Long.MAX_VALUE) { "Synthetic Memory generation exhausted" }
+        val next = current + 1L
+        putSyntheticMemoryGeneration(SyntheticMemoryGenerationRow(conversationId, next))
+        return next
+    }
+    @Transaction
+    suspend fun createConversation(row: ConversationRow) {
+        if (row.id.startsWith("synthetic-chat-")) {
+            check(!syntheticDeletionExists(row.id)) { "Synthetic conversation is deleted" }
+        }
+        putConversation(row)
+    }
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putMessage(row: MessageRow)
     @Query("UPDATE messages SET status = :status WHERE id = :messageId AND conversationId = :conversationId AND status = 'PENDING'")
     suspend fun transitionPendingMessage(messageId: String, conversationId: String, status: String): Int
@@ -136,18 +258,233 @@ interface HistoryDao {
     suspend fun putMessageIfConversationIsActive(row: MessageRow) {
         val conversation = conversation(row.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
-        putMessage(row)
+        val existing = message(row.id)
+        require(existing == null || existing.conversationId == row.conversationId) { "Message belongs to another conversation" }
+        // Upserting Chat content must not erase a pending or compacted synthetic receipt.
+        val preserved = if (existing?.syntheticMemoryAssistantId != null) row.copy(
+            syntheticMemoryAssistantId = existing.syntheticMemoryAssistantId,
+            syntheticMemoryState = existing.syntheticMemoryState,
+            syntheticMemoryAttempts = existing.syntheticMemoryAttempts,
+            syntheticMemoryNextAttemptAtMs = existing.syntheticMemoryNextAttemptAtMs,
+            syntheticMemorySourceGeneration = existing.syntheticMemorySourceGeneration,
+            syntheticMemoryContractVersion = existing.syntheticMemoryContractVersion,
+        ) else row
+        putMessage(preserved)
         putConversation(conversation.copy(updatedAt = maxOf(conversation.updatedAt, row.createdAt)))
     }
     @Transaction
     suspend fun createConversationWithFirstMessage(conversation: ConversationRow, message: MessageRow) {
         require(conversation.id == message.conversationId)
         require(message.role == MessageRole.USER.name && message.status == "PENDING")
+        check(message(message.id)?.syntheticMemoryAssistantId == null) { "Message identity already has a synthetic receipt" }
+        if (conversation.id.startsWith("synthetic-chat-")) {
+            check(!syntheticDeletionExists(conversation.id)) { "Synthetic conversation is deleted" }
+        }
         putConversation(conversation)
         putMessage(message)
     }
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCompletedTurn(row: CompletedTurnOutboxRow)
+    @Query("SELECT COUNT(*) FROM completed_turn_outbox WHERE state IN ('PENDING', 'IN_FLIGHT')")
+    suspend fun activeSyntheticOutboxCount(): Int
+    @Query("UPDATE messages SET syntheticMemoryAssistantId = :assistantId, syntheticMemoryState = 'PENDING', syntheticMemorySourceGeneration = :sourceGeneration, syntheticMemoryContractVersion = :contractVersion WHERE id = :userId AND conversationId = :conversationId AND role = 'USER' AND status = 'COMPLETED' AND syntheticMemoryAssistantId IS NULL")
+    suspend fun markSyntheticMemoryPending(userId: String, conversationId: String, assistantId: String, sourceGeneration: Long, contractVersion: Int): Int
+    @Query("UPDATE messages SET syntheticMemoryState = :state, syntheticMemoryAttempts = :attempts, syntheticMemoryNextAttemptAtMs = :nextAttemptAtMs WHERE id = :userId AND conversationId = :conversationId AND syntheticMemoryAssistantId = :assistantId AND syntheticMemorySourceGeneration = :sourceGeneration AND syntheticMemoryContractVersion = :contractVersion AND syntheticMemoryState = 'PENDING'")
+    suspend fun finishSyntheticMemoryMarker(userId: String, conversationId: String, assistantId: String, sourceGeneration: Long, contractVersion: Int, state: String, attempts: Int, nextAttemptAtMs: Long): Int
+    @Query("UPDATE messages SET syntheticMemoryState = 'REJECTED', syntheticMemoryAttempts = (SELECT attempts FROM completed_turn_outbox WHERE userMessageId = messages.id), syntheticMemoryNextAttemptAtMs = :now WHERE syntheticMemoryState = 'PENDING' AND EXISTS (SELECT 1 FROM completed_turn_outbox o WHERE o.userMessageId = messages.id AND o.conversationId = messages.conversationId AND o.assistantMessageId = messages.syntheticMemoryAssistantId AND o.sourceGeneration = messages.syntheticMemorySourceGeneration AND o.contractVersion = messages.syntheticMemoryContractVersion AND o.attempts >= 5 AND (o.state = 'PENDING' OR (o.state = 'IN_FLIGHT' AND o.leaseUntilMs <= :now)))")
+    suspend fun rejectExhaustedSyntheticMarkers(now: Long)
+    // Only remove duplicate terminal rows when the message retains every outbox field.
+    // Rows with missing/mismatched evidence are deliberately kept, not repaired or discarded.
+    @Query("SELECT COUNT(*) FROM completed_turn_outbox o JOIN messages m ON m.id = o.userMessageId WHERE o.state IN ('COMPLETED', 'REJECTED') AND o.conversationId = m.conversationId AND o.assistantMessageId = m.syntheticMemoryAssistantId AND o.sourceGeneration = m.syntheticMemorySourceGeneration AND o.contractVersion = m.syntheticMemoryContractVersion AND o.state = m.syntheticMemoryState AND o.attempts = m.syntheticMemoryAttempts AND o.nextAttemptAtMs = m.syntheticMemoryNextAttemptAtMs AND o.leaseToken IS NULL AND o.leaseUntilMs IS NULL")
+    suspend fun recoverableSyntheticTerminalOutboxCount(): Int
+    @Query("DELETE FROM completed_turn_outbox WHERE userMessageId IN (SELECT o.userMessageId FROM completed_turn_outbox o JOIN messages m ON m.id = o.userMessageId WHERE o.state IN ('COMPLETED', 'REJECTED') AND o.conversationId = m.conversationId AND o.assistantMessageId = m.syntheticMemoryAssistantId AND o.sourceGeneration = m.syntheticMemorySourceGeneration AND o.contractVersion = m.syntheticMemoryContractVersion AND o.state = m.syntheticMemoryState AND o.attempts = m.syntheticMemoryAttempts AND o.nextAttemptAtMs = m.syntheticMemoryNextAttemptAtMs AND o.leaseToken IS NULL AND o.leaseUntilMs IS NULL ORDER BY o.nextAttemptAtMs DESC, o.userMessageId DESC LIMIT -1 OFFSET 64)")
+    suspend fun compactRecoverableSyntheticTerminals(): Int
+    @Query("SELECT m.id AS userMessageId, m.conversationId AS conversationId, m.syntheticMemoryAssistantId AS assistantMessageId, COALESCE(m.syntheticMemorySourceGeneration, 0) AS sourceGeneration, COALESCE(m.syntheticMemoryContractVersion, 0) AS contractVersion, 'PENDING' AS state, 0 AS attempts, 0 AS nextAttemptAtMs, NULL AS leaseToken, NULL AS leaseUntilMs FROM messages m JOIN conversations c ON c.id = m.conversationId WHERE m.role = 'USER' AND m.status = 'COMPLETED' AND m.syntheticMemoryState = 'PENDING' AND m.syntheticMemoryAssistantId IS NOT NULL AND c.deletedAt IS NULL AND NOT EXISTS (SELECT 1 FROM completed_turn_outbox o WHERE o.userMessageId = m.id) ORDER BY m.createdAt, m.id LIMIT :limit")
+    suspend fun deferredSyntheticCompletions(limit: Int): List<CompletedTurnOutboxRow>
     @Transaction
-    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow) {
+    suspend fun refillSyntheticOutbox(): Int {
+        val slots = (64 - activeSyntheticOutboxCount()).coerceAtLeast(0)
+        if (slots == 0) return 0
+        val deferred = deferredSyntheticCompletions(slots)
+        deferred.forEach { insertCompletedTurn(it) }
+        return deferred.size
+    }
+    @Query("SELECT * FROM completed_turn_outbox WHERE state = 'PENDING' ORDER BY userMessageId LIMIT 64")
+    suspend fun pendingCompletedTurns(): List<CompletedTurnOutboxRow>
+    @Query("UPDATE completed_turn_outbox SET state = 'REJECTED', nextAttemptAtMs = :now, leaseToken = NULL, leaseUntilMs = NULL WHERE attempts >= 5 AND (state = 'PENDING' OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
+    suspend fun rejectExhaustedCompletedTurns(now: Long)
+    @Query("SELECT * FROM completed_turn_outbox WHERE attempts < 5 AND ((state = 'PENDING' AND nextAttemptAtMs <= :now) OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now)) ORDER BY userMessageId LIMIT 1")
+    suspend fun nextClaimableCompletedTurn(now: Long): CompletedTurnOutboxRow?
+    @Query("UPDATE completed_turn_outbox SET state = 'IN_FLIGHT', leaseToken = :token, leaseUntilMs = :until, attempts = attempts + 1 WHERE userMessageId = :id AND sourceGeneration = :sourceGeneration AND contractVersion = :contractVersion AND ((state = 'PENDING' AND nextAttemptAtMs <= :now) OR (state = 'IN_FLIGHT' AND leaseUntilMs <= :now))")
+    suspend fun claimCompletedTurnRow(id: String, token: String, now: Long, until: Long, sourceGeneration: Long, contractVersion: Int): Int
+    @Transaction
+    suspend fun claimCompletedTurn(token: String, now: Long, until: Long): CompletedTurnOutboxRow? {
+        require(token.isNotBlank() && until > now)
+        rejectExhaustedSyntheticMarkers(now)
+        rejectExhaustedCompletedTurns(now)
+        compactRecoverableSyntheticTerminals()
+        refillSyntheticOutbox()
+        val next = nextClaimableCompletedTurn(now) ?: return null
+        if (claimCompletedTurnRow(
+                next.userMessageId,
+                token,
+                now,
+                until,
+                next.sourceGeneration,
+                next.contractVersion,
+            ) != 1) return null
+        return next.copy(state = "IN_FLIGHT", attempts = next.attempts + 1, leaseToken = token, leaseUntilMs = until)
+    }
+    @Query("SELECT * FROM completed_turn_outbox WHERE userMessageId = :id")
+    suspend fun completedTurn(id: String): CompletedTurnOutboxRow?
+    @Query("UPDATE completed_turn_outbox SET state = :state, nextAttemptAtMs = :nextAttemptAtMs, leaseToken = NULL, leaseUntilMs = NULL WHERE userMessageId = :id AND sourceGeneration = :sourceGeneration AND contractVersion = :contractVersion AND state = 'IN_FLIGHT' AND leaseToken = :token AND attempts = :attempt AND leaseUntilMs > :now")
+    suspend fun finishCompletedTurnRow(id: String, token: String, attempt: Int, now: Long, state: String, nextAttemptAtMs: Long, sourceGeneration: Long, contractVersion: Int): Int
+    @Transaction
+    suspend fun finishCompletedTurn(id: String, token: String, attempt: Int, now: Long, outcome: CompletedTurnOutcome): Boolean {
+        val row = completedTurn(id) ?: return false
+        val retry = outcome == CompletedTurnOutcome.RETRY && row.attempts < 5
+        val state = when {
+            retry -> "PENDING"
+            outcome == CompletedTurnOutcome.SUCCESS -> "COMPLETED"
+            else -> "REJECTED"
+        }
+        val delay = if (retry) 1_000L shl (row.attempts - 1).coerceIn(0, 4) else 0L
+        val next = if (now > Long.MAX_VALUE - delay) Long.MAX_VALUE else now + delay
+        val updated = finishCompletedTurnRow(
+            id,
+            token,
+            attempt,
+            now,
+            state,
+            next,
+            row.sourceGeneration,
+            row.contractVersion,
+        ) == 1
+        if (updated && state != "PENDING") {
+            finishSyntheticMemoryMarker(
+                id,
+                row.conversationId,
+                row.assistantMessageId,
+                row.sourceGeneration,
+                row.contractVersion,
+                state,
+                row.attempts,
+                next,
+            )
+            compactRecoverableSyntheticTerminals()
+        }
+        return updated
+    }
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMemoryContextDispatchAuthorization(row: MemoryContextDispatchAuthorizationRow): Long
+    @Query("SELECT * FROM memory_context_dispatch_authorizations WHERE sendId = :sendId AND memoryId = :memoryId")
+    suspend fun memoryContextDispatchAuthorization(sendId: String, memoryId: String): MemoryContextDispatchAuthorizationRow?
+    @Query("UPDATE memory_context_dispatch_authorizations SET state = 'ABANDONED' WHERE state = 'AUTHORIZED' AND processSessionId != :currentSessionId")
+    suspend fun abandonPriorSessionMemoryDispatchAuthorizations(currentSessionId: String): Int
+    @Query("DELETE FROM memory_context_dispatch_authorizations WHERE state IN ('DISPATCHED', 'ABANDONED') AND (createdAtMs < :cutoffMs OR sendId NOT IN (SELECT sendId FROM memory_context_dispatch_authorizations WHERE state IN ('DISPATCHED', 'ABANDONED') ORDER BY createdAtMs DESC LIMIT 128))")
+    suspend fun compactTerminalMemoryDispatchAuthorizations(cutoffMs: Long): Int
+    @Query("SELECT COUNT(*) FROM memory_context_dispatch_authorizations WHERE state = 'AUTHORIZED' AND processSessionId = :currentSessionId")
+    suspend fun activeMemoryDispatchAuthorizationCount(currentSessionId: String): Int
+    @Query("UPDATE memory_context_dispatch_authorizations SET state = 'DISPATCHED', dispatchedAtMs = :atMs WHERE sendId = :sendId AND memoryId = :memoryId AND operationId = :operationId AND processSessionId = :sessionId AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest AND state = 'AUTHORIZED'")
+    suspend fun consumeMemoryContextDispatchAuthorization(
+        sendId: String, memoryId: String, operationId: String, sessionId: String,
+        identityDigest: String, lineageDigest: String, atMs: Long,
+    ): Int
+    @Query("UPDATE memory_context_dispatch_authorizations SET state = 'ABANDONED' WHERE sendId = :sendId AND memoryId = :memoryId AND processSessionId = :sessionId AND state = 'AUTHORIZED'")
+    suspend fun cancelMemoryContextDispatchAuthorization(sendId: String, memoryId: String, sessionId: String): Int
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyntheticMemoryItemDeletion(row: SyntheticMemoryItemDeletionRow): Long
+    @Query("SELECT * FROM synthetic_memory_item_deletions WHERE memoryId = :memoryId")
+    suspend fun syntheticMemoryItemDeletion(memoryId: String): SyntheticMemoryItemDeletionRow?
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_item_deletions WHERE memoryId = :memoryId)")
+    suspend fun syntheticMemoryItemDeletionExists(memoryId: String): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_item_deletions WHERE state != 'COMPLETE')")
+    suspend fun hasUnresolvedSyntheticMemoryItemDeletion(): Boolean
+    @Query("SELECT * FROM synthetic_memory_item_deletions WHERE state = 'PENDING' ORDER BY requestedAtMs, memoryId LIMIT 64")
+    suspend fun pendingSyntheticMemoryItemDeletions(): List<SyntheticMemoryItemDeletionRow>
+    @Query("UPDATE synthetic_memory_item_deletions SET state = 'COMPLETE', completedAtMs = :completedAtMs WHERE memoryId = :memoryId AND operationId = :operationId AND state = 'PENDING'")
+    suspend fun completeSyntheticMemoryItemDeletionRow(memoryId: String, operationId: String, completedAtMs: Long): Int
+    @Transaction
+    suspend fun beginSyntheticMemoryItemDeletion(row: SyntheticMemoryItemDeletionRow): SyntheticMemoryItemDeletionRow {
+        require(row.memoryId.matches(Regex("mem-[0-9a-f]{64}")))
+        require(row.sourceConversationId.startsWith("synthetic-chat-") && row.operationId.matches(Regex("core-p7-dev-[0-9a-f]{64}")))
+        val prior = syntheticMemoryItemDeletion(row.memoryId)
+        if (prior != null) {
+            check(prior.sourceConversationId == row.sourceConversationId && prior.operationId == row.operationId) {
+                "Synthetic Memory item deletion identity conflict"
+            }
+            return prior
+        }
+        check(insertSyntheticMemoryItemDeletion(row) >= 0L) { "Synthetic Memory item deletion insert failed" }
+        return checkNotNull(syntheticMemoryItemDeletion(row.memoryId))
+    }
+    @Transaction
+    suspend fun completeSyntheticMemoryItemDeletion(memoryId: String, operationId: String, completedAtMs: Long): Boolean {
+        if (completeSyntheticMemoryItemDeletionRow(memoryId, operationId, completedAtMs) == 1) return true
+        val prior = syntheticMemoryItemDeletion(memoryId)
+        return prior?.state == "COMPLETE" && prior.operationId == operationId
+    }
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyntheticDeletion(row: SyntheticMemoryDeletionRow): Long
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_deletions WHERE conversationId = :conversationId)")
+    suspend fun syntheticDeletionExists(conversationId: String): Boolean
+    @Query("SELECT * FROM synthetic_memory_deletions WHERE conversationId = :conversationId")
+    suspend fun syntheticDeletion(conversationId: String): SyntheticMemoryDeletionRow?
+    @Query("UPDATE synthetic_memory_deletions SET operationId = :operationId WHERE conversationId = :conversationId AND operationId IS NULL")
+    suspend fun setSyntheticDeletionOperationId(conversationId: String, operationId: String): Int
+    @Query("SELECT * FROM synthetic_memory_deletions WHERE state = 'PENDING' ORDER BY requestedAt, conversationId LIMIT 64")
+    suspend fun pendingSyntheticDeletions(): List<SyntheticMemoryDeletionRow>
+    @Query("SELECT EXISTS(SELECT 1 FROM synthetic_memory_deletions WHERE state != 'COMPLETE')")
+    suspend fun hasUnresolvedSyntheticDeletion(): Boolean
+    @Query("UPDATE synthetic_memory_deletions SET state = 'COMPLETE' WHERE conversationId = :conversationId AND operationId = :operationId AND state = 'PENDING'")
+    suspend fun completeSyntheticDeletionRow(conversationId: String, operationId: String): Int
+    @Transaction
+    suspend fun completeSyntheticDeletion(conversationId: String, operationId: String): Boolean {
+        if (completeSyntheticDeletionRow(conversationId, operationId) == 1) return true
+        val row = syntheticDeletion(conversationId)
+        return row?.state == "COMPLETE" && row.operationId == operationId
+    }
+    @Transaction
+    suspend fun prepareSyntheticDeletion(conversationId: String): SyntheticMemoryDeletionRow? {
+        var row = syntheticDeletion(conversationId) ?: return null
+        val expected = syntheticDeletionOperationId(conversationId, row.sourceGeneration, row.tombstoneGeneration)
+        if (row.operationId == null) {
+            setSyntheticDeletionOperationId(conversationId, expected)
+            row = syntheticDeletion(conversationId) ?: return null
+        }
+        check(row.operationId == expected) { "Synthetic deletion identity mismatch" }
+        return row
+    }
+    @Transaction
+    suspend fun beginSyntheticDeletion(conversationId: String, at: Long) {
+        require(conversationId.startsWith("synthetic-chat-") && conversationId.length <= 96 && conversationId.all { (it in 'a'..'z') || (it in 'A'..'Z') || (it in '0'..'9') || it == '-' })
+        val prior = syntheticDeletion(conversationId)
+        if (prior == null) {
+            val sourceGeneration = syntheticMemoryGeneration(conversationId) ?: 0L
+            val tombstoneGeneration = advanceSyntheticMemoryGeneration(conversationId)
+            val operationId = syntheticDeletionOperationId(conversationId, sourceGeneration, tombstoneGeneration)
+            check(insertSyntheticDeletion(
+                SyntheticMemoryDeletionRow(
+                    conversationId = conversationId,
+                    requestedAt = at,
+                    sourceGeneration = sourceGeneration,
+                    tombstoneGeneration = tombstoneGeneration,
+                    operationId = operationId,
+                ),
+            ) >= 0)
+        } else {
+            val expected = syntheticDeletionOperationId(conversationId, prior.sourceGeneration, prior.tombstoneGeneration)
+            check(prior.operationId == null || prior.operationId == expected) { "Synthetic deletion identity mismatch" }
+            if (prior.operationId == null) setSyntheticDeletionOperationId(conversationId, expected)
+        }
+        deleteConversationAndMessages(conversationId, at)
+    }
+    @Query("DELETE FROM completed_turn_outbox WHERE conversationId = :conversationId")
+    suspend fun deleteCompletedTurns(conversationId: String)
+    @Query("DELETE FROM completed_turn_outbox")
+    suspend fun deleteAllCompletedTurns()
+    @Transaction
+    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow, recordCompletion: Boolean = false) {
         val conversation = conversation(assistant.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
         val userMessage = messages(assistant.conversationId).firstOrNull { it.id == userMessageId }
@@ -157,27 +494,59 @@ interface HistoryDao {
         }
         require(assistant.role == MessageRole.ASSISTANT.name && assistant.status == "COMPLETED")
         require(assistant.id != userMessageId)
+        check(message(assistant.id)?.syntheticMemoryAssistantId == null) { "Message identity already has a synthetic receipt" }
         putMessage(assistant)
         check(transitionPendingMessage(userMessageId, assistant.conversationId, "COMPLETED") == 1) {
             "Pending message state changed before completion"
         }
         putConversation(conversation.copy(updatedAt = maxOf(conversation.updatedAt, assistant.createdAt)))
+        if (recordCompletion) {
+            check(assistant.conversationId.startsWith("synthetic-")) { "Synthetic completion requires a synthetic conversation" }
+            check(completedTurn(userMessageId) == null) { "Synthetic completion already exists" }
+            val sourceGeneration = advanceSyntheticMemoryGeneration(assistant.conversationId)
+            check(markSyntheticMemoryPending(
+                userMessageId,
+                assistant.conversationId,
+                assistant.id,
+                sourceGeneration,
+                SYNTHETIC_MEMORY_EXTRACTION_CONTRACT_VERSION,
+            ) == 1) {
+                "Synthetic completion identity unavailable"
+            }
+            refillSyntheticOutbox()
+        }
     }
     @Query("UPDATE conversations SET deletedAt = :at, updatedAt = :at WHERE id = :id") suspend fun deleteConversation(id: String, at: Long)
     @Query("DELETE FROM conversations") suspend fun deleteAllConversations()
     @Query("DELETE FROM messages WHERE conversationId = :id") suspend fun deleteMessages(id: String)
     @Query("DELETE FROM messages") suspend fun deleteAllMessages()
     @Transaction suspend fun deleteConversationAndMessages(id: String, at: Long) {
+        deleteCompletedTurns(id)
         deleteConversation(id, at)
         deleteMessages(id)
     }
     @Transaction suspend fun deleteAllHistory() {
+        deleteAllCompletedTurns()
         deleteAllMessages()
         deleteAllConversations()
     }
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE conversationId = :id AND syntheticMemoryAssistantId IS NOT NULL UNION ALL SELECT 1 FROM completed_turn_outbox WHERE conversationId = :id)")
+    suspend fun hasSyntheticMemoryWork(id: String): Boolean
+    @Transaction suspend fun deleteHistoryWithSyntheticFence(id: String, at: Long, syntheticOptIn: Boolean) {
+        if (id.startsWith("synthetic-chat-") && (syntheticOptIn || hasSyntheticMemoryWork(id))) {
+            beginSyntheticDeletion(id, at)
+        } else {
+            deleteConversationAndMessages(id, at)
+        }
+    }
+    @Transaction suspend fun deleteAllHistoryWithSyntheticFences(at: Long, syntheticOptIn: Boolean) {
+        conversations().filter { it.id.startsWith("synthetic-chat-") }
+            .forEach { if (syntheticOptIn || hasSyntheticMemoryWork(it.id)) beginSyntheticDeletion(it.id, at) }
+        deleteAllHistory()
+    }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 5, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 10, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -186,7 +555,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .build().also { instance = it }
         }
 
@@ -208,6 +577,67 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
                 database.execSQL("CREATE INDEX IF NOT EXISTS index_model_usage_ledger_dayKey_providerId_modelId ON model_usage_ledger(dayKey, providerId, modelId)")
                 database.execSQL("CREATE INDEX IF NOT EXISTS index_model_usage_ledger_monthKey_providerId_modelId ON model_usage_ledger(monthKey, providerId, modelId)")
                 database.execSQL("INSERT INTO model_usage_ledger (requestId, modelId, providerId, createdAt, dayKey, monthKey, estimatedInputTokens, reservedOutputTokens, providerInputTokens, providerOutputTokens, usageStatus, costStatus, estimatedCost, currency, pricingSource, pricingVerifiedAt, inputPricePerMillion, outputPricePerMillion, pricingEffectiveAt, pricingRevision, reservationState, settledAt, uncertainOutcomeReason, modelAttributionStatus) SELECT requestId, 'UNKNOWN', 'UNKNOWN', 0, dayKey, monthKey, CASE WHEN state = 'SETTLED' THEN 0 ELSE inputTokens END, CASE WHEN state = 'SETTLED' THEN 0 ELSE outputTokens END, CASE WHEN state = 'SETTLED' THEN inputTokens ELSE NULL END, CASE WHEN state = 'SETTLED' THEN outputTokens ELSE NULL END, state, 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, state, NULL, CASE WHEN state IN ('OUTCOME_UNKNOWN', 'USAGE_UNKNOWN') THEN 'Migrated pre-ledger uncertain reservation.' ELSE NULL END, 'UNKNOWN' FROM usage_reservations")
+            }
+        }
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryAssistantId TEXT")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryState TEXT")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryAttempts INTEGER")
+                database.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryNextAttemptAtMs INTEGER")
+                database.execSQL("CREATE TABLE IF NOT EXISTS completed_turn_outbox (userMessageId TEXT NOT NULL, conversationId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(userMessageId))")
+                database.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_deletions (conversationId TEXT NOT NULL, requestedAt INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversationId))")
+            }
+        }
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemorySourceGeneration INTEGER")
+                db.execSQL("ALTER TABLE messages ADD COLUMN syntheticMemoryContractVersion INTEGER")
+                db.execSQL("ALTER TABLE completed_turn_outbox ADD COLUMN sourceGeneration INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE completed_turn_outbox ADD COLUMN contractVersion INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_generations (conversationId TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(conversationId))")
+            }
+        }
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE synthetic_memory_deletions ADD COLUMN sourceGeneration INTEGER NOT NULL DEFAULT 0")
+                database.execSQL("ALTER TABLE synthetic_memory_deletions ADD COLUMN tombstoneGeneration INTEGER NOT NULL DEFAULT 0")
+                database.execSQL("ALTER TABLE synthetic_memory_deletions ADD COLUMN operationId TEXT")
+                val conversations = mutableListOf<String>()
+                database.query("SELECT conversationId FROM synthetic_memory_deletions ORDER BY conversationId").use { cursor ->
+                    while (cursor.moveToNext()) conversations += cursor.getString(0)
+                }
+                for (conversationId in conversations) {
+                    val sourceGeneration = database.query(
+                        "SELECT generation FROM synthetic_memory_generations WHERE conversationId = ?",
+                        arrayOf(conversationId),
+                    ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
+                    check(sourceGeneration >= 0 && sourceGeneration < Long.MAX_VALUE) {
+                        "Synthetic Memory generation exhausted during deletion migration"
+                    }
+                    val tombstoneGeneration = sourceGeneration + 1L
+                    val operationId = syntheticDeletionOperationId(conversationId, sourceGeneration, tombstoneGeneration)
+                    database.execSQL(
+                        "INSERT OR REPLACE INTO synthetic_memory_generations (conversationId, generation) VALUES (?, ?)",
+                        arrayOf<Any>(conversationId, tombstoneGeneration),
+                    )
+                    database.execSQL(
+                        "UPDATE synthetic_memory_deletions SET sourceGeneration = ?, tombstoneGeneration = ?, operationId = ? WHERE conversationId = ?",
+                        arrayOf<Any>(sourceGeneration, tombstoneGeneration, operationId, conversationId),
+                    )
+                }
+                database.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_synthetic_memory_deletions_operationId ON synthetic_memory_deletions(operationId)")
+            }
+        }
+        internal val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS memory_context_dispatch_authorizations (sendId TEXT NOT NULL, memoryId TEXT NOT NULL, operationId TEXT NOT NULL, sourceConversationId TEXT NOT NULL, targetConversationId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, contractVersion INTEGER NOT NULL, identityDigest TEXT NOT NULL, lineageDigest TEXT NOT NULL, processSessionId TEXT NOT NULL, createdAtMs INTEGER NOT NULL, state TEXT NOT NULL, dispatchedAtMs INTEGER, PRIMARY KEY(sendId, memoryId))")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_context_dispatch_authorizations_state_createdAtMs ON memory_context_dispatch_authorizations(state, createdAtMs)")
+            }
+        }
+        internal val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_item_deletions (memoryId TEXT NOT NULL, sourceConversationId TEXT NOT NULL, operationId TEXT NOT NULL, requestedAtMs INTEGER NOT NULL, state TEXT NOT NULL, completedAtMs INTEGER, PRIMARY KEY(memoryId))")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {
@@ -239,15 +669,19 @@ internal interface ConversationHistoryPort {
     suspend fun deleteAll()
 }
 
-internal class ConversationRepository(private val dao: HistoryDao, private val cipher: KeystoreAesGcm) : ConversationHistoryPort {
+internal class ConversationRepository(
+    private val dao: HistoryDao,
+    private val cipher: KeystoreAesGcm,
+    private val recordSyntheticCompletions: Boolean = false,
+) : ConversationHistoryPort {
     suspend fun create(id: String, title: String, modelId: String = "demo-local", now: Long = System.currentTimeMillis()) {
-        dao.putConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
+        dao.createConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
     }
     override suspend fun list(): List<StoredConversation> = dao.conversations().map { load(it) }
     override suspend fun get(id: String): StoredConversation? = dao.conversation(id)?.let { load(it) }
     override suspend fun addMessage(message: StoredMessage) {
         dao.putMessageIfConversationIsActive(MessageRow(message.id, message.conversationId, message.role.name,
-            encrypt(message.text, "message:${message.id}:body"), message.classification.name,
+            encrypt(message.text, historyMessageBodyAad(message.id)), message.classification.name,
             message.createdAt, message.status, origin = message.origin.name,
             encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage")))
     }
@@ -256,7 +690,7 @@ internal class ConversationRepository(private val dao: HistoryDao, private val c
         val timestamp = message.createdAt
         dao.createConversationWithFirstMessage(
             ConversationRow(id, encrypt(title, "conversation:$id:title"), timestamp, timestamp, modelId),
-            MessageRow(message.id, id, message.role.name, encrypt(message.text, "message:${message.id}:body"),
+            MessageRow(message.id, id, message.role.name, encrypt(message.text, historyMessageBodyAad(message.id)),
                 message.classification.name, timestamp, message.status, origin = message.origin.name,
                 encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage")),
         )
@@ -265,10 +699,10 @@ internal class ConversationRepository(private val dao: HistoryDao, private val c
         require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
         dao.completePendingTurn(userMessageId, MessageRow(
             assistant.id, assistant.conversationId, assistant.role.name,
-            encrypt(assistant.text, "message:${assistant.id}:body"), assistant.classification.name,
+            encrypt(assistant.text, historyMessageBodyAad(assistant.id)), assistant.classification.name,
             assistant.createdAt, assistant.status, origin = assistant.origin.name,
             encryptedSourceLineage = encrypt(encodeSourceLineage(assistant.sourceLineage), "message:${assistant.id}:lineage"),
-        ))
+        ), recordCompletion = recordSyntheticCompletions)
     }
     override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
         require(status in setOf("COMPLETED", "FAILED", "OUTCOME_UNKNOWN"))
@@ -276,16 +710,18 @@ internal class ConversationRepository(private val dao: HistoryDao, private val c
         return updated == 1 || dao.messageStatus(messageId, conversationId) == status
     }
     override suspend fun delete(id: String, now: Long) {
-        dao.deleteConversationAndMessages(id, now)
+        dao.deleteHistoryWithSyntheticFence(id, now, recordSyntheticCompletions)
     }
-    override suspend fun deleteAll() { dao.deleteAllHistory() }
+    override suspend fun deleteAll() {
+        dao.deleteAllHistoryWithSyntheticFences(System.currentTimeMillis(), recordSyntheticCompletions)
+    }
     private suspend fun load(row: ConversationRow): StoredConversation = StoredConversation(
         row.id, decrypt(row.encryptedTitle, "conversation:${row.id}:title"), row.createdAt, row.updatedAt, row.modelId,
         dao.messages(row.id).map { message ->
             try {
                 val origin = DataOrigin.valueOf(message.origin)
                 StoredMessage(message.id, message.conversationId, MessageRole.valueOf(message.role),
-                    decrypt(message.encryptedBody, "message:${message.id}:body"),
+                    decrypt(message.encryptedBody, historyMessageBodyAad(message.id)),
                     DataClassification.valueOf(message.classification), message.createdAt, message.status,
                     origin, decryptSourceLineage(message))
             } catch (error: Exception) {

@@ -174,6 +174,7 @@ set_phase 'wait for Android Package Manager'
 wait_for_package_manager
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$repo_root/tools/gradle_maven429_retry.sh"
 android_dir="$repo_root/android"
 test_root=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/serea-personal-beta.XXXXXX")
 results="$android_dir/app/build/outputs/androidTest-results/personal-beta-identity.txt"
@@ -362,7 +363,7 @@ build_beta() {
   local version="$1" harness="$2" output="$3"
   local args=(--no-daemon --no-build-cache --no-configuration-cache --rerun-tasks :app:assembleBeta "-PsereaBetaVersionCode=$version")
   if [[ "$harness" == true ]]; then args+=("-PsereaPersonalBetaValidationHarness=true"); fi
-  (cd "$android_dir" && ./gradlew "${args[@]}")
+  run_gradle_with_maven429_retry 3 10 "$android_dir" ./gradlew "${args[@]}"
   # Beta packaging is intentionally unsigned so the isolated signing CLI owns all
   # release signing. This disposable harness signs the Gradle output locally with
   # its own throwaway PKCS12 identity so the emulator can verify certificate-change

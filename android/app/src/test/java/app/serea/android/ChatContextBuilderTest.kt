@@ -21,6 +21,41 @@ class ChatContextBuilderTest {
         lineage: Set<DataOrigin> = setOf(origin),
     ) = ChatMessage(id, role, text, now, classification, status, origin, conversation, lineage)
 
+    private fun verifiedMemoryContext(
+        targetConversation: String,
+        sourceConversation: String = "source-conversation-a",
+        text: String = "Saved synthetic preference",
+    ): ContextMessage {
+        val sourceMessageId = "memory-source-message"
+        val proof = MemoryContextProvenance(
+            ownerId = "own_${"0".repeat(31)}1",
+            operationId = "core-p7-dev-${"a".repeat(64)}",
+            identityDigest = "b".repeat(64),
+            lineageDigest = "c".repeat(64),
+            sourceConversationId = sourceConversation,
+            targetConversationId = targetConversation,
+            sourceMessageIds = listOf(sourceMessageId),
+            sourceGeneration = 1L,
+            contractVersion = 1,
+            sourceClassification = DataClassification.PUBLIC,
+            sourceOrigin = DataOrigin.USER_AUTHORED,
+            expiresAtMillis = Long.MAX_VALUE,
+            contentSha256 = sha256Utf8(text),
+        )
+        return ContextMessage(
+            role = MessageRole.SYSTEM,
+            text = text,
+            classification = DataClassification.PUBLIC,
+            sourceMessageId = sourceMessageId,
+            origin = DataOrigin.MEMORY,
+            conversationId = sourceConversation,
+            sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
+            memoryId = "mem-${"d".repeat(64)}",
+            sourceConversationId = sourceConversation,
+            memoryProvenance = proof,
+        )
+    }
+
     private fun model(context: Knowledge<Int>) = ModelDescriptor(
         id = "synthetic/model-v1",
         providerId = "synthetic",
@@ -57,6 +92,38 @@ class ChatContextBuilderTest {
         assertEquals(DataOrigin.MODEL_OUTPUT, built.last().origin)
         assertEquals(setOf(DataOrigin.MODEL_OUTPUT, DataOrigin.USER_AUTHORED), built.last().sourceLineage)
         assertEquals("conversation-a", built.last().conversationId)
+    }
+
+    @Test fun verifiedMemoryMayCrossConversationButKeepsItsSourceProvenance() {
+        val history = listOf(message("history", "prior user turn"))
+        val memory = verifiedMemoryContext(targetConversation = "conversation-a")
+        val unverified = memory.copy(memoryProvenance = null)
+        val wrongTarget = verifiedMemoryContext(targetConversation = "another-conversation")
+
+        val built = ChatContextBuilder.build(
+            history,
+            currentInput = "follow-up",
+            expectedConversationId = "conversation-a",
+            additionalContext = listOf(unverified, wrongTarget, memory),
+        )
+
+        assertEquals(listOf(memory, history.single().let {
+            ContextMessage(it.role, it.text, it.classification, it.id, it.origin, it.status, it.conversationId, it.sourceLineage)
+        }), built)
+        assertEquals("source-conversation-a", built.first().conversationId)
+        assertEquals("conversation-a", built.first().memoryProvenance?.targetConversationId)
+        assertEquals(DataOrigin.MEMORY, built.first().origin)
+    }
+
+    @Test fun memoryContextIsNeverClippedIntoAFalseProvenanceClaim() {
+        val memory = verifiedMemoryContext(targetConversation = "conversation-a", text = "remembered preference")
+        val currentInput = "x".repeat(ChatContextBuilder.MAX_CONTEXT_CHARS - 4)
+
+        val built = ChatContextBuilder.build(
+            emptyList(), currentInput, "conversation-a", additionalContext = listOf(memory),
+        )
+
+        assertTrue(built.isEmpty())
     }
 
     @Test fun legacyAndUnknownModelLimitsKeepTheFixedContextBudget() {

@@ -16,6 +16,19 @@ const SYNTHETIC_LINEAGE_MAX_BYTES: usize = 1024;
 // Provisional test-only expiry; never a production lease guarantee.
 const TEST_EXTRACTION_LEASE_TTL_MS: i64 = 60_000;
 
+type ExtractionAdmissionRow = (
+    Vec<u8>,
+    i64,
+    i64,
+    String,
+    i64,
+    i64,
+    i64,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConversationState {
     Complete,
@@ -148,7 +161,21 @@ pub(super) struct SaveSummary {
     pub already_present: usize,
 }
 
-type PriorAdmissionRow = (Vec<u8>, i64, String, i64, Option<Vec<u8>>, i64, i64, i64);
+type PriorAdmissionRow = (
+    Vec<u8>,
+    i64,
+    String,
+    i64,
+    Option<Vec<u8>>,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+);
 
 /// The extractor receives only this validated, owner-bound subset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,12 +271,69 @@ pub(super) fn extract_and_save(
     extractor: &impl MemoryExtractor,
     clock: &dyn Clock,
 ) -> Result<SaveSummary, ExtractionError> {
+    extract_and_save_with_source_identity(
+        memory, store, input, request_id, 0, 0, [0; 32], [0; 32], extractor, clock,
+    )
+}
+
+// Keep each source-identity component explicit so the test-only boundary exercises its fences.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_and_save_for_completed_turn(
+    memory: &P7ExperimentalMemory,
+    store: &Store,
+    input: &CompletedConversation,
+    request_id: &ExtractionRequestId,
+    source_generation: u64,
+    contract_version: u32,
+    identity_digest: [u8; 32],
+    lineage_digest: [u8; 32],
+    extractor: &impl MemoryExtractor,
+    clock: &dyn Clock,
+) -> Result<SaveSummary, ExtractionError> {
+    if source_generation == 0 || contract_version == 0 {
+        return Err(ExtractionError::InvalidRequestId);
+    }
+    let source_generation =
+        i64::try_from(source_generation).map_err(|_| ExtractionError::InvalidRequestId)?;
+    extract_and_save_with_source_identity(
+        memory,
+        store,
+        input,
+        request_id,
+        source_generation,
+        i64::from(contract_version),
+        identity_digest,
+        lineage_digest,
+        extractor,
+        clock,
+    )
+}
+
+// Keep each source-identity component explicit so the test-only boundary exercises its fences.
+#[allow(clippy::too_many_arguments)]
+fn extract_and_save_with_source_identity(
+    memory: &P7ExperimentalMemory,
+    store: &Store,
+    input: &CompletedConversation,
+    request_id: &ExtractionRequestId,
+    source_generation: i64,
+    contract_version: i64,
+    identity_digest: [u8; 32],
+    lineage_digest: [u8; 32],
+    extractor: &impl MemoryExtractor,
+    clock: &dyn Clock,
+) -> Result<SaveSummary, ExtractionError> {
     let validated = validate_conversation(memory, input)?;
     let admission_time = clock.now_ms().map_err(|_| ExtractionError::StorageFailed)?;
-    let admission = ExtractionAdmission::begin(
+    let admission = ExtractionAdmission::begin_for_source_identity(
         memory,
         store,
         request_id,
+        &validated.conversation_id,
+        source_generation,
+        contract_version,
+        identity_digest,
+        lineage_digest,
         conversation_digest(&validated),
         admission_time,
     )?;
@@ -290,10 +374,15 @@ pub(super) fn extract_and_save(
 /// the accepted 20/day and one concurrent/Owner limits come from Gate C.
 struct ExtractionAdmission {
     owner_id: String,
+    conversation_id: String,
     request_id: String,
     lease_id: i64,
     input_digest: [u8; 32],
     generation: i64,
+    source_generation: i64,
+    contract_version: i64,
+    identity_digest: [u8; 32],
+    lineage_digest: [u8; 32],
     committed: Option<(SaveSummary, Vec<u8>)>,
 }
 
@@ -311,6 +400,59 @@ impl ExtractionAdmission {
         input_digest: [u8; 32],
         now: EpochMillis,
     ) -> Result<Self, ExtractionError> {
+        Self::begin_for_source_identity(
+            memory,
+            store,
+            request_id,
+            "",
+            0,
+            0,
+            [0; 32],
+            [0; 32],
+            input_digest,
+            now,
+        )
+    }
+
+    fn begin_for_conversation(
+        memory: &P7ExperimentalMemory,
+        store: &Store,
+        request_id: &ExtractionRequestId,
+        conversation_id: &str,
+        input_digest: [u8; 32],
+        now: EpochMillis,
+    ) -> Result<Self, ExtractionError> {
+        Self::begin_for_source_identity(
+            memory,
+            store,
+            request_id,
+            conversation_id,
+            0,
+            0,
+            [0; 32],
+            [0; 32],
+            input_digest,
+            now,
+        )
+    }
+
+    // Keep each source-identity component explicit so the test-only admission fence is auditable.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_for_source_identity(
+        memory: &P7ExperimentalMemory,
+        store: &Store,
+        request_id: &ExtractionRequestId,
+        conversation_id: &str,
+        source_generation: i64,
+        contract_version: i64,
+        identity_digest: [u8; 32],
+        lineage_digest: [u8; 32],
+        input_digest: [u8; 32],
+        now: EpochMillis,
+    ) -> Result<Self, ExtractionError> {
+        if source_generation < 0 || contract_version < 0 {
+            return Err(ExtractionError::InvalidRequestId);
+        }
         let now_ms = now.get();
         let day = now_ms.div_euclid(86_400_000);
         let decision = store.transact(|tx| {
@@ -320,6 +462,9 @@ impl ExtractionAdmission {
                 "SELECT generation FROM p7_ledger_state WHERE owner_id=?1 AND read_state='READY' AND pending_operation_id IS NULL",
                 [&memory.owner_id], |row| row.get(0),
             )?;
+            if conversation_is_deleted(tx, &memory.owner_id, conversation_id)? {
+                return Ok(AdmissionDecision::Refused(ExtractionError::StaleGeneration));
+            }
             tx.inner.execute(
                 "INSERT OR IGNORE INTO p7_extraction_clock(owner_id,last_observed_ms) VALUES(?1,?2)",
                 rusqlite::params![memory.owner_id, now_ms],
@@ -337,12 +482,18 @@ impl ExtractionAdmission {
             )?;
 
             let prior: Option<PriorAdmissionRow> = tx.inner.query_row(
-                "SELECT input_digest,captured_generation,state,expires_at_ms,candidate_digest,inserted_count,existing_count,lease_id FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2",
+                "SELECT input_digest,captured_generation,state,expires_at_ms,candidate_digest,inserted_count,existing_count,lease_id,source_generation,contract_version,source_conversation_id,identity_digest,lineage_digest FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2",
                 rusqlite::params![memory.owner_id, request_id.0],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?)),
             ).optional()?;
-            if let Some((prior_digest, prior_generation, state, expires, candidate_digest, inserted, existing, prior_lease_id)) = prior {
-                if prior_digest.as_slice() != input_digest {
+            if let Some((prior_digest, prior_generation, state, expires, candidate_digest, inserted, existing, prior_lease_id, prior_source_generation, prior_contract_version, prior_conversation_id, prior_identity_digest, prior_lineage_digest)) = prior {
+                if prior_digest.as_slice() != input_digest
+                    || prior_source_generation != source_generation
+                    || prior_contract_version != contract_version
+                    || prior_conversation_id != conversation_id
+                    || prior_identity_digest.as_slice() != identity_digest
+                    || prior_lineage_digest.as_slice() != lineage_digest
+                {
                     return Ok(AdmissionDecision::Refused(ExtractionError::RequestConflict));
                 }
                 if prior_generation != generation || state == "FENCED" {
@@ -356,8 +507,9 @@ impl ExtractionAdmission {
                         return Ok(AdmissionDecision::Refused(ExtractionError::StorageFailed));
                     };
                     let lease = ExtractionAdmission {
-                        owner_id: memory.owner_id.clone(), request_id: request_id.0.clone(), lease_id: prior_lease_id, input_digest,
-                        generation, committed: Some((SaveSummary { inserted: inserted as usize, already_present: existing as usize }, candidate_digest)),
+                        owner_id: memory.owner_id.clone(), conversation_id: conversation_id.to_owned(), request_id: request_id.0.clone(), lease_id: prior_lease_id, input_digest,
+                        generation, source_generation, contract_version, identity_digest, lineage_digest,
+                        committed: Some((SaveSummary { inserted: inserted as usize, already_present: existing as usize }, candidate_digest)),
                     };
                     return Ok(AdmissionDecision::Replay(lease));
                 }
@@ -398,13 +550,13 @@ impl ExtractionAdmission {
                 rusqlite::params![memory.owner_id, next_lease_id],
             )?;
             let changed = tx.inner.execute(
-                "INSERT INTO p7_extraction_admissions(owner_id,request_id,input_digest,captured_generation,admitted_at_ms,expires_at_ms,utc_day,state,lease_id) VALUES(?1,?2,?3,?4,?5,?6,?7,'ACTIVE',?8) ON CONFLICT(owner_id,request_id) DO UPDATE SET admitted_at_ms=excluded.admitted_at_ms,expires_at_ms=excluded.expires_at_ms,utc_day=excluded.utc_day,state='ACTIVE',candidate_digest=NULL,inserted_count=0,existing_count=0,lease_id=excluded.lease_id WHERE input_digest=excluded.input_digest AND captured_generation=excluded.captured_generation AND state IN ('EXPIRED','FAILED')",
-                rusqlite::params![memory.owner_id, request_id.0, input_digest.as_slice(), generation, now_ms, expires, day, lease_id],
+                "INSERT INTO p7_extraction_admissions(owner_id,request_id,input_digest,captured_generation,admitted_at_ms,expires_at_ms,utc_day,state,lease_id,source_generation,contract_version,source_conversation_id,identity_digest,lineage_digest) VALUES(?1,?2,?3,?4,?5,?6,?7,'ACTIVE',?8,?9,?10,?11,?12,?13) ON CONFLICT(owner_id,request_id) DO UPDATE SET admitted_at_ms=excluded.admitted_at_ms,expires_at_ms=excluded.expires_at_ms,utc_day=excluded.utc_day,state='ACTIVE',candidate_digest=NULL,inserted_count=0,existing_count=0,lease_id=excluded.lease_id WHERE input_digest=excluded.input_digest AND captured_generation=excluded.captured_generation AND source_generation=excluded.source_generation AND contract_version=excluded.contract_version AND source_conversation_id=excluded.source_conversation_id AND identity_digest=excluded.identity_digest AND lineage_digest=excluded.lineage_digest AND state IN ('EXPIRED','FAILED')",
+                rusqlite::params![memory.owner_id, request_id.0, input_digest.as_slice(), generation, now_ms, expires, day, lease_id, source_generation, contract_version, conversation_id, identity_digest.as_slice(), lineage_digest.as_slice()],
             )?;
             if changed != 1 { return Ok(AdmissionDecision::Refused(ExtractionError::RequestConflict)); }
             tx.inner.execute("UPDATE p7_resource_accounting SET extraction_starts_today=?2,utc_day=?3 WHERE owner_id=?1", rusqlite::params![memory.owner_id, starts_today + 1, day.to_string()])?;
             update_active_count(tx, &memory.owner_id)?;
-            Ok(AdmissionDecision::Admitted(ExtractionAdmission { owner_id: memory.owner_id.clone(), request_id: request_id.0.clone(), lease_id, input_digest, generation, committed: None }))
+            Ok(AdmissionDecision::Admitted(ExtractionAdmission { owner_id: memory.owner_id.clone(), conversation_id: conversation_id.to_owned(), request_id: request_id.0.clone(), lease_id, input_digest, generation, source_generation, contract_version, identity_digest, lineage_digest, committed: None }))
         }).map_err(map_storage_error)?;
         match decision {
             AdmissionDecision::Admitted(lease) | AdmissionDecision::Replay(lease) => Ok(lease),
@@ -436,6 +588,9 @@ impl ExtractionAdmission {
         }
         let result = store.transact(|tx| {
             super::ensure_ready(tx, &self.owner_id)?;
+            if conversation_is_deleted(tx, &self.owner_id, &self.conversation_id)? {
+                return Ok(Err(ExtractionError::StaleGeneration));
+            }
             // Sample after BEGIN IMMEDIATE has acquired the writer transaction,
             // so time spent waiting for another writer cannot stale this check.
             let now = match clock.now_ms() {
@@ -455,12 +610,24 @@ impl ExtractionAdmission {
                 rusqlite::params![self.owner_id, now_ms],
             )?;
             let generation: i64 = tx.inner.query_row("SELECT generation FROM p7_ledger_state WHERE owner_id=?1 AND read_state='READY' AND pending_operation_id IS NULL", [&self.owner_id], |row| row.get(0))?;
-            let operation: Option<(Vec<u8>, i64, i64, String, i64)> = tx.inner.query_row("SELECT input_digest,captured_generation,expires_at_ms,state,lease_id FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2", rusqlite::params![self.owner_id,self.request_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?;
-            let (input_digest, captured, expires, state, lease_id) = match operation {
+            let operation: Option<ExtractionAdmissionRow> = tx.inner.query_row("SELECT input_digest,captured_generation,expires_at_ms,state,lease_id,source_generation,contract_version,source_conversation_id,identity_digest,lineage_digest FROM p7_extraction_admissions WHERE owner_id=?1 AND request_id=?2", rusqlite::params![self.owner_id,self.request_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?))).optional()?;
+            let (input_digest, captured, expires, state, lease_id, source_generation, contract_version, source_conversation_id, identity_digest, lineage_digest) = match operation {
                 Some(operation) => operation,
                 None => return Ok(Err(ExtractionError::StaleLease)),
             };
-            if input_digest.as_slice() != self.input_digest || captured != self.generation || generation != self.generation || lease_id != self.lease_id || state != "ACTIVE" { return Ok(Err(ExtractionError::StaleLease)); }
+            if input_digest.as_slice() != self.input_digest
+                || captured != self.generation
+                || generation != self.generation
+                || lease_id != self.lease_id
+                || source_generation != self.source_generation
+                || contract_version != self.contract_version
+                || source_conversation_id != self.conversation_id
+                || identity_digest.as_slice() != self.identity_digest
+                || lineage_digest.as_slice() != self.lineage_digest
+                || state != "ACTIVE"
+            {
+                return Ok(Err(ExtractionError::StaleLease));
+            }
             if now_ms >= expires { return Ok(Err(ExtractionError::LeaseExpired)); }
             let mut inserted = 0;
             let mut existing = 0;
@@ -493,8 +660,70 @@ impl ExtractionAdmission {
     }
 }
 
+fn conversation_is_deleted(
+    tx: &mut crate::Tx<'_>,
+    owner_id: &str,
+    conversation_id: &str,
+) -> Result<bool, StoreError> {
+    if conversation_id.is_empty() {
+        return Ok(false);
+    }
+    let table_exists: bool = tx.inner.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='p7_dev_conversation_deletions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    tx.inner
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2 AND state IN ('PENDING','COMPLETE'))",
+            rusqlite::params![owner_id, conversation_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+}
+
 fn ensure_extraction_tables(tx: &mut crate::Tx<'_>) -> Result<(), StoreError> {
-    tx.inner.execute_batch("CREATE TABLE IF NOT EXISTS p7_extraction_clock(owner_id TEXT PRIMARY KEY REFERENCES p7_owners(owner_id),last_observed_ms INTEGER NOT NULL,next_lease_id INTEGER NOT NULL DEFAULT 1 CHECK(next_lease_id>0)) STRICT; CREATE TABLE IF NOT EXISTS p7_extraction_admissions(owner_id TEXT NOT NULL REFERENCES p7_owners(owner_id),request_id TEXT NOT NULL,input_digest BLOB NOT NULL CHECK(length(input_digest)=32),captured_generation INTEGER NOT NULL,admitted_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,utc_day INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('ACTIVE','COMMITTED','EXPIRED','FAILED','FENCED')),candidate_digest BLOB,inserted_count INTEGER NOT NULL DEFAULT 0,existing_count INTEGER NOT NULL DEFAULT 0,lease_id INTEGER NOT NULL CHECK(lease_id>0),PRIMARY KEY(owner_id,request_id)) STRICT;")?;
+    tx.inner.execute_batch("CREATE TABLE IF NOT EXISTS p7_extraction_clock(owner_id TEXT PRIMARY KEY REFERENCES p7_owners(owner_id),last_observed_ms INTEGER NOT NULL,next_lease_id INTEGER NOT NULL DEFAULT 1 CHECK(next_lease_id>0)) STRICT; CREATE TABLE IF NOT EXISTS p7_extraction_admissions(owner_id TEXT NOT NULL REFERENCES p7_owners(owner_id),request_id TEXT NOT NULL,input_digest BLOB NOT NULL CHECK(length(input_digest)=32),captured_generation INTEGER NOT NULL,admitted_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,utc_day INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('ACTIVE','COMMITTED','EXPIRED','FAILED','FENCED')),candidate_digest BLOB,inserted_count INTEGER NOT NULL DEFAULT 0,existing_count INTEGER NOT NULL DEFAULT 0,lease_id INTEGER NOT NULL CHECK(lease_id>0),source_generation INTEGER NOT NULL DEFAULT 0,contract_version INTEGER NOT NULL DEFAULT 0,source_conversation_id TEXT NOT NULL DEFAULT '',identity_digest BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000' CHECK(length(identity_digest)=32),lineage_digest BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000' CHECK(length(lineage_digest)=32),PRIMARY KEY(owner_id,request_id)) STRICT;")?;
+    let columns = {
+        let mut statement = tx
+            .inner
+            .prepare("PRAGMA table_info(p7_extraction_admissions)")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<BTreeSet<_>, _>>()?
+    };
+    if !columns.contains("source_generation") {
+        tx.inner.execute(
+            "ALTER TABLE p7_extraction_admissions ADD COLUMN source_generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.contains("contract_version") {
+        tx.inner.execute(
+            "ALTER TABLE p7_extraction_admissions ADD COLUMN contract_version INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.contains("source_conversation_id") {
+        tx.inner.execute(
+            "ALTER TABLE p7_extraction_admissions ADD COLUMN source_conversation_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !columns.contains("identity_digest") {
+        tx.inner.execute(
+            "ALTER TABLE p7_extraction_admissions ADD COLUMN identity_digest BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000' CHECK(length(identity_digest)=32)",
+            [],
+        )?;
+    }
+    if !columns.contains("lineage_digest") {
+        tx.inner.execute(
+            "ALTER TABLE p7_extraction_admissions ADD COLUMN lineage_digest BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000' CHECK(length(lineage_digest)=32)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1237,10 +1466,15 @@ mod tests {
             }
         );
         let validated = validate_conversation(&memory, &input).unwrap();
-        let replay = ExtractionAdmission::begin(
+        let replay = ExtractionAdmission::begin_for_source_identity(
             &memory,
             &store,
             &ExtractionRequestId::new("same-request").unwrap(),
+            &validated.conversation_id,
+            0,
+            0,
+            [0; 32],
+            [0; 32],
             conversation_digest(&validated),
             EpochMillis::new(NOW_MS).unwrap(),
         )
@@ -1905,6 +2139,54 @@ mod tests {
         assert_eq!(
             crate::p7_gate_c::ACCEPTED_V1_BOUNDS.max_item_body_utf8_bytes,
             4096
+        );
+    }
+
+    #[test]
+    fn commit_rechecks_conversation_deletion_barrier_after_extraction_admission() {
+        let (store, memory) = setup();
+        let conversation_id = "conversation-fenced-at-commit";
+        let admission = ExtractionAdmission::begin_for_source_identity(
+            &memory,
+            &store,
+            &ExtractionRequestId::new("request-fenced-at-commit").unwrap(),
+            conversation_id,
+            1,
+            1,
+            [5; 32],
+            [6; 32],
+            [7; 32],
+            EpochMillis::new(NOW_MS).unwrap(),
+        )
+        .unwrap();
+        store
+            .transact(|tx| {
+                tx.inner.execute_batch("CREATE TABLE p7_dev_conversation_deletions (owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, source_generation INTEGER NOT NULL, tombstone_generation INTEGER NOT NULL, operation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')), PRIMARY KEY(owner_id, conversation_id)) STRICT")?;
+                tx.inner.execute(
+                    "INSERT INTO p7_dev_conversation_deletions VALUES(?1,?2,1,2,?3,'PENDING')",
+                    params![OWNER, conversation_id, format!("core-p7-dev-delete-{}", "0".repeat(64))],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            admission.commit(&memory, &store, &[], &FixedClock),
+            Err(ExtractionError::StaleGeneration)
+        );
+        assert!(
+            store
+                .transact(|tx| {
+                    tx.inner
+                        .query_row(
+                            "SELECT count(*) FROM p7_memory_items WHERE owner_id=?1",
+                            [OWNER],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .map_err(crate::StoreError::from)
+                })
+                .unwrap()
+                == 0
         );
     }
 

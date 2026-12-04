@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -112,6 +113,34 @@ class SyntheticRaceCleanupTest {
             assertTrue(cleanup!!.get(5, TimeUnit.SECONDS))
             assertNull(fake.current)
             assertEquals(1, fake.closes)
+        } finally {
+            fake.initializeProceed!!.countDown()
+            try { if (adapter.getStatus().get(5, TimeUnit.SECONDS)) adapter.close().get(5, TimeUnit.SECONDS) }
+            catch (_: ExecutionException) { /* no owner remains */ }
+        }
+    }
+
+    @Test fun timedOutInitializationCleanupRunsBeforeTheNextOwnerRetry() {
+        val fake = Fake().apply {
+            initializeStarted = CountDownLatch(1)
+            initializeProceed = CountDownLatch(1)
+        }
+        val adapter = EmbeddedCoreAdapter({ "synthetic" }, fake)
+        val initialization = adapter.initializeForCleanup()
+        try {
+            assertTrue(fake.initializeStarted!!.await(5, TimeUnit.SECONDS))
+            assertThrows(TimeoutException::class.java) {
+                initialization.get(50, TimeUnit.MILLISECONDS)
+            }
+            val cleanup = initialization.registerCleanup(adapter)
+            fake.initializeProceed!!.countDown()
+            assertTrue(cleanup.get(5, TimeUnit.SECONDS))
+            assertNull(fake.current)
+
+            val retry = adapter.initializeForCleanup()
+            assertTrue(adapter.closeIfOwned(retry.get(5, TimeUnit.SECONDS)).get(5, TimeUnit.SECONDS))
+            assertNull(fake.current)
+            assertEquals(2, fake.closes)
         } finally {
             fake.initializeProceed!!.countDown()
             try { if (adapter.getStatus().get(5, TimeUnit.SECONDS)) adapter.close().get(5, TimeUnit.SECONDS) }

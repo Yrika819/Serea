@@ -40,6 +40,8 @@ pub enum BridgeError {
     AlreadyInitialized,
     InvalidHandle,
     StorageUnavailable,
+    InvalidSyntheticInput,
+    SyntheticConversationDeleted,
     RecoveryFailed,
     Internal,
 }
@@ -196,6 +198,24 @@ pub fn schema_version(handle: u64) -> Result<u32, BridgeError> {
         .map_err(|_| BridgeError::StorageUnavailable)
 }
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryContextRecord {
+    pub memory_id: String,
+    pub body: String,
+    pub source_conversation_id: String,
+    pub source_message_ids: Vec<String>,
+    pub owner_id: String,
+    pub operation_id: String,
+    pub source_generation: u64,
+    pub contract_version: u32,
+    pub identity_digest: String,
+    pub lineage_digest: String,
+    pub classification: String,
+    pub source_origin: String,
+    pub expires_at_ms: i64,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
 fn with_development_memory_adapter<T>(
     handle: u64,
     operation: impl FnOnce(&serea_core::dev_memory::DevMemoryAdapter) -> Result<T, BridgeError>,
@@ -230,7 +250,47 @@ pub fn synthetic_memory_queue_completed_chat(
     with_development_memory_adapter(handle, |adapter| {
         adapter
             .queue_android_synthetic_fixture(conversation_id, user_message_id, assistant_message_id)
-            .map_err(|_| BridgeError::StorageUnavailable)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
+                std::io::ErrorKind::PermissionDenied => BridgeError::SyntheticConversationDeleted,
+                _ => BridgeError::StorageUnavailable,
+            })
+    })
+}
+
+/// Test-only content-derived extraction. Only allowlisted synthetic user turns are accepted.
+// Keep the explicit fields at this UniFFI boundary to preserve Kotlin-side identity attestation.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn synthetic_memory_queue_completed_chat_text(
+    handle: u64,
+    conversation_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+    source_generation: u64,
+    contract_version: u32,
+    user_text: String,
+    memory_class: String,
+    user_source_origin: String,
+) -> Result<String, BridgeError> {
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .queue_android_synthetic_text_fixture(
+                conversation_id,
+                user_message_id,
+                assistant_message_id,
+                source_generation,
+                contract_version,
+                user_text,
+                memory_class,
+                user_source_origin,
+            )
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
+                std::io::ErrorKind::PermissionDenied => BridgeError::SyntheticConversationDeleted,
+                _ => BridgeError::StorageUnavailable,
+            })
     })
 }
 
@@ -246,6 +306,154 @@ pub fn synthetic_memory_process_and_find_fixture(
             .map_err(|_| BridgeError::StorageUnavailable)?
             .map(|(request_id, memory_id, body)| format!("{request_id}|{memory_id}|{body}"))
             .unwrap_or_default())
+    })
+}
+
+/// Search only allowlisted synthetic notes; never returns arbitrary Memory content.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_search_text_fixture(
+    handle: u64,
+    query: String,
+    memory_class: String,
+) -> Result<String, BridgeError> {
+    if !matches!(query.as_str(), "Kyoto" | "Lisbon")
+        || !matches!(memory_class.as_str(), "PUBLIC" | "PERSONAL")
+    {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .search_android_synthetic_text_fixture(&query, &memory_class, &WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+/// Return an allowlisted synthetic memory together with its durable source receipt.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_search_context_fixture(
+    handle: u64,
+    query: String,
+    memory_class: String,
+) -> Result<Option<SyntheticMemoryContextRecord>, BridgeError> {
+    if !matches!(query.as_str(), "Kyoto" | "Lisbon")
+        || !matches!(memory_class.as_str(), "PUBLIC" | "PERSONAL")
+    {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_development_memory_adapter(handle, |adapter| {
+        let Some(record) = adapter
+            .search_android_synthetic_context_fixture(&query, &memory_class, &WallClock)
+            .map_err(|_| BridgeError::StorageUnavailable)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SyntheticMemoryContextRecord {
+            memory_id: record.memory_id,
+            body: record.body,
+            source_conversation_id: record.source_conversation_id,
+            source_message_ids: record.source_message_ids,
+            owner_id: record.owner_id,
+            operation_id: record.operation_id,
+            source_generation: record.source_generation,
+            contract_version: record.contract_version,
+            identity_digest: record
+                .identity_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            lineage_digest: record
+                .lineage_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            classification: record.classification,
+            source_origin: record.source_origin,
+            expires_at_ms: record.expires_at_ms,
+        }))
+    })
+}
+
+/// Revalidate a previously retrieved fixture against durable Forget/deletion state before Chat dispatch.
+// Keep each attested provenance field explicit at this UniFFI dispatch fence.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn synthetic_memory_context_is_current(
+    handle: u64,
+    operation_id: String,
+    memory_id: String,
+    conversation_id: String,
+    source_generation: u64,
+    contract_version: u32,
+    identity_digest: String,
+    lineage_digest: String,
+) -> Result<bool, BridgeError> {
+    fn digest(value: &str) -> Option<[u8; 32]> {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return None;
+        }
+        let mut result = [0; 32];
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            result[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        Some(result)
+    }
+    let identity_digest = digest(&identity_digest).ok_or(BridgeError::InvalidSyntheticInput)?;
+    let lineage_digest = digest(&lineage_digest).ok_or(BridgeError::InvalidSyntheticInput)?;
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .android_synthetic_context_is_current(
+                &operation_id,
+                &memory_id,
+                &conversation_id,
+                source_generation,
+                contract_version,
+                &identity_digest,
+                &lineage_digest,
+                &WallClock,
+            )
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+/// Complete a synthetic-only conversation deletion. This does not persist Android's intent.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_delete_conversation(
+    handle: u64,
+    conversation_id: String,
+    source_generation: u64,
+    tombstone_generation: u64,
+    operation_id: String,
+) -> Result<(), BridgeError> {
+    if !conversation_id.starts_with("synthetic-chat-")
+        || conversation_id.len() > 96
+        || !conversation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_development_memory_adapter(handle, |adapter| {
+        adapter
+            .delete_synthetic_conversation(
+                &conversation_id,
+                source_generation,
+                tombstone_generation,
+                &operation_id,
+                &WallClock,
+            )
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => BridgeError::InvalidSyntheticInput,
+                std::io::ErrorKind::PermissionDenied => BridgeError::SyntheticConversationDeleted,
+                _ => BridgeError::StorageUnavailable,
+            })
     })
 }
 

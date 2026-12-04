@@ -496,6 +496,92 @@ class UsageLedgerDatabaseTest {
         assertEquals("new-test-price", rows.getValue("after-price-change").pricingRevision)
     }
 
+    @Test fun versionSevenPendingSyntheticDeletionMigratesToGenerationFence() = runBlocking {
+        val created = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName).build()
+        created.openHelper.writableDatabase
+        created.close()
+        val file = context.getDatabasePath(dbName)
+        val raw = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE)
+        raw.execSQL(
+            "INSERT INTO synthetic_memory_generations (conversationId, generation) VALUES (?, ?)",
+            arrayOf<Any>("synthetic-chat-migration", 1L),
+        )
+        raw.execSQL(
+            "INSERT INTO synthetic_memory_deletions (conversationId, requestedAt, state) VALUES (?, ?, ?)",
+            arrayOf<Any>("synthetic-chat-migration", 10L, "PENDING"),
+        )
+        raw.execSQL("DROP INDEX IF EXISTS index_synthetic_memory_deletions_operationId")
+        raw.execSQL("DROP INDEX IF EXISTS index_memory_context_dispatch_authorizations_state_createdAtMs")
+        raw.execSQL("DROP TABLE IF EXISTS memory_context_dispatch_authorizations")
+        raw.execSQL("DROP TABLE IF EXISTS synthetic_memory_item_deletions")
+        raw.execSQL("CREATE TABLE synthetic_memory_deletions_v7 (conversationId TEXT NOT NULL, requestedAt INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(conversationId))")
+        raw.execSQL("INSERT INTO synthetic_memory_deletions_v7 SELECT conversationId, requestedAt, state FROM synthetic_memory_deletions")
+        raw.execSQL("DROP TABLE synthetic_memory_deletions")
+        raw.execSQL("ALTER TABLE synthetic_memory_deletions_v7 RENAME TO synthetic_memory_deletions")
+        raw.version = 7
+        raw.close()
+
+        database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
+                SereaHistoryDatabase.MIGRATION_9_10)
+            .build()
+        val dao = database!!.historyDao()
+        val deletion = dao.pendingSyntheticDeletions().single()
+        assertEquals(1L, deletion.sourceGeneration)
+        assertEquals(2L, deletion.tombstoneGeneration)
+        assertEquals(
+            "core-p7-dev-delete-53fd58c4492d4e52d8d4034b93dbdb8a388f4a41eaec2cb0613f3135fd9f1aea",
+            deletion.operationId,
+        )
+        assertEquals(2L, dao.syntheticMemoryGeneration("synthetic-chat-migration"))
+        assertEquals(deletion, dao.prepareSyntheticDeletion("synthetic-chat-migration"))
+    }
+
+    @Test fun versionNineMigrationAddsForgetIntentsWithoutLosingDispatchReceipts() = runBlocking {
+        val created = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName).build()
+        val initialDao = created.historyDao()
+        initialDao.insertMemoryContextDispatchAuthorization(
+            MemoryContextDispatchAuthorizationRow(
+                sendId = "migration-send",
+                memoryId = "mem-${"a".repeat(64)}",
+                operationId = "core-p7-dev-${"b".repeat(64)}",
+                sourceConversationId = "synthetic-chat-source",
+                targetConversationId = "synthetic-chat-target",
+                sourceGeneration = 1,
+                contractVersion = 1,
+                identityDigest = "c".repeat(64),
+                lineageDigest = "d".repeat(64),
+                processSessionId = "migration-session",
+                createdAtMs = 10,
+                state = "DISPATCHED",
+                dispatchedAtMs = 11,
+            ),
+        )
+        created.openHelper.writableDatabase
+        created.close()
+
+        val file = context.getDatabasePath(dbName)
+        val raw = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE)
+        raw.execSQL("DROP TABLE synthetic_memory_item_deletions")
+        raw.version = 9
+        raw.close()
+
+        database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_9_10)
+            .build()
+        assertEquals(10, database!!.openHelper.writableDatabase.version)
+        val receipt = database!!.historyDao().memoryContextDispatchAuthorization(
+            "migration-send", "mem-${"a".repeat(64)}",
+        )
+        assertEquals("DISPATCHED", receipt?.state)
+        val table = database!!.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'synthetic_memory_item_deletions'",
+        )
+        assertTrue(table.moveToFirst())
+        assertEquals(1, table.getInt(0))
+        table.close()
+    }
+
     @Test fun migrationsFromVersionsOneTwoAndThreePreserveHistoryAndUnknownAttribution() = runBlocking {
         for (version in 1..3) {
             val name = "usage-migration-$version-${UUID.randomUUID()}.db"
@@ -522,10 +608,26 @@ class UsageLedgerDatabaseTest {
 
             val migrated = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
                 .addMigrations(SereaHistoryDatabase.MIGRATION_1_2, SereaHistoryDatabase.MIGRATION_2_3,
-                    SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5)
+                    SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5,
+                    SereaHistoryDatabase.MIGRATION_5_6, SereaHistoryDatabase.MIGRATION_6_7,
+                    SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
+                    SereaHistoryDatabase.MIGRATION_9_10)
                 .allowMainThreadQueries().build()
-            assertEquals(5, migrated.openHelper.writableDatabase.version)
+            assertEquals(10, migrated.openHelper.writableDatabase.version)
             assertNotNull(migrated.historyDao().conversation("conversation"))
+            val legacyGeneration = migrated.openHelper.readableDatabase.query(
+                "SELECT syntheticMemorySourceGeneration, syntheticMemoryContractVersion FROM messages WHERE id = 'message'",
+            )
+            assertTrue(legacyGeneration.moveToFirst())
+            assertTrue(legacyGeneration.isNull(0))
+            assertTrue(legacyGeneration.isNull(1))
+            legacyGeneration.close()
+            val generationTable = migrated.openHelper.readableDatabase.query(
+                "SELECT COUNT(*) FROM synthetic_memory_generations",
+            )
+            assertTrue(generationTable.moveToFirst())
+            assertEquals(0, generationTable.getInt(0))
+            generationTable.close()
             val savedBody = migrated.openHelper.readableDatabase.query("SELECT encryptedBody FROM messages WHERE id = 'message'")
             assertTrue(savedBody.moveToFirst())
             assertEquals("ciphertext-fixture", savedBody.getString(0))
@@ -616,7 +718,10 @@ class UsageLedgerDatabaseTest {
 
         val failedDatabase = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
             .addMigrations(SereaHistoryDatabase.MIGRATION_1_2, SereaHistoryDatabase.MIGRATION_2_3,
-                SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5)
+                SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5,
+                SereaHistoryDatabase.MIGRATION_5_6, SereaHistoryDatabase.MIGRATION_6_7,
+                SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
+                SereaHistoryDatabase.MIGRATION_9_10)
             .allowMainThreadQueries().build()
         try {
             assertThrows(Exception::class.java) { failedDatabase.openHelper.writableDatabase }

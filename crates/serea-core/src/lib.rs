@@ -18,6 +18,9 @@ use serea_task_engine::{EngineError, TaskEngine, TaskRecord, TransitionContext};
 #[cfg(all(feature = "p7-memory-integration-dev", debug_assertions))]
 pub mod dev_memory;
 
+/// Content-free identity primitives; this does not activate Memory or grant authority.
+pub mod memory_contract;
+
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");
 

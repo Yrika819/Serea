@@ -7,6 +7,13 @@ case "$method" in
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply') ;;
   *) echo 'Refusing a method outside the exact CI allowlist.' >&2; exit 2 ;;
 esac
+mode="${SEREA_CLOUD_PROBE_MODE:-instrumentation}"
+case "$mode" in
+  instrumentation) ;;
+  native-memory-process-death)
+    [[ "$method" == 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply' ]] || exit 2 ;;
+  *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
+esac
 target_package='app.serea.android.isolated'
 test_package='app.serea.android.isolated.test'
 runner='app.serea.android.SereaIsolatedAndroidJUnitRunner'
@@ -78,9 +85,13 @@ finish() {
   fi
   adb -s "$serial" shell iptables -vnL OUTPUT > "$evidence/iptables-output-after.txt" 2>&1
   adb -s "$serial" shell ip6tables -vnL OUTPUT > "$evidence/ip6tables-output-after.txt" 2>&1
-  adb -s "$serial" logcat -d -v threadtime > "$evidence/logcat.txt" 2>&1
-  printf 'exit_code=%s\nserial=%s\nprofile=api35-4k\nmethod=%s\n' \
-    "$result" "$serial" "$method" > "$evidence/runtime-summary.txt"
+  if [[ -n "${campaign_token:-}" ]]; then
+    adb -s "$serial" logcat -d -v threadtime 2>&1 | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/logcat.txt"
+  else
+    adb -s "$serial" logcat -d -v threadtime > "$evidence/logcat.txt" 2>&1
+  fi
+  printf 'exit_code=%s\nserial=%s\nprofile=api35-4k\nmode=%s\nmethod=%s\n' \
+    "$result" "$serial" "$mode" "$method" > "$evidence/runtime-summary.txt"
   exit "$result"
 }
 trap finish EXIT
@@ -111,20 +122,26 @@ adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-t
 adb -s "$serial" install --no-streaming "$test_apk" | tee "$evidence/install-test.txt"
 [[ "$(adb -s "$serial" shell pm path "$target_package" | tr -d '\r')" == package:* ]]
 [[ "$(adb -s "$serial" shell pm path "$test_package" | tr -d '\r')" == package:* ]]
-campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s' "$method" | sha256sum | cut -c1-10)"
-EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
-  > "$evidence/fresh-namespace-seed.txt" 2>&1
-set +e
-adb -s "$serial" shell am instrument -w \
-  -e sereaCampaignToken "$campaign_token" \
-  -e listener app.serea.android.SereaInstrumentationLifecycleListener \
-  -e class "$method" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
-instrumentation_status=$?
-set -e
-if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \
-  "$instrumentation_status" "$evidence/instrumentation.txt"; then
-  echo "Exact Cloud/Core instrumentation did not report exactly one passing test: $method" >&2
-  exit 1
+campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s|%s' "$method" "$mode" | sha256sum | cut -c1-10)"
+if [[ "$mode" == native-memory-process-death ]]; then
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
+    | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_native_process_death.sh" "$campaign_token" "$evidence"
+else
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
+    > "$evidence/fresh-namespace-seed.txt" 2>&1
+  set +e
+  adb -s "$serial" shell am instrument -w \
+    -e sereaCampaignToken "$campaign_token" \
+    -e listener app.serea.android.SereaInstrumentationLifecycleListener \
+    -e class "$method" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
+  instrumentation_status=$?
+  set -e
+  if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \
+    "$instrumentation_status" "$evidence/instrumentation.txt"; then
+    echo "Exact Cloud/Core instrumentation did not report exactly one passing test: $method" >&2
+    exit 1
+  fi
 fi
 for firewall in iptables ip6tables; do
   adb -s "$serial" shell "$firewall" -C OUTPUT -o lo -j ACCEPT

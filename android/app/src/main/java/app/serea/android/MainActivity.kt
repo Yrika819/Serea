@@ -208,9 +208,9 @@ data class ChatMessage(
     val sourceLineage: Set<DataOrigin> = defaultSourceLineage(origin),
 )
 
-enum class MessageRole { USER, ASSISTANT }
+enum class MessageRole { SYSTEM, USER, ASSISTANT }
 enum class DataClassification { PUBLIC, PERSONAL, PRIVATE, SECRET, CREDENTIAL, UNKNOWN }
-enum class DataOrigin { USER_AUTHORED, MODEL_OUTPUT, CALENDAR, GMAIL, DEVICE, UNKNOWN }
+enum class DataOrigin { USER_AUTHORED, MODEL_OUTPUT, MEMORY, CALENDAR, GMAIL, DEVICE, UNKNOWN }
 
 data class Conversation(
     val id: String,
@@ -256,6 +256,8 @@ data class ModelChatRequest(
     val bodySourceLineage: Set<DataOrigin> = setOf(DataOrigin.UNKNOWN),
     /** Kept in memory through routing so Egress can consume Google handoff consent before Usage. */
     val localDemoGoogleHandoffAuthorization: LocalDemoGoogleHandoffAuthorization? = null,
+    /** One-use durable source-scope authorization for Memory-derived local Demo context. */
+    val memoryDispatchAuthorization: MemoryContextDispatchAuthorization? = null,
 )
 data class ModelChatResponse(val text: String, val usage: ProviderUsage? = null)
 
@@ -290,6 +292,7 @@ internal class ChatViewModel(
     private val usageRepository: UsageRepository? = null,
     initialConversation: Conversation? = null,
     private val completedTurnObserver: CompletedTurnObserver? = null,
+    private val memoryContextPort: MemoryContextPort = DisabledMemoryContextPort,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -492,13 +495,74 @@ internal class ChatViewModel(
                         persistedConversationIds += conversationId
                     }
                 }
-                val context = ChatContextBuilder.build(snapshot.conversation.messages, messageText, conversationId)
-                val request = ModelChatRequest(
+                val memoryContext = try {
+                    val provided = memoryContextPort.contextFor(conversationId, messageText)
+                    provided.takeIf { items ->
+                        items.size <= ChatContextBuilder.MAX_MEMORY_CONTEXT_ITEMS && items.all { item ->
+                            fun validId(value: String): Boolean = value.length in 1..128 &&
+                                value.all { it.isLetterOrDigit() || it in "._:-" }
+                            item.status == "COMPLETED" && item.text.isNotBlank() &&
+                                item.text.length <= ChatContextBuilder.MAX_CONTEXT_CHARS &&
+                                validId(item.sourceMessageId) && item.sourceLineage.isNotEmpty() &&
+                                item.sourceLineage.size <= DataOrigin.entries.size &&
+                                item.sourceLineage.contains(item.origin) &&
+                                if (item.carriesMemoryMetadata()) {
+                                    item.origin == DataOrigin.MEMORY &&
+                                        item.isVerifiedMemoryFor(conversationId, System.currentTimeMillis())
+                                } else {
+                                    item.conversationId == conversationId
+                                }
+                        }
+                    }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                var context = ChatContextBuilder.build(
+                    snapshot.conversation.messages,
+                    messageText,
+                    conversationId,
+                    additionalContext = memoryContext,
+                )
+                val memoryInContext = context.filter { it.carriesMemoryMetadata() }
+                val baseRequest = ModelChatRequest(
                     conversationId, messageText, sendId = userMessage.id, context = context,
                     bodySourceLineage = userMessage.sourceLineage,
                     localDemoGoogleHandoffAuthorization = googleHandoffAuthorization,
                 )
-                val reply = withTimeout(request.timeoutMillis) { modelChat.send(request) }
+                val memoryAuthorization = if (memoryInContext.isEmpty()) null else try {
+                    memoryContextPort.authorizeForDispatch(baseRequest)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                val request = if (memoryInContext.isNotEmpty() && memoryAuthorization == null) {
+                    context = ChatContextBuilder.build(
+                        snapshot.conversation.messages,
+                        messageText,
+                        conversationId,
+                        additionalContext = memoryContext.filterNot { it.carriesMemoryMetadata() },
+                    )
+                    baseRequest.copy(context = context)
+                } else {
+                    baseRequest.copy(memoryDispatchAuthorization = memoryAuthorization)
+                }
+                val reply = try {
+                    withTimeout(request.timeoutMillis) { modelChat.send(request) }
+                } catch (cancelled: CancellationException) {
+                    memoryAuthorization?.cancel()
+                    throw cancelled
+                } catch (failure: Exception) {
+                    memoryAuthorization?.cancel()
+                    throw failure
+                }
+                if (memoryAuthorization != null && !memoryAuthorization.crossedBoundary() &&
+                    !memoryAuthorization.wasOmitted()) {
+                    memoryAuthorization.cancel()
+                    throw PreDispatchModelChatFailure("Memory context did not cross the durable dispatch fence.")
+                }
                 currentCoroutineContext().ensureActive()
                 if (activeMessageId != userMessage.id || mutableState.value.conversation.id != conversationId) {
                     markUnknown(userMessage, conversationId, "Request cancelled. A transmitted request may still have completed remotely.")
@@ -963,7 +1027,7 @@ internal fun ChatScreen(
     var cloudProbeRunning by remember { mutableStateOf(false) }
     var cloudProbeConfirmationVisible by remember { mutableStateOf(false) }
     var cloudProbeReceipt by remember { mutableStateOf<CloudProbeReceipt?>(null) }
-    val cloudProbeCatalogStatus = CloudCandidatePort.catalogStatus(System.currentTimeMillis())
+    var cloudProbeCatalogStatus by remember { mutableStateOf(CloudCandidatePort.catalogStatus(System.currentTimeMillis())) }
 
     var usageSnapshot by remember { mutableStateOf<UsageSnapshot?>(null) }
     val modelSettings = remember(context) { ModelSelectionSettings(context.getSharedPreferences("model_selection", android.content.Context.MODE_PRIVATE)) }
@@ -989,6 +1053,7 @@ internal fun ChatScreen(
                 monthlyRequestsText = limits.monthlyRequests.toString()
                 monthlyTokensText = limits.monthlyTokens.toString()
             }
+            pollCloudProbeCatalogStatus { cloudProbeCatalogStatus = it }
         } else {
             freeAllowanceConfirmed = false
             cloudProbeConfirmationVisible = false
@@ -1356,7 +1421,13 @@ internal fun ChatScreen(
                                     cloudProbeReceipt = null
                                     settingsMessage = "確認済みの固定合成probeを1回送信中です…"
                                     try {
-                                        val receipt = CloudCandidatePort.create(credentialRepo, usage, chatWrapper = wrapCloudWithCore).runFixedPublicContractProbe()
+                                        val receipt = withUsageSnapshotRefresh(
+                                            snapshotReader = { usage.snapshot() },
+                                            onSnapshot = { usageSnapshot = it },
+                                        ) {
+                                            CloudCandidatePort.create(credentialRepo, usage, chatWrapper = wrapCloudWithCore)
+                                                .runFixedPublicContractProbe()
+                                        }
                                         cloudProbeReceipt = receipt
                                         settingsMessage = "合成probe完了。応答とUsage台帳を以下に表示します。会話履歴には追加していません。"
                                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1473,7 +1544,7 @@ internal fun ChatScreen(
             if (!settingsDestination) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val composerModifier = Modifier.weight(1f)
-                        .focusProperties { canFocus = composerFocusAllowed }
+                        .focusProperties { canFocus = composerFocusAllowed && composerRestoreFocusReady }
                         .onFocusChanged { focusState ->
                             if (focusState.isFocused) {
                                 chatViewModel.finishEditorSelectionPreservation()

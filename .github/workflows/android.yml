@@ -91,7 +91,7 @@ jobs:
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Build debug, release, and instrumentation APKs
         working-directory: android
-        run: ./gradlew --no-daemon assembleDebug assembleRelease assembleIsolated assembleIsolatedAndroidTest :r25-ime-test:assembleDebug :app:compileBetaKotlin
+        run: bash ../tools/gradlew_maven429_retry.sh --no-daemon assembleDebug assembleRelease assembleIsolated assembleIsolatedAndroidTest :r25-ime-test:assembleDebug :app:compileBetaKotlin
       - name: Verify default APKs exclude Native inference libraries
         shell: bash
         run: |
@@ -122,7 +122,7 @@ jobs:
           echo "PASS: public Debug and Release APK manifests omit Private Google relay activities"
       - name: Android lint
         working-directory: android
-        run: ./gradlew --no-daemon lintDebug lintIsolated
+        run: bash ../tools/gradlew_maven429_retry.sh --no-daemon lintDebug lintIsolated
       - name: Record Pixel 7a reacceptance APK provenance
         env:
           BUILD_TOOLS_VERSION: 35.0.0
@@ -197,8 +197,13 @@ jobs:
         include:
           - case_name: fixed-cloud-probe
             test_method: app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage
+            mode: instrumentation
           - case_name: joined-chat-memory
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: instrumentation
+          - case_name: native-memory-process-death
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: native-memory-process-death
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -277,6 +282,7 @@ jobs:
         env:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
           SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
+          SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
           SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
         timeout-minutes: 45
         with:
@@ -468,6 +474,10 @@ jobs:
         run: python3 -m unittest discover -s tests -p android_instrumentation_results_tests.py
       - name: Android emulator campaign script regression tests
         run: python3 -m unittest discover -s tests -p android_emulator_workflow_tests.py
+      - name: Synthetic native process-death guard regression tests
+        run: python3 -m unittest discover -s tools/tests -p test_synthetic_native_process_death_wiring.py
+      - name: Beta Identity Gradle Maven 429 retry regression tests
+        run: python3 -m unittest discover -s tools/tests -p test_gradle_maven429_retry.py
       - name: Android unit JUnit verifier regression tests
         run: python3 -m unittest discover -s tests -p android_unit_junit_results_tests.py
       - name: Verify full Android unit JUnit evidence
@@ -1191,8 +1201,8 @@ jobs:
             echo "api26_and_api35_emulator_job=$EMULATOR_RESULT"
             echo "android_dependency_audit=$AUDIT_RESULT"
             echo "instrumentation_gate_output=$INSTRUMENTATION_RESULT"
-            echo 'api26_expected_junit_cases=106 (Original Required Set 103 plus Additional Tests 3; both identity manifests verified against source and JUnit XML)'
-            echo 'api35_expected_junit_cases=106 (Original Required Set 103 plus Additional Tests 3; both identity manifests verified against source and JUnit XML)'
+            echo 'api26_expected_junit_cases=114 (Original Required Set 103 plus Additional Tests 11; both identity manifests verified against source and JUnit XML)'
+            echo 'api35_expected_junit_cases=114 (Original Required Set 103 plus Additional Tests 11; both identity manifests verified against source and JUnit XML)'
             echo 'physical_pixel7a_reacceptance=NOT_RUN (Mac Local MCP v3 handoff required)'
             echo 'apk_source_sha256_and_certificate=search for provenance.txt in build/ and api-tests-and-process-death/'
             echo 'device_steps_and_pass_fail=search for pixel7a-reacceptance.md in api-tests-and-process-death/'
@@ -1356,7 +1366,7 @@ jobs:
             echo 'FAIL: changed documentation validation did not pass.'
             exit 1
           fi
-          echo 'PASS: API 26 and API 35 each passed Original Required Set 103/103 and Additional Tests 3/3 with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
+          echo 'PASS: API 26 and API 35 each passed Original Required Set 103/103 and Additional Tests 11/11 with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
       - name: Verify final PR merge-result freshness
         if: ${{ always() && github.event_name == 'pull_request' }}
         env:

@@ -476,6 +476,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p android_emulator_workflow_tests.py
       - name: Synthetic native process-death guard regression tests
         run: python3 -m unittest discover -s tools/tests -p test_synthetic_native_process_death_wiring.py
+      - name: Beta Identity Gradle Maven 429 retry regression tests
+        run: python3 -m unittest discover -s tools/tests -p test_gradle_maven429_retry.py
       - name: Android unit JUnit verifier regression tests
         run: python3 -m unittest discover -s tests -p android_unit_junit_results_tests.py
       - name: Verify full Android unit JUnit evidence

@@ -107,6 +107,9 @@ pub struct EncryptedMemoryEnvelope {
     nonce: Vec<u8>,
     ciphertext: Vec<u8>,
     associated_data_digest: [u8; 32],
+    retention_kind: MemoryRetentionKind,
+    created_at_ms: u64,
+    expires_at_ms: u64,
 }
 
 impl EncryptedMemoryEnvelope {
@@ -117,6 +120,8 @@ impl EncryptedMemoryEnvelope {
         nonce: Vec<u8>,
         ciphertext: Vec<u8>,
         associated_data_digest: [u8; 32],
+        retention_kind: MemoryRetentionKind,
+        created_at_ms: u64,
     ) -> Result<Self, MemoryProtectionError> {
         if key_version == 0 || nonce.is_empty() || nonce.len() > 64 || ciphertext.is_empty() {
             return Err(MemoryProtectionError::InvalidEnvelope);
@@ -124,11 +129,17 @@ impl EncryptedMemoryEnvelope {
         if associated_data_digest.iter().all(|byte| *byte == 0) {
             return Err(MemoryProtectionError::InvalidEnvelope);
         }
+        let expires_at_ms = retention_kind
+            .expiry_from_creation_ms(created_at_ms)
+            .ok_or(MemoryProtectionError::InvalidEnvelope)?;
         Ok(Self {
             key_version,
             nonce,
             ciphertext,
             associated_data_digest,
+            retention_kind,
+            created_at_ms,
+            expires_at_ms,
         })
     }
 
@@ -147,6 +158,18 @@ impl EncryptedMemoryEnvelope {
     /// Digest of canonical external associated data.
     pub fn associated_data_digest(&self) -> &[u8; 32] {
         &self.associated_data_digest
+    }
+    /// Retention class captured once at creation.
+    pub fn retention_kind(&self) -> MemoryRetentionKind {
+        self.retention_kind
+    }
+    /// Immutable creation time in epoch milliseconds.
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+    /// Immutable expiry from creation; reads must not renew it.
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
     }
 }
 
@@ -270,6 +293,10 @@ pub trait ProtectedMemoryStorage {
         expected_generation: u64,
     ) -> Result<u64, MemoryProtectionError>;
 
+    /// Tombstone expired records from immutable creation deadlines before retrieval.
+    /// The operation must advance affected owner generations and never reveal IDs.
+    fn expire_due(&mut self, now_ms: u64) -> Result<usize, MemoryProtectionError>;
+
     /// Reconcile interrupted writes/deletions before serving reads.
     fn recover(&mut self) -> Result<(), MemoryProtectionError>;
 }
@@ -309,20 +336,60 @@ mod tests {
     #[test]
     fn malformed_or_unbound_ciphertext_envelopes_fail_closed_and_debug_redacts() {
         assert_eq!(
-            EncryptedMemoryEnvelope::new(0, vec![1], vec![2], [3; 32]),
+            EncryptedMemoryEnvelope::new(
+                0,
+                vec![1],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
             Err(MemoryProtectionError::InvalidEnvelope),
         );
         assert_eq!(
-            EncryptedMemoryEnvelope::new(1, vec![], vec![2], [3; 32]),
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
             Err(MemoryProtectionError::InvalidEnvelope),
         );
         assert_eq!(
-            EncryptedMemoryEnvelope::new(1, vec![1], vec![2], [0; 32]),
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![1],
+                vec![2],
+                [0; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
             Err(MemoryProtectionError::InvalidEnvelope),
         );
-        let envelope =
-            EncryptedMemoryEnvelope::new(1, vec![1, 2], b"synthetic-ciphertext".to_vec(), [3; 32])
-                .unwrap();
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![1],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Working,
+                u64::MAX,
+            ),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        let envelope = EncryptedMemoryEnvelope::new(
+            1,
+            vec![1, 2],
+            b"synthetic-ciphertext".to_vec(),
+            [3; 32],
+            MemoryRetentionKind::Episodic,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(envelope.created_at_ms(), 1000);
+        assert_eq!(envelope.expires_at_ms(), 1000 + 90 * 86_400_000);
         assert!(!format!("{envelope:?}").contains("synthetic-ciphertext"));
         assert_eq!(envelope.ciphertext(), b"synthetic-ciphertext");
     }

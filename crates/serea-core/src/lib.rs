@@ -20,6 +20,8 @@ pub mod dev_memory;
 
 /// Content-free identity primitives; this does not activate Memory or grant authority.
 pub mod memory_contract;
+/// Model-agnostic, source-bound candidate extraction contract; no provider is activated.
+pub mod memory_extraction;
 
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");

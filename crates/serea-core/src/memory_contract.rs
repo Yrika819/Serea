@@ -600,7 +600,7 @@ impl MemoryCandidate {
         &self.provenance
     }
 
-    fn is_bound_to(&self, owner_id: &str) -> bool {
+    pub(crate) fn is_bound_to(&self, owner_id: &str) -> bool {
         let binding = hash_owner(owner_id);
         self.provenance
             .iter()

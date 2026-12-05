@@ -319,6 +319,90 @@ pub trait ProtectedMemoryStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+
+    struct TestKey([u8; 32]);
+    impl std::fmt::Debug for TestKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TestKey([REDACTED])")
+        }
+    }
+
+    struct TestKeyProvider;
+    impl MemoryKeyProvider for TestKeyProvider {
+        type KeyHandle = TestKey;
+        fn key_for_owner(
+            &self,
+            owner_binding: &[u8; 32],
+            key_version: u32,
+        ) -> Result<Self::KeyHandle, MemoryProtectionError> {
+            let mut material = *owner_binding;
+            material[0] ^= key_version as u8;
+            Ok(TestKey(material))
+        }
+    }
+
+    // Insecure XOR test double only. Never use as a cipher or promote to runtime.
+    struct TestOnlyInsecureCipher;
+    impl MemoryCipher<TestKey> for TestOnlyInsecureCipher {
+        fn seal(
+            &self,
+            key: &TestKey,
+            associated_data: &[u8],
+            plaintext: &[u8],
+        ) -> Result<EncryptedMemoryEnvelope, MemoryProtectionError> {
+            let ciphertext = plaintext
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
+                .collect();
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![7; 12],
+                ciphertext,
+                Sha256::digest(associated_data).into(),
+                MemoryRetentionKind::Episodic,
+                1_000,
+            )
+        }
+
+        fn open(
+            &self,
+            key: &TestKey,
+            associated_data: &[u8],
+            envelope: &EncryptedMemoryEnvelope,
+        ) -> Result<Vec<u8>, MemoryProtectionError> {
+            let associated_data_digest: [u8; 32] = Sha256::digest(associated_data).into();
+            if &associated_data_digest != envelope.associated_data_digest() {
+                return Err(MemoryProtectionError::CipherFailure);
+            }
+            Ok(envelope
+                .ciphertext
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
+                .collect())
+        }
+    }
+
+    #[test]
+    fn synthetic_key_cipher_port_round_trips_and_rejects_changed_associated_data() {
+        let provider = TestKeyProvider;
+        let cipher = TestOnlyInsecureCipher;
+        let owner = [5; 32];
+        let key = provider.key_for_owner(&owner, 1).unwrap();
+        let aad = b"owner/item/generation/class/retention/created";
+        let sealed = cipher.seal(&key, aad, b"synthetic plaintext only").unwrap();
+        assert!(!format!("{key:?}").contains("5, 5"));
+        assert_eq!(
+            cipher.open(&key, aad, &sealed).unwrap(),
+            b"synthetic plaintext only"
+        );
+        assert_eq!(
+            cipher.open(&key, b"different owner", &sealed),
+            Err(MemoryProtectionError::CipherFailure),
+        );
+    }
 
     #[test]
     fn accepted_retention_and_capacity_limits_are_explicit_and_fail_closed() {

@@ -202,20 +202,86 @@ impl fmt::Debug for MemoryListRequest {
     }
 }
 
+/// Content-free lifecycle metadata for one stored Memory item.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryRecordMetadata {
+    memory_id: String,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+impl MemoryRecordMetadata {
+    /// Construct metadata from the authenticated protected-storage envelope.
+    pub fn new(
+        memory_id: String,
+        created_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<Self, MemoryApiError> {
+        if !valid_identifier(&memory_id) || created_at_ms == 0 || expires_at_ms <= created_at_ms {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        Ok(Self {
+            memory_id,
+            created_at_ms,
+            expires_at_ms,
+        })
+    }
+
+    /// Stable identifier for correlating metadata with the matching list result.
+    pub fn memory_id(&self) -> &str {
+        &self.memory_id
+    }
+    /// Protected-storage creation time in UTC epoch milliseconds.
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+    /// Retention-policy expiry time in UTC epoch milliseconds.
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+}
+
+impl fmt::Debug for MemoryRecordMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryRecordMetadata([ID, TIMES REDACTED])")
+    }
+}
+
 /// Generic response from authenticated Owner Memory listing.
 #[derive(Clone, Eq, PartialEq)]
 pub struct MemoryListResult {
     candidates: Vec<MemoryCandidate>,
+    metadata: Vec<MemoryRecordMetadata>,
     next_cursor: Option<String>,
     generation: u64,
 }
 
 impl MemoryListResult {
-    /// Construct a stable ordered page; a continuation cursor must equal its last ID.
+    /// Construct a stable ordered page without lifecycle metadata (e.g. a test fake).
     pub fn new(
         candidates: Vec<MemoryCandidate>,
         next_cursor: Option<String>,
         generation: u64,
+    ) -> Result<Self, MemoryApiError> {
+        Self::build(candidates, Vec::new(), next_cursor, generation, false)
+    }
+
+    /// Construct a stable ordered page with metadata exactly aligned to each candidate.
+    pub fn new_with_metadata(
+        candidates: Vec<MemoryCandidate>,
+        metadata: Vec<MemoryRecordMetadata>,
+        next_cursor: Option<String>,
+        generation: u64,
+    ) -> Result<Self, MemoryApiError> {
+        Self::build(candidates, metadata, next_cursor, generation, true)
+    }
+
+    fn build(
+        candidates: Vec<MemoryCandidate>,
+        metadata: Vec<MemoryRecordMetadata>,
+        next_cursor: Option<String>,
+        generation: u64,
+        require_metadata: bool,
     ) -> Result<Self, MemoryApiError> {
         if generation == 0
             || next_cursor
@@ -229,11 +295,17 @@ impl MemoryListResult {
                     .last()
                     .is_none_or(|last| last.memory_id() != cursor)
             })
+            || (require_metadata && metadata.len() != candidates.len())
+            || metadata
+                .iter()
+                .zip(&candidates)
+                .any(|(metadata, candidate)| metadata.memory_id() != candidate.memory_id())
         {
             return Err(MemoryApiError::InvalidRequest);
         }
         Ok(Self {
             candidates,
+            metadata,
             next_cursor,
             generation,
         })
@@ -242,6 +314,10 @@ impl MemoryListResult {
     /// Owner-scoped page contents with source lineage preserved.
     pub fn candidates(&self) -> &[MemoryCandidate] {
         &self.candidates
+    }
+    /// Protected creation and expiry metadata in the same stable order as candidates.
+    pub fn metadata(&self) -> &[MemoryRecordMetadata] {
+        &self.metadata
     }
     /// Cursor for the next page, if additional records exist.
     pub fn next_cursor(&self) -> Option<&str> {

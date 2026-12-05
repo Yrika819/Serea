@@ -960,6 +960,8 @@ dependencies = [
  "serea-core",
  "serea-event-bus",
  "serea-protocol",
+ "serea-storage",
+ "sha2",
  "uniffi",
 ]
 

@@ -5,7 +5,8 @@
 use crate::memory_contract::{
     MemoryApiError, MemoryBackend, MemoryCandidate, MemoryKind, MemoryListRequest,
     MemoryListResult, MemoryOperationPreflight, MemoryOperationReceipt, MemoryOwnerCapability,
-    MemorySearchRequest, MemorySearchResult, MemorySourceMetadata, MemorySourceOrigin,
+    MemoryRecordMetadata, MemorySearchRequest, MemorySearchResult, MemorySourceMetadata,
+    MemorySourceOrigin,
 };
 use serea_protocol::DataClass;
 use serea_storage::{
@@ -56,7 +57,14 @@ where
         generation: u64,
         after_memory_id: Option<&str>,
         limit: u16,
-    ) -> Result<Vec<(MemoryCandidate, MemoryOperationReceipt)>, MemoryApiError> {
+    ) -> Result<
+        Vec<(
+            MemoryCandidate,
+            MemoryOperationReceipt,
+            MemoryRecordMetadata,
+        )>,
+        MemoryApiError,
+    > {
         let owner = capability.owner_binding();
         let now = self.clock.now_ms();
         let mut storage = self.storage.lock().map_err(|_| MemoryApiError::Storage)?;
@@ -66,7 +74,17 @@ where
             .list_active(owner, generation, now, after_memory_id, limit)
             .map_err(map_storage_error)?;
         rows.iter()
-            .map(|row| Self::open_record(&self.keys, &self.cipher, capability, row))
+            .map(|row| {
+                let (candidate, receipt) =
+                    Self::open_record(&self.keys, &self.cipher, capability, row)?;
+                let envelope = row.record().envelope();
+                let metadata = MemoryRecordMetadata::new(
+                    row.memory_id().to_owned(),
+                    envelope.created_at_ms(),
+                    envelope.expires_at_ms(),
+                )?;
+                Ok((candidate, receipt, metadata))
+            })
             .collect()
     }
 
@@ -252,11 +270,11 @@ where
         capability: &MemoryOwnerCapability,
         request: &MemorySearchRequest,
     ) -> Result<MemorySearchResult, MemoryApiError> {
-        let mut candidates = self
+        let mut rows = self
             .load_page(capability, request.generation(), None, 1000)?
             .into_iter()
-            .map(|(candidate, _)| candidate)
-            .filter(|candidate| {
+            .map(|(candidate, _, metadata)| (candidate, metadata))
+            .filter(|(candidate, _)| {
                 candidate
                     .body()
                     .to_lowercase()
@@ -264,9 +282,12 @@ where
             })
             .take(usize::from(request.limit()))
             .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| left.memory_id().cmp(right.memory_id()));
+        rows.sort_by(|left, right| left.0.memory_id().cmp(right.0.memory_id()));
         Ok(MemorySearchResult {
-            candidates,
+            candidates: rows
+                .iter()
+                .map(|(candidate, _)| candidate.clone())
+                .collect(),
             generation: request.generation(),
         })
     }
@@ -287,7 +308,11 @@ where
         rows.truncate(usize::from(request.limit()));
         let candidates = rows
             .iter()
-            .map(|(candidate, _)| candidate.clone())
+            .map(|(candidate, _, _)| candidate.clone())
+            .collect::<Vec<_>>();
+        let metadata = rows
+            .iter()
+            .map(|(_, _, metadata)| metadata.clone())
             .collect::<Vec<_>>();
         let next_cursor = has_more
             .then(|| {
@@ -296,7 +321,7 @@ where
                     .map(|candidate| candidate.memory_id().to_owned())
             })
             .flatten();
-        MemoryListResult::new(candidates, next_cursor, request.generation())
+        MemoryListResult::new_with_metadata(candidates, metadata, next_cursor, request.generation())
     }
 
     fn current_generation(
@@ -631,7 +656,8 @@ fn map_storage_error(error: MemoryProtectionError) -> MemoryApiError {
     }
 }
 
-#[cfg(all(test, feature = "p7-memory-integration-dev"))]
+#[cfg(test)]
+#[cfg(feature = "p7-memory-integration-dev")]
 mod tests {
     use super::{MemoryClock, ProtectedMemoryBackend, decode_record, encode_record};
     use crate::memory_contract::{
@@ -1126,6 +1152,25 @@ mod tests {
         )
         .unwrap();
 
+        let before_expiry = api
+            .list(
+                capability(MemoryAuthorizationPurpose::MemoryList),
+                &MemoryListRequest::new(1, None, 10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(before_expiry.metadata().len(), 1);
+        assert_eq!(
+            before_expiry.metadata()[0].memory_id(),
+            "memory-coastal-walks"
+        );
+        assert_eq!(before_expiry.metadata()[0].created_at_ms(), 1_000);
+        assert_eq!(
+            before_expiry.metadata()[0].expires_at_ms(),
+            MemoryRetentionKind::Episodic
+                .expiry_from_creation_ms(1_000)
+                .unwrap(),
+        );
+
         advance_clock.store(1_000 + 90 * 24 * 60 * 60 * 1_000 + 1, Ordering::SeqCst);
         assert_eq!(
             api.current_generation(capability(MemoryAuthorizationPurpose::MemoryList)),
@@ -1176,6 +1221,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_page.candidates(), &[fixture().0]);
+        assert_eq!(first_page.metadata().len(), 1);
+        assert_eq!(first_page.metadata()[0].memory_id(), "memory-coastal-walks");
         assert_eq!(first_page.next_cursor(), Some("memory-coastal-walks"));
         let second_page = api
             .list(
@@ -1184,6 +1231,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second_page.candidates(), &[second_candidate]);
+        assert_eq!(second_page.metadata().len(), 1);
+        assert_eq!(second_page.metadata()[0].memory_id(), "memory-z-park");
         assert_eq!(second_page.next_cursor(), None);
 
         assert_eq!(

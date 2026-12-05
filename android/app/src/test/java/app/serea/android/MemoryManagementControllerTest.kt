@@ -68,6 +68,100 @@ class MemoryManagementControllerTest {
         assertEquals(3L, afterForget.snapshot.generation)
     }
 
+    private class RecordingOwnerAuth(
+        private val allowed: Boolean,
+        private val wrongScope: Boolean = false,
+    ) : MemoryManagementOwnerAuthPort {
+        val operations = mutableListOf<MemoryManagementOperation>()
+        override suspend fun authorize(operation: MemoryManagementOperation) =
+            if (allowed) {
+                operations += operation
+                MemoryManagementOwnerAuthorization.Granted(
+                    MemoryManagementOwnerCapability(
+                        operation = if (wrongScope) MemoryManagementOperation.Search else operation,
+                        opaqueToken = "synthetic-capability",
+                    ),
+                )
+            } else {
+                operations += operation
+                MemoryManagementOwnerAuthorization.Denied
+            }
+    }
+
+    private class RecordingCore : MemoryManagementCorePort {
+        var calls = 0
+        private fun read() = MemoryManagementReadResult.Ready(MemoryManagementSnapshot(4, emptyList()))
+        private fun mutation() = MemoryManagementMutationResult.Applied(5)
+        override suspend fun list(capability: MemoryManagementOwnerCapability): MemoryManagementReadResult {
+            calls++
+            return read()
+        }
+        override suspend fun search(capability: MemoryManagementOwnerCapability, query: String): MemoryManagementReadResult {
+            calls++
+            return read()
+        }
+        override suspend fun delete(
+            capability: MemoryManagementOwnerCapability,
+            memoryId: String,
+            expectedGeneration: Long,
+        ): MemoryManagementMutationResult {
+            calls++
+            return mutation()
+        }
+        override suspend fun forget(
+            capability: MemoryManagementOwnerCapability,
+            expectedGeneration: Long,
+        ): MemoryManagementMutationResult {
+            calls++
+            return mutation()
+        }
+    }
+
+    @Test fun repositoryObtainsFreshOwnerAuthorizationBeforeEachOperation() = runBlocking {
+        val auth = RecordingOwnerAuth(allowed = true)
+        val core = RecordingCore()
+        val repository = AuthenticatedMemoryManagementRepository(auth, core)
+
+        repository.list()
+        repository.search("synthetic")
+        repository.delete("memory-a", 4)
+        repository.forget(4)
+
+        assertEquals(
+            listOf(
+                MemoryManagementOperation.List,
+                MemoryManagementOperation.Search,
+                MemoryManagementOperation.Delete,
+                MemoryManagementOperation.Forget,
+            ),
+            auth.operations,
+        )
+        assertEquals(4, core.calls)
+    }
+
+    @Test fun deniedOwnerAuthorizationNeverCallsCore() = runBlocking {
+        val auth = RecordingOwnerAuth(allowed = false)
+        val core = RecordingCore()
+        val repository = AuthenticatedMemoryManagementRepository(auth, core)
+
+        assertEquals(MemoryManagementReadResult.Unauthorized, repository.list())
+        assertEquals(
+            MemoryManagementMutationResult.Unauthorized,
+            repository.delete("memory-a", 4),
+        )
+        assertEquals(0, core.calls)
+    }
+
+    @Test fun mismatchedOwnerCapabilityPurposeNeverCallsCore() = runBlocking {
+        val auth = RecordingOwnerAuth(allowed = true, wrongScope = true)
+        val core = RecordingCore()
+        val repository = AuthenticatedMemoryManagementRepository(auth, core)
+
+        assertEquals(MemoryManagementReadResult.Unauthorized, repository.list())
+        assertEquals(MemoryManagementMutationResult.Unauthorized, repository.forget(4))
+        assertEquals(0, core.calls)
+    }
+
     @Test fun disabledRepositoryNeverExposesItemsOrMutations() = runBlocking {
         val controller = MemoryManagementController(DisabledMemoryManagementRepository)
         controller.refresh()

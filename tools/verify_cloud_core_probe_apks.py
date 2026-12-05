@@ -18,6 +18,8 @@ REQUIRED_METHODS = (
      "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"),
     ("Lapp/serea/android/EmbeddedCoreChatHistoryIntegrationTest;",
      "completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"),
+    ("Lapp/serea/android/SyntheticMemoryManagementNativeIntegrationTest;",
+     "genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration"),
 )
 METHODS = tuple(
     descriptor.replace("/", ".").removesuffix(";").removeprefix("L") + "#" + name
@@ -120,7 +122,7 @@ def build_provenance(*, target: Path, test: Path, aapt: Path, apksigner: Path,
         raise ValueError("Target and instrumentation APK certificates differ")
     return {
         "schema": 1,
-        "purpose": "SYNTHETIC_CLOUD_CORE_LOOPBACK_AND_OWNER_FIXED_PROBE_CANDIDATE",
+        "purpose": "SYNTHETIC_CLOUD_CORE_AND_MEMORY_API_INTEGRATION",
         "source_commit": source_sha,
         "build_checkout_commit": build_sha,
         "build_tree": build_tree,

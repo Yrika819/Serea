@@ -11,7 +11,7 @@ internal data class MemoryManagementRecord(
     val summary: String,
     val kind: String,
     val classification: String,
-    val createdAtMs: Long,
+    val createdAtMs: Long?,
     val expiresAtMs: Long?,
 )
 
@@ -44,6 +44,120 @@ internal interface MemoryManagementRepository {
     suspend fun search(query: String): MemoryManagementReadResult
     suspend fun delete(memoryId: String, expectedGeneration: Long): MemoryManagementMutationResult
     suspend fun forget(expectedGeneration: Long): MemoryManagementMutationResult
+}
+
+internal enum class MemoryManagementOperation {
+    List,
+    Search,
+    Delete,
+    Forget,
+}
+
+internal class MemoryManagementOwnerCapability internal constructor(
+    internal val operation: MemoryManagementOperation,
+    internal val opaqueToken: String,
+) {
+    init {
+        require(
+            opaqueToken.length in 1..128 && opaqueToken.all {
+                it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "._:-"
+            },
+        )
+    }
+
+    override fun toString() = "MemoryManagementOwnerCapability([REDACTED])"
+}
+
+internal sealed interface MemoryManagementOwnerAuthorization {
+    data class Granted(val capability: MemoryManagementOwnerCapability) : MemoryManagementOwnerAuthorization
+    data object Denied : MemoryManagementOwnerAuthorization
+    data object Disabled : MemoryManagementOwnerAuthorization
+    data object Failed : MemoryManagementOwnerAuthorization
+}
+
+/** Fresh host authentication is requested separately for every operation. */
+internal fun interface MemoryManagementOwnerAuthPort {
+    suspend fun authorize(operation: MemoryManagementOperation): MemoryManagementOwnerAuthorization
+}
+
+/** Native boundary that must consume the exact capability supplied by the Owner auth port. */
+internal interface MemoryManagementCorePort {
+    suspend fun list(capability: MemoryManagementOwnerCapability): MemoryManagementReadResult
+    suspend fun search(
+        capability: MemoryManagementOwnerCapability,
+        query: String,
+    ): MemoryManagementReadResult
+    suspend fun delete(
+        capability: MemoryManagementOwnerCapability,
+        memoryId: String,
+        expectedGeneration: Long,
+    ): MemoryManagementMutationResult
+    suspend fun forget(
+        capability: MemoryManagementOwnerCapability,
+        expectedGeneration: Long,
+    ): MemoryManagementMutationResult
+}
+
+/** Adapter that ensures authorization happens before each native read or mutation. */
+internal class AuthenticatedMemoryManagementRepository(
+    private val ownerAuth: MemoryManagementOwnerAuthPort,
+    private val core: MemoryManagementCorePort,
+) : MemoryManagementRepository {
+    override suspend fun list() = read(MemoryManagementOperation.List) { core.list(it) }
+
+    override suspend fun search(query: String) = read(MemoryManagementOperation.Search) {
+        core.search(it, query)
+    }
+
+    override suspend fun delete(memoryId: String, expectedGeneration: Long) =
+        mutation(MemoryManagementOperation.Delete) { core.delete(it, memoryId, expectedGeneration) }
+
+    override suspend fun forget(expectedGeneration: Long) =
+        mutation(MemoryManagementOperation.Forget) { core.forget(it, expectedGeneration) }
+
+    private suspend fun authorization(operation: MemoryManagementOperation) = try {
+        ownerAuth.authorize(operation)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        MemoryManagementOwnerAuthorization.Failed
+    }
+
+    private suspend fun read(
+        operation: MemoryManagementOperation,
+        call: suspend (MemoryManagementOwnerCapability) -> MemoryManagementReadResult,
+    ): MemoryManagementReadResult = when (val auth = authorization(operation)) {
+        is MemoryManagementOwnerAuthorization.Granted -> if (auth.capability.operation != operation) {
+            MemoryManagementReadResult.Unauthorized
+        } else try {
+            call(auth.capability)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            MemoryManagementReadResult.Failed
+        }
+        MemoryManagementOwnerAuthorization.Denied -> MemoryManagementReadResult.Unauthorized
+        MemoryManagementOwnerAuthorization.Disabled -> MemoryManagementReadResult.Disabled
+        MemoryManagementOwnerAuthorization.Failed -> MemoryManagementReadResult.Failed
+    }
+
+    private suspend fun mutation(
+        operation: MemoryManagementOperation,
+        call: suspend (MemoryManagementOwnerCapability) -> MemoryManagementMutationResult,
+    ): MemoryManagementMutationResult = when (val auth = authorization(operation)) {
+        is MemoryManagementOwnerAuthorization.Granted -> if (auth.capability.operation != operation) {
+            MemoryManagementMutationResult.Unauthorized
+        } else try {
+            call(auth.capability)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            MemoryManagementMutationResult.Failed
+        }
+        MemoryManagementOwnerAuthorization.Denied -> MemoryManagementMutationResult.Unauthorized
+        MemoryManagementOwnerAuthorization.Disabled -> MemoryManagementMutationResult.Disabled
+        MemoryManagementOwnerAuthorization.Failed -> MemoryManagementMutationResult.Failed
+    }
 }
 
 internal object DisabledMemoryManagementRepository : MemoryManagementRepository {

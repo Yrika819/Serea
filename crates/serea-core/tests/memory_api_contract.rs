@@ -1,8 +1,8 @@
 use serea_core::memory_contract::{
     MemoryApi, MemoryApiError, MemoryAuthorizationPurpose, MemoryBackend, MemoryCandidate,
     MemoryCandidateError, MemoryKind, MemoryListRequest, MemoryListResult, MemoryOperationReceipt,
-    MemoryOwnerAuthenticator, MemoryOwnerCapability, MemorySearchRequest, MemorySearchResult,
-    MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
+    MemoryOwnerAuthenticator, MemoryOwnerCapability, MemoryRecordMetadata, MemorySearchRequest,
+    MemorySearchResult, MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
 };
 use serea_protocol::DataClass;
 use serea_storage::MemoryRetentionKind;
@@ -120,6 +120,49 @@ fn list_requires_its_own_owner_capability_and_validates_bounded_pages() {
     assert_eq!(
         MemoryListRequest::new(3, Some("bad/id".into()), 10),
         Err(MemoryApiError::InvalidRequest)
+    );
+}
+
+#[test]
+fn list_lifecycle_metadata_is_valid_and_bound_to_the_matching_candidate() {
+    let candidate = MemoryCandidate::new(
+        "memory-metadata-1".into(),
+        "synthetic metadata fixture".into(),
+        MemoryKind::Episodic,
+        vec![provenance(
+            DataClass::Personal,
+            MemorySourceOrigin::UserAuthored,
+        )],
+    )
+    .unwrap();
+    let metadata = MemoryRecordMetadata::new("memory-metadata-1".into(), 100, 200).unwrap();
+    let result =
+        MemoryListResult::new_with_metadata(vec![candidate.clone()], vec![metadata], None, 3)
+            .unwrap();
+    assert_eq!(result.metadata()[0].memory_id(), candidate.memory_id());
+    assert_eq!(result.metadata()[0].created_at_ms(), 100);
+    assert_eq!(result.metadata()[0].expires_at_ms(), 200);
+    assert_eq!(
+        MemoryRecordMetadata::new("memory-metadata-1".into(), 200, 200),
+        Err(MemoryApiError::InvalidRequest),
+    );
+    assert_eq!(
+        MemoryListResult::new_with_metadata(
+            vec![candidate.clone()],
+            Vec::new(),
+            None,
+            3,
+        ),
+        Err(MemoryApiError::InvalidRequest),
+    );
+    assert_eq!(
+        MemoryListResult::new_with_metadata(
+            vec![candidate],
+            vec![MemoryRecordMetadata::new("memory-other".into(), 100, 200).unwrap()],
+            None,
+            3,
+        ),
+        Err(MemoryApiError::InvalidRequest),
     );
 }
 

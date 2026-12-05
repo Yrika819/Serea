@@ -228,7 +228,9 @@ data class MemoryRuntimeOutboxRow(
             digest.matches(identityDigest) && digest.matches(lineageDigest) &&
             sourceGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
             nextAttemptAtMs >= 0 && (leaseUntilMs == null || leaseUntilMs >= 0) &&
-            state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED")
+            state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED") &&
+            ((state == "CLAIMED" && leaseToken != null && leaseUntilMs != null) ||
+                (state != "CLAIMED" && leaseToken == null && leaseUntilMs == null))
     }
 
     override fun toString(): String = "MemoryRuntimeOutboxRow([REDACTED])"

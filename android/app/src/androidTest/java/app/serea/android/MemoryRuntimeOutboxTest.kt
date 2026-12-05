@@ -61,6 +61,7 @@ class MemoryRuntimeOutboxTest {
         val claimed = dao.claimMemoryRuntimeOperation(row.operationId, nowMs = 50, leaseToken = "lease-A", leaseUntilMs = 100)
         assertNotNull(claimed)
         assertEquals("CLAIMED", claimed?.state)
+        assertTrue(checkNotNull(claimed).isValid())
         assertFalse(dao.acknowledgeMemoryRuntimeOperation(
             row.operationId, "wrong-lease", row.identityDigest, row.lineageDigest,
             row.sourceGeneration, row.contractVersion,

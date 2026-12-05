@@ -293,6 +293,7 @@ internal class ChatViewModel(
     initialConversation: Conversation? = null,
     private val completedTurnObserver: CompletedTurnObserver? = null,
     private val memoryContextPort: MemoryContextPort = DisabledMemoryContextPort,
+    private val memoryRuntimeOutboxObserver: CompletedTurnObserver? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -601,12 +602,16 @@ internal class ChatViewModel(
                     }
                     if (historyRepository != null && turnFinalized && activeMessageId == userMessage.id &&
                         mutableState.value.conversation.id == conversationId) {
+                        val completedIdentity = CompletedTurnIdentity(conversationId, userMessage.id, assistant.id)
                         try {
-                            completedTurnObserver?.onCompleted(
-                                CompletedTurnIdentity(conversationId, userMessage.id, assistant.id),
-                            )
+                            completedTurnObserver?.onCompleted(completedIdentity)
                         } catch (_: Exception) {
                             // Observer failures must not change the completed Chat result.
+                        }
+                        try {
+                            memoryRuntimeOutboxObserver?.onCompleted(completedIdentity)
+                        } catch (_: Exception) {
+                            // Durable outbox admission is best-effort and never downgrades completed Chat.
                         }
                     }
                 }

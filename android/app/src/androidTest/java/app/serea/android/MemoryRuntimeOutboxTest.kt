@@ -77,6 +77,36 @@ class MemoryRuntimeOutboxTest {
         assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
     }
 
+    @Test fun completedTurnObserverEnqueuesOnlyMatchingContentFreeIdentity() = runBlocking {
+        val dao = open().historyDao()
+        val turn = CompletedTurnIdentity(
+            conversationId = "conversation-alpha",
+            userMessageId = "user-message-alpha",
+            assistantMessageId = "assistant-message-alpha",
+        )
+        val expected = row()
+        val observer = RoomMemoryRuntimeOutboxObserver(
+            dao,
+            MemoryRuntimeOutboxIdentityPort { expected },
+        )
+
+        observer.onCompleted(turn)
+        assertEquals(expected, dao.memoryRuntimeOperation(expected.operationId))
+        assertFalse(checkNotNull(dao.memoryRuntimeOperation(expected.operationId)).toString().contains("hello"))
+
+        val badRow = expected.copy(
+            operationId = "memory-op-mismatch",
+            assistantMessageId = "other-assistant",
+        )
+        val mismatched = RoomMemoryRuntimeOutboxObserver(
+            dao,
+            MemoryRuntimeOutboxIdentityPort { badRow },
+        )
+        val rejected = runCatching { mismatched.onCompleted(turn) }.isFailure
+        assertTrue(rejected)
+        assertNull(dao.memoryRuntimeOperation(badRow.operationId))
+    }
+
     @Test fun processorAcknowledgesRoomBackedCoreReceipt() = runBlocking {
         val dao = open().historyDao()
         val row = row().copy(nextAttemptAtMs = 50)

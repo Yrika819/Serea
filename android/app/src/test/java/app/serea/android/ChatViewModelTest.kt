@@ -157,12 +157,14 @@ class ChatViewModelTest {
     @Test fun completedTurnObserverRunsOnlyAfterHistoryCommit() = runTest(dispatcher) {
         val history = BlockingCompleteHistory()
         val observed = mutableListOf<CompletedTurnIdentity>()
+        val outboxObserved = mutableListOf<CompletedTurnIdentity>()
         val vm = ChatViewModel(
             modelChat = object : ModelChatPort {
                 override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
             },
             historyRepository = history,
             completedTurnObserver = CompletedTurnObserver { observed += it },
+            memoryRuntimeOutboxObserver = CompletedTurnObserver { outboxObserved += it },
             initialConversation = Conversation(id = "observer-conversation"),
         )
         vm.updateInput("hello")
@@ -171,12 +173,15 @@ class ChatViewModelTest {
         history.completeStarted.await()
 
         assertTrue(observed.isEmpty())
+        assertTrue(outboxObserved.isEmpty())
         assertEquals(null, history.persistedAssistant)
 
         history.releaseComplete.complete(Unit)
         advanceUntilIdle()
 
         assertEquals(1, observed.size)
+        assertEquals(1, outboxObserved.size)
+        assertEquals(observed.single(), outboxObserved.single())
         assertEquals(
             CompletedTurnIdentity(
                 conversationId = vm.state.value.conversation.id,

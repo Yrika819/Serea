@@ -30,7 +30,7 @@ class MemoryRuntimeOutboxTest {
 
     private fun open(name: String = "serea-memory-runtime-${UUID.randomUUID()}.db") =
         Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12)
             .build().also {
                 database = it
                 databaseName = name
@@ -77,6 +77,49 @@ class MemoryRuntimeOutboxTest {
         assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
     }
 
+    @Test fun conversationDeletionAdvancesRuntimeFenceAndRevokesQueuedTurn() = runBlocking {
+        val dao = open().historyDao()
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-user-message",
+                classification = "PERSONAL",
+                createdAt = 1,
+                status = "PENDING",
+            ),
+        )
+        val operation = row().copy(
+            sourceGeneration = 1,
+            conversationId = "conversation-alpha",
+            userMessageId = "user-message-alpha",
+            assistantMessageId = "assistant-message-alpha",
+        )
+        dao.completePendingTurn(
+            "user-message-alpha",
+            MessageRow(
+                id = "assistant-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "ASSISTANT",
+                encryptedBody = "encrypted-assistant-message",
+                classification = "PERSONAL",
+                createdAt = 2,
+                status = "COMPLETED",
+            ),
+            memoryRuntimeOperation = operation,
+        )
+        dao.deleteConversationAndMessages("conversation-alpha", at = 3)
+
+        val fence = checkNotNull(dao.memoryRuntimeGeneration("conversation-alpha"))
+        assertEquals(2, fence.sourceGeneration)
+        assertEquals(2, fence.revokedBeforeGeneration)
+        assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
+        assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
+    }
+
     @Test fun completePendingTurnEnqueuesMemoryOperationAtomically() = runBlocking {
         val dao = open().historyDao()
         dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
@@ -91,7 +134,7 @@ class MemoryRuntimeOutboxTest {
                 status = "PENDING",
             ),
         )
-        val operation = row()
+        val operation = row().copy(sourceGeneration = 1)
         val assistant = MessageRow(
             id = "assistant-message-alpha",
             conversationId = "conversation-alpha",
@@ -107,7 +150,42 @@ class MemoryRuntimeOutboxTest {
         assertEquals("COMPLETED", dao.messageStatus("user-message-alpha", "conversation-alpha"))
         assertEquals(assistant, dao.message("assistant-message-alpha"))
         assertEquals(operation, dao.memoryRuntimeOperation(operation.operationId))
+        assertEquals(
+            MemoryRuntimeGenerationRow("conversation-alpha", sourceGeneration = 1, revokedBeforeGeneration = 0),
+            dao.memoryRuntimeGeneration("conversation-alpha"),
+        )
+        assertEquals(2L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
         assertFalse(checkNotNull(dao.memoryRuntimeOperation(operation.operationId)).toString().contains("encrypted-assistant-message"))
+
+        val secondOperation = operation.copy(
+            operationId = "memory-op-${"d".repeat(32)}",
+            userMessageId = "user-message-beta",
+            assistantMessageId = "assistant-message-beta",
+            sourceGeneration = 2,
+        )
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-beta",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-second-user-message",
+                classification = "PERSONAL",
+                createdAt = 3,
+                status = "PENDING",
+            ),
+        )
+        dao.completePendingTurn(
+            "user-message-beta",
+            assistant.copy(
+                id = "assistant-message-beta",
+                encryptedBody = "encrypted-second-assistant-message",
+                createdAt = 4,
+            ),
+            memoryRuntimeOperation = secondOperation,
+        )
+        assertEquals(2L, dao.memoryRuntimeGeneration("conversation-alpha")?.sourceGeneration)
+        assertEquals("PENDING", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertEquals(secondOperation, dao.memoryRuntimeOperation(secondOperation.operationId))
     }
 
     @Test fun invalidOutboxIdentityRollsBackBothTurnAndOperation() = runBlocking {
@@ -124,7 +202,7 @@ class MemoryRuntimeOutboxTest {
                 status = "PENDING",
             ),
         )
-        val operation = row().copy(assistantMessageId = "mismatched-assistant")
+        val operation = row().copy(sourceGeneration = 1, assistantMessageId = "mismatched-assistant")
         val assistant = MessageRow(
             id = "assistant-message-alpha",
             conversationId = "conversation-alpha",

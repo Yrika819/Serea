@@ -588,11 +588,21 @@ internal class ChatViewModel(
                     val assistantRecord = assistant.toStoredMessage(conversationId)
                     val completedIdentity = CompletedTurnIdentity(conversationId, userMessage.id, assistant.id)
                     val operation = if (historyRepository != null) {
-                        try {
-                            memoryRuntimeOutboxIdentityPort?.identityFor(completedIdentity)
-                                ?.takeIf { it.matchesCompletedTurn(completedIdentity) }
+                        val nextSourceGeneration = try {
+                            historyRepository.nextMemoryRuntimeSourceGeneration(conversationId)
                         } catch (_: Exception) {
                             null
+                        }
+                        if (nextSourceGeneration == null || nextSourceGeneration <= 0L) {
+                            null
+                        } else {
+                            try {
+                                memoryRuntimeOutboxIdentityPort
+                                    ?.identityFor(completedIdentity, nextSourceGeneration)
+                                    ?.takeIf { it.matchesCompletedTurn(completedIdentity, nextSourceGeneration) }
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
                     } else {
                         null

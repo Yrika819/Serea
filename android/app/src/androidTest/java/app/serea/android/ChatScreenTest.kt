@@ -486,7 +486,7 @@ class ChatScreenTest {
         compose.onNodeWithTag("memory-management-status")
             .performScrollTo()
             .assertIsDisplayed()
-            .assertTextContains("Memoryは無効です")
+            .assertTextContains("Memoryは無効です", substring = true)
         compose.onNodeWithTag("memory-forget-all")
             .performScrollTo()
             .assertIsNotEnabled()

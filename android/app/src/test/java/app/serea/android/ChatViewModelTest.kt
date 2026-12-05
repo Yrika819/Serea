@@ -78,6 +78,7 @@ class ChatViewModelTest {
         var getCalls = 0
 
         override suspend fun list() = emptyList<StoredConversation>()
+        override suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String) = 1L
         override suspend fun get(id: String): StoredConversation? {
             getCalls += 1
             return null
@@ -177,14 +178,14 @@ class ChatViewModelTest {
             },
             historyRepository = history,
             completedTurnObserver = CompletedTurnObserver { observed += it },
-            memoryRuntimeOutboxIdentityPort = MemoryRuntimeOutboxIdentityPort { turn ->
+            memoryRuntimeOutboxIdentityPort = MemoryRuntimeOutboxIdentityPort { turn, sourceGeneration ->
                 MemoryRuntimeOutboxRow(
                     operationId = turn.assistantMessageId,
                     ownerBinding = "a".repeat(64),
                     conversationId = turn.conversationId,
                     userMessageId = turn.userMessageId,
                     assistantMessageId = turn.assistantMessageId,
-                    sourceGeneration = 1,
+                    sourceGeneration = sourceGeneration,
                     contractVersion = 1,
                     identityDigest = "b".repeat(64),
                     lineageDigest = "c".repeat(64),

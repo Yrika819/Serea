@@ -23,6 +23,8 @@ pub enum MemoryAuthorizationPurpose {
     MemoryRegister,
     /// Retrieve and search stored Memory.
     MemorySearch,
+    /// List stored Memory for owner management.
+    MemoryList,
     /// Remove one Memory item.
     MemoryDelete,
     /// Remove all Memory in the authenticated owner scope.
@@ -142,6 +144,114 @@ impl fmt::Debug for MemorySearchRequest {
     }
 }
 
+/// Bounded stable-page request for authenticated Owner Memory management.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryListRequest {
+    generation: u64,
+    after_memory_id: Option<String>,
+    limit: u16,
+}
+
+impl MemoryListRequest {
+    /// Construct a bounded page request. The cursor is an opaque canonical ID.
+    pub fn new(
+        generation: u64,
+        after_memory_id: Option<String>,
+        limit: u16,
+    ) -> Result<Self, MemoryApiError> {
+        if generation == 0
+            || limit == 0
+            || limit > 1000
+            || after_memory_id
+                .as_deref()
+                .is_some_and(|id| !valid_identifier(id))
+        {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        Ok(Self {
+            generation,
+            after_memory_id,
+            limit,
+        })
+    }
+
+    /// Expected current Owner generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Last returned ID, if paging after a prior stable page.
+    pub fn after_memory_id(&self) -> Option<&str> {
+        self.after_memory_id.as_deref()
+    }
+    /// Maximum number of records in the response.
+    pub fn limit(&self) -> u16 {
+        self.limit
+    }
+}
+
+impl fmt::Debug for MemoryListRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryListRequest([CURSOR REDACTED])")
+    }
+}
+
+/// Generic response from authenticated Owner Memory listing.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryListResult {
+    candidates: Vec<MemoryCandidate>,
+    next_cursor: Option<String>,
+    generation: u64,
+}
+
+impl MemoryListResult {
+    /// Construct a stable ordered page; a continuation cursor must equal its last ID.
+    pub fn new(
+        candidates: Vec<MemoryCandidate>,
+        next_cursor: Option<String>,
+        generation: u64,
+    ) -> Result<Self, MemoryApiError> {
+        if generation == 0
+            || next_cursor
+                .as_deref()
+                .is_some_and(|id| !valid_identifier(id))
+            || candidates
+                .windows(2)
+                .any(|pair| pair[0].memory_id() >= pair[1].memory_id())
+            || next_cursor.as_deref().is_some_and(|cursor| {
+                candidates
+                    .last()
+                    .is_none_or(|last| last.memory_id() != cursor)
+            })
+        {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        Ok(Self {
+            candidates,
+            next_cursor,
+            generation,
+        })
+    }
+
+    /// Owner-scoped page contents with source lineage preserved.
+    pub fn candidates(&self) -> &[MemoryCandidate] {
+        &self.candidates
+    }
+    /// Cursor for the next page, if additional records exist.
+    pub fn next_cursor(&self) -> Option<&str> {
+        self.next_cursor.as_deref()
+    }
+    /// Generation used for this listing fence.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl fmt::Debug for MemoryListResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryListResult([ITEMS REDACTED])")
+    }
+}
+
 /// Generic response from authenticated Memory search.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemorySearchResult {
@@ -189,6 +299,13 @@ pub trait MemoryBackend {
         capability: &MemoryOwnerCapability,
         request: &MemorySearchRequest,
     ) -> Result<MemorySearchResult, MemoryApiError>;
+
+    /// List one stable page of the authenticated owner's active items.
+    fn list(
+        &self,
+        capability: &MemoryOwnerCapability,
+        request: &MemoryListRequest,
+    ) -> Result<MemoryListResult, MemoryApiError>;
 
     /// Record deletion intent/tombstone before acknowledging the deletion request.
     fn delete(
@@ -264,6 +381,47 @@ impl<B: MemoryBackend> MemoryApi<B> {
             .any(|candidate| !candidate.is_bound_to(capability.owner_id()))
         {
             return Err(MemoryApiError::Unauthorized);
+        }
+        Ok(result)
+    }
+
+    /// List a stable, bounded page for owner-authorized Memory management.
+    pub fn list(
+        &self,
+        capability: MemoryOwnerCapability,
+        request: &MemoryListRequest,
+    ) -> Result<MemoryListResult, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryList)?;
+        let result = self.backend.list(&capability, request)?;
+        if result.generation != request.generation() {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        if result
+            .candidates
+            .iter()
+            .any(|candidate| !candidate.is_bound_to(capability.owner_id()))
+        {
+            return Err(MemoryApiError::Unauthorized);
+        }
+        if result.candidates.len() > usize::from(request.limit())
+            || result.candidates.iter().any(|candidate| {
+                request
+                    .after_memory_id()
+                    .is_some_and(|cursor| candidate.memory_id() <= cursor)
+            })
+            || result
+                .candidates
+                .windows(2)
+                .any(|pair| pair[0].memory_id() >= pair[1].memory_id())
+            || result.next_cursor.as_deref().is_some_and(|cursor| {
+                result.candidates.len() != usize::from(request.limit())
+                    || result
+                        .candidates
+                        .last()
+                        .is_none_or(|last| last.memory_id() != cursor)
+            })
+        {
+            return Err(MemoryApiError::InvalidRequest);
         }
         Ok(result)
     }

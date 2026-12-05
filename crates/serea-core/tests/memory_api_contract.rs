@@ -1,8 +1,8 @@
 use serea_core::memory_contract::{
     MemoryApi, MemoryApiError, MemoryAuthorizationPurpose, MemoryBackend, MemoryCandidate,
-    MemoryCandidateError, MemoryKind, MemoryOperationReceipt, MemoryOwnerAuthenticator,
-    MemoryOwnerCapability, MemorySearchRequest, MemorySearchResult, MemorySourceMetadata,
-    MemorySourceOrigin, preflight_memory_operation,
+    MemoryCandidateError, MemoryKind, MemoryListRequest, MemoryListResult, MemoryOperationReceipt,
+    MemoryOwnerAuthenticator, MemoryOwnerCapability, MemorySearchRequest, MemorySearchResult,
+    MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
 };
 use serea_protocol::DataClass;
 use serea_storage::MemoryRetentionKind;
@@ -54,6 +54,14 @@ impl MemoryBackend for EmptyBackend {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(receipt)
     }
+    fn list(
+        &self,
+        _: &MemoryOwnerCapability,
+        request: &MemoryListRequest,
+    ) -> Result<MemoryListResult, MemoryApiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        MemoryListResult::new(vec![], None, request.generation())
+    }
     fn search(
         &self,
         _: &MemoryOwnerCapability,
@@ -81,6 +89,38 @@ impl MemoryBackend for EmptyBackend {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(generation + 1)
     }
+}
+
+#[test]
+fn list_requires_its_own_owner_capability_and_validates_bounded_pages() {
+    let backend = EmptyBackend::default();
+    let calls = backend.calls.clone();
+    let api = MemoryApi::new(backend);
+    let request = MemoryListRequest::new(3, None, 10).unwrap();
+    assert_eq!(
+        api.list(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemorySearch),
+            &request
+        ),
+        Err(MemoryApiError::Unauthorized)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        api.list(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemoryList),
+            &request
+        ),
+        Ok(MemoryListResult::new(vec![], None, 3).unwrap())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        MemoryListRequest::new(0, None, 10),
+        Err(MemoryApiError::InvalidRequest)
+    );
+    assert_eq!(
+        MemoryListRequest::new(3, Some("bad/id".into()), 10),
+        Err(MemoryApiError::InvalidRequest)
+    );
 }
 
 #[test]
@@ -209,6 +249,13 @@ impl MemoryBackend for ForeignSearchBackend {
     ) -> Result<MemorySearchResult, MemoryApiError> {
         Ok(self.0.clone())
     }
+    fn list(
+        &self,
+        _: &MemoryOwnerCapability,
+        _: &MemoryListRequest,
+    ) -> Result<MemoryListResult, MemoryApiError> {
+        MemoryListResult::new(self.0.candidates.clone(), None, self.0.generation)
+    }
     fn delete(
         &mut self,
         _: &MemoryOwnerCapability,
@@ -257,7 +304,7 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
     )
     .unwrap();
     let backend = ForeignSearchBackend(MemorySearchResult {
-        candidates: vec![foreign_candidate],
+        candidates: vec![foreign_candidate.clone()],
         generation: 8,
     });
     let api = MemoryApi::new(backend);
@@ -265,6 +312,17 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
     let request = MemorySearchRequest::new("synthetic query".into(), 8, 10).unwrap();
     assert_eq!(
         api.search(capability, &request),
+        Err(MemoryApiError::Unauthorized)
+    );
+    let list_api = MemoryApi::new(ForeignSearchBackend(MemorySearchResult {
+        candidates: vec![foreign_candidate],
+        generation: 8,
+    }));
+    assert_eq!(
+        list_api.list(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemoryList),
+            &MemoryListRequest::new(8, None, 10).unwrap(),
+        ),
         Err(MemoryApiError::Unauthorized)
     );
 }

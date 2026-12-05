@@ -330,6 +330,60 @@ impl MemoryBackend for SqliteTestBackend {
         })
     }
 
+    fn list(
+        &self,
+        capability: &MemoryOwnerCapability,
+        request: &MemoryListRequest,
+    ) -> Result<MemoryListResult, MemoryApiError> {
+        let owner = Self::owner_binding(capability.owner_id());
+        let connection = self.connection()?;
+        if Self::generation(&connection, &owner)? != request.generation() {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        let mut statement = connection
+            .prepare(
+                "SELECT id,body,kind,class FROM memory_records
+                 WHERE owner=?1 AND active=1 AND (?2 IS NULL OR id>?2)
+                 ORDER BY id COLLATE BINARY ASC LIMIT ?3",
+            )
+            .map_err(|_| MemoryApiError::Storage)?;
+        let rows = statement
+            .query_map(
+                params![
+                    owner.as_slice(),
+                    request.after_memory_id(),
+                    i64::from(request.limit()) + 1
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .map_err(|_| MemoryApiError::Storage)?;
+        let stored = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MemoryApiError::Storage)?;
+        let mut candidates = stored
+            .into_iter()
+            .map(|(id, body, kind, class)| {
+                Self::reconstruct(&connection, &owner, id, body, kind, class)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if candidates.len() > usize::from(request.limit()) {
+            candidates.truncate(usize::from(request.limit()));
+            candidates
+                .last()
+                .map(|candidate| candidate.memory_id().to_owned())
+        } else {
+            None
+        };
+        MemoryListResult::new(candidates, next_cursor, request.generation())
+    }
+
     fn delete(
         &mut self,
         capability: &MemoryOwnerCapability,
@@ -556,6 +610,22 @@ fn synthetic_sqlite_api_survives_writer_process_exit_and_fences_forget() {
         )
         .unwrap();
     assert_eq!(hits.candidates.len(), 2);
+    let first_page = api
+        .list(
+            capability(MemoryAuthorizationPurpose::MemoryList),
+            &MemoryListRequest::new(1, None, 1).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(first_page.candidates().len(), 1);
+    let cursor = first_page.next_cursor().unwrap().to_owned();
+    let second_page = api
+        .list(
+            capability(MemoryAuthorizationPurpose::MemoryList),
+            &MemoryListRequest::new(1, Some(cursor), 1).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(second_page.candidates().len(), 1);
+    assert!(second_page.next_cursor().is_none());
 
     let first_id = hits.candidates[0].memory_id().to_owned();
     let stale = prepare(

@@ -128,6 +128,14 @@ fn facade_rejects_wrong_capability_before_backend_mutation() {
 #[test]
 fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
     let source = provenance(DataClass::Personal, MemorySourceOrigin::UserAuthored);
+    let additional_source = MemorySourceMetadata::new(
+        "owner-synthetic-1",
+        "conversation-2",
+        "message-2",
+        DataClass::Personal,
+        MemorySourceOrigin::UserAuthored,
+    )
+    .unwrap();
     let preflight = preflight_memory_operation(
         "owner-synthetic-1",
         "conversation-1",
@@ -135,7 +143,7 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
         "assistant-message-1",
         3,
         1,
-        &[source],
+        &[source, additional_source],
     )
     .unwrap();
     let receipt = MemoryOperationReceipt::new(

@@ -6,7 +6,7 @@
 
 use crate::memory_contract::{
     MemoryCandidate, MemoryKind, MemorySourceError, MemorySourceMetadata, MemorySourceOrigin,
-    assess_memory_source_lineage,
+    assess_memory_source_lineage, extracted_candidate_id,
 };
 use serea_protocol::DataClass;
 use std::fmt;
@@ -243,7 +243,8 @@ pub fn extract_candidates(
             .iter()
             .map(|index| sources[*index].metadata)
             .collect::<Vec<_>>();
-        let id = format!("memory-{generation}-{ordinal}");
+        let id = extracted_candidate_id(owner_id, generation, &supporting, ordinal)
+            .ok_or(MemoryExtractionError::InvalidProposal)?;
         let candidate = MemoryCandidate::new(id, proposal.body, proposal.kind, supporting)
             .map_err(|_| MemoryExtractionError::CandidateRejected)?;
         candidates.push(candidate);
@@ -297,6 +298,7 @@ mod tests {
         ]);
         let candidates = extract_candidates(&model, &sources, 4).unwrap();
         assert_eq!(candidates.len(), 2);
+        assert_ne!(candidates[0].memory_id(), candidates[1].memory_id());
         assert_eq!(candidates[0].body(), "Prefers concise responses");
         assert_eq!(candidates[1].body(), "Enjoys trail running on Saturdays");
         assert_eq!(candidates[0].provenance().len(), 1);

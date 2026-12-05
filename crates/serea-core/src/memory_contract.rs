@@ -225,8 +225,7 @@ impl<B: MemoryBackend> MemoryApi<B> {
         receipt: MemoryOperationReceipt,
     ) -> Result<MemoryOperationReceipt, MemoryApiError> {
         capability.require(MemoryAuthorizationPurpose::MemoryRegister)?;
-        if candidate.lineage_identity(capability.owner_id(), preflight.source_generation())
-            != Some(preflight.lineage_identity())
+        if !preflight.covers_candidate(capability.owner_id(), &candidate)
             || receipt.identity_digest() != preflight.identity().as_bytes()
             || receipt.lineage_digest() != preflight.lineage_identity().as_bytes()
             || receipt.source_generation() != preflight.source_generation()
@@ -234,8 +233,14 @@ impl<B: MemoryBackend> MemoryApi<B> {
         {
             return Err(MemoryApiError::ReceiptMismatch);
         }
-        self.backend
-            .register(&capability, candidate, preflight, receipt)
+        let expected_receipt = receipt.clone();
+        let returned_receipt = self
+            .backend
+            .register(&capability, candidate, preflight, receipt)?;
+        if returned_receipt != expected_receipt {
+            return Err(MemoryApiError::ReceiptMismatch);
+        }
+        Ok(returned_receipt)
     }
 
     /// Retrieve a bounded, generation-fenced page for the authenticated owner.
@@ -273,10 +278,13 @@ impl<B: MemoryBackend> MemoryApi<B> {
         if !valid_identifier(memory_id) || expected_generation == 0 {
             return Err(MemoryApiError::InvalidRequest);
         }
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or(MemoryApiError::StaleGeneration)?;
         let generation = self
             .backend
             .delete(&capability, memory_id, expected_generation)?;
-        if generation <= expected_generation {
+        if generation != next_generation {
             return Err(MemoryApiError::StaleGeneration);
         }
         Ok(generation)
@@ -292,10 +300,13 @@ impl<B: MemoryBackend> MemoryApi<B> {
         if expected_generation == 0 {
             return Err(MemoryApiError::InvalidRequest);
         }
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or(MemoryApiError::StaleGeneration)?;
         let generation = self
             .backend
             .forget_owner(&capability, expected_generation)?;
-        if generation <= expected_generation {
+        if generation != next_generation {
             return Err(MemoryApiError::StaleGeneration);
         }
         Ok(generation)
@@ -336,6 +347,39 @@ fn hash_source_reference(owner: &str, conversation: &str, message: &str) -> [u8;
         add_field(&mut digest, index as u8 + 1, field.as_bytes());
     }
     digest.finalize().into()
+}
+
+pub(crate) fn extracted_candidate_id(
+    owner: &str,
+    generation: u64,
+    sources: &[MemorySourceMetadata],
+    ordinal: usize,
+) -> Option<String> {
+    if generation == 0 || assess_memory_source_lineage(sources).is_err() {
+        return None;
+    }
+    let owner_binding = hash_owner(owner);
+    let mut references = sources
+        .iter()
+        .map(|source| {
+            (source.owner_binding == owner_binding).then_some((
+                source.source_reference,
+                source.classification,
+                source.origin,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    references.sort_unstable_by_key(|(reference, _, _)| *reference);
+    if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+    let lineage = hash_lineage(owner, generation, &references);
+    let mut encoded = String::with_capacity(64);
+    for byte in lineage.as_bytes() {
+        use fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").ok()?;
+    }
+    Some(format!("memory-{encoded}-{ordinal}"))
 }
 
 fn hash_lineage(
@@ -639,28 +683,6 @@ impl MemoryCandidate {
             .iter()
             .all(|source| source.owner_binding == binding)
     }
-
-    fn lineage_identity(&self, owner_id: &str, generation: u64) -> Option<MemoryLineageIdentity> {
-        if generation == 0 || !self.is_bound_to(owner_id) {
-            return None;
-        }
-        let mut references = self
-            .provenance
-            .iter()
-            .map(|source| {
-                (
-                    source.source_reference,
-                    source.classification,
-                    source.origin,
-                )
-            })
-            .collect::<Vec<_>>();
-        references.sort_unstable_by_key(|(reference, _, _)| *reference);
-        if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return None;
-        }
-        Some(hash_lineage(owner_id, generation, &references))
-    }
 }
 
 impl fmt::Debug for MemoryCandidate {
@@ -803,13 +825,14 @@ pub fn assess_memory_source_lineage(
 /// callers must separately authenticate the owner and verify that the metadata
 /// describes the actual durable Chat rows before extraction, storage, retrieval,
 /// or dispatch.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct MemoryOperationPreflight {
     identity: MemoryOperationIdentity,
     lineage_identity: MemoryLineageIdentity,
     classification: DataClass,
     source_generation: u64,
     contract_version: u32,
+    source_metadata: Vec<MemorySourceMetadata>,
 }
 
 impl MemoryOperationPreflight {
@@ -837,6 +860,17 @@ impl MemoryOperationPreflight {
     pub fn contract_version(&self) -> u32 {
         self.contract_version
     }
+
+    fn covers_candidate(&self, owner_id: &str, candidate: &MemoryCandidate) -> bool {
+        let owner_binding = hash_owner(owner_id);
+        self.source_metadata
+            .iter()
+            .all(|source| source.owner_binding == owner_binding)
+            && candidate
+                .provenance
+                .iter()
+                .all(|candidate_source| self.source_metadata.contains(candidate_source))
+    }
 }
 
 impl fmt::Debug for MemoryOperationPreflight {
@@ -848,6 +882,7 @@ impl fmt::Debug for MemoryOperationPreflight {
             .field("classification", &self.classification)
             .field("source_generation", &self.source_generation)
             .field("contract_version", &self.contract_version)
+            .field("source_count", &self.source_metadata.len())
             .finish()
     }
 }
@@ -928,5 +963,6 @@ pub fn preflight_memory_operation(
         classification,
         source_generation: generation,
         contract_version,
+        source_metadata: sources.to_vec(),
     })
 }

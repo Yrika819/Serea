@@ -33,6 +33,7 @@ class ChatViewModelTest {
         sourceConversation: String = "source-conversation-a",
         text: String = "Synthetic remembered preference",
         classification: DataClassification = DataClassification.PERSONAL,
+        family: MemoryContextContractFamily = MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE,
     ): ContextMessage {
         val sourceMessageId = "memory-source-message"
         return ContextMessage(
@@ -43,11 +44,15 @@ class ChatViewModelTest {
             origin = DataOrigin.MEMORY,
             conversationId = sourceConversation,
             sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
-            memoryId = "mem-${"d".repeat(64)}",
+            memoryId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                "mem-${"d".repeat(64)}"
+            } else "memory-${"d".repeat(64)}-0",
             sourceConversationId = sourceConversation,
             memoryProvenance = MemoryContextProvenance(
                 ownerId = "own_${"0".repeat(31)}1",
-                operationId = "core-p7-dev-${"a".repeat(64)}",
+                operationId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                    "core-p7-dev-${"a".repeat(64)}"
+                } else "memory-op-${"a".repeat(32)}",
                 identityDigest = "b".repeat(64),
                 lineageDigest = "c".repeat(64),
                 sourceConversationId = sourceConversation,
@@ -59,6 +64,7 @@ class ChatViewModelTest {
                 sourceOrigin = DataOrigin.USER_AUTHORED,
                 expiresAtMillis = Long.MAX_VALUE,
                 contentSha256 = sha256Utf8(text),
+                contractFamily = family,
             ),
         )
     }
@@ -263,7 +269,10 @@ class ChatViewModelTest {
 
     @Test fun suppliedMemoryContextIsSentOnlyThroughTheBoundedChatRequest() = runTest(dispatcher) {
         val requests = mutableListOf<ModelChatRequest>()
-        val memory = trustedMemoryContext(targetConversation = "memory-follow-up")
+        val memory = trustedMemoryContext(
+            targetConversation = "memory-follow-up",
+            family = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+        )
         val vm = ChatViewModel(
             modelChat = object : ModelChatPort {
                 override suspend fun send(request: ModelChatRequest): ModelChatResponse {

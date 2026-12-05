@@ -70,6 +70,42 @@ class ChatContextBuilderTest {
         verificationStatus = ModelVerificationStatus.TEST_FIXTURE,
     )
 
+    @Test fun formalMemoryReceiptIdsAreAcceptedWithoutPromotingDevelopmentFixtureIds() {
+        val text = "Synthetic formal Memory API result"
+        val sourceMessageId = "source-message-1"
+        val target = "conversation-target"
+        val source = "conversation-source"
+        val context = ContextMessage(
+            role = MessageRole.SYSTEM,
+            text = text,
+            classification = DataClassification.PERSONAL,
+            sourceMessageId = sourceMessageId,
+            origin = DataOrigin.MEMORY,
+            conversationId = source,
+            sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
+            memoryId = "memory-${"d".repeat(64)}-0",
+            sourceConversationId = source,
+            memoryProvenance = MemoryContextProvenance(
+                ownerId = "own_${"0".repeat(31)}1",
+                operationId = "memory-op-${"a".repeat(32)}",
+                identityDigest = "b".repeat(64),
+                lineageDigest = "c".repeat(64),
+                sourceConversationId = source,
+                targetConversationId = target,
+                sourceMessageIds = listOf(sourceMessageId),
+                sourceGeneration = 4,
+                contractVersion = 1,
+                sourceClassification = DataClassification.PERSONAL,
+                sourceOrigin = DataOrigin.USER_AUTHORED,
+                expiresAtMillis = Long.MAX_VALUE,
+                contentSha256 = sha256Utf8(text),
+                contractFamily = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+            ),
+        )
+        assertTrue(context.isVerifiedMemoryFor(target))
+        assertFalse(context.isVerifiedMemoryFor("different-target"))
+    }
+
     @Test fun knownModelBudgetReservesOutputAndBodyThenKeepsNewestHistoryFirst() {
         val oldLineage = setOf(DataOrigin.USER_AUTHORED, DataOrigin.CALENDAR)
         val old = message("old", "o".repeat(100), lineage = oldLineage)

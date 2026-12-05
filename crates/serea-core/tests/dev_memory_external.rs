@@ -642,7 +642,7 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
 
     let after_forget = retry_transient_store_busy(|| reopened.reopen()).unwrap();
     assert_eq!(
-        after_forget.queue_completed(&conversation).unwrap(),
+        retry_transient_queue_lock(|| after_forget.queue_completed(&conversation)).unwrap(),
         request_id
     );
     let replay = retry_transient_queue_lock(|| after_forget.process_pending(&clock)).unwrap();
@@ -1085,8 +1085,8 @@ fn synthetic_conversation_text_is_extracted_separately_reopened_and_forgotten() 
             },
         ],
     };
-    let first_request = adapter.queue_completed(&first).unwrap();
-    let second_request = adapter.queue_completed(&second).unwrap();
+    let first_request = retry_transient_queue_lock(|| adapter.queue_completed(&first)).unwrap();
+    let second_request = retry_transient_queue_lock(|| adapter.queue_completed(&second)).unwrap();
     let results = retry_transient_queue_lock(|| adapter.process_pending(&clock)).unwrap();
     assert_eq!(results.len(), 2);
     assert!(

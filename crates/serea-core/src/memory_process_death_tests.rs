@@ -2,9 +2,10 @@
 //! This test adapter stores test-only plaintext and is never compiled into production.
 
 use super::*;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory_extraction::{
@@ -55,6 +56,9 @@ impl SqliteTestBackend {
 
     fn connection(&self) -> Result<Connection, MemoryApiError> {
         let connection = Connection::open(&self.path).map_err(|_| MemoryApiError::Storage)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| MemoryApiError::Storage)?;
         connection
             .execute_batch("PRAGMA synchronous=FULL;")
             .map_err(|_| MemoryApiError::Storage)?;
@@ -204,13 +208,13 @@ impl MemoryBackend for SqliteTestBackend {
     ) -> Result<MemoryOperationReceipt, MemoryApiError> {
         let owner = Self::owner_binding(capability.owner_id());
         let mut connection = self.connection()?;
-        Self::ensure_owner(&connection, &owner)?;
-        if Self::generation(&connection, &owner)? != preflight.source_generation() {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| MemoryApiError::Storage)?;
+        Self::ensure_owner(&transaction, &owner)?;
+        if Self::generation(&transaction, &owner)? != preflight.source_generation() {
             return Err(MemoryApiError::StaleGeneration);
         }
-        let transaction = connection
-            .transaction()
-            .map_err(|_| MemoryApiError::Storage)?;
         if let Some((identity, lineage, generation, version)) = transaction
             .query_row(
                 "SELECT identity,lineage,source_generation,contract_version
@@ -392,25 +396,31 @@ impl MemoryBackend for SqliteTestBackend {
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError> {
         let owner = Self::owner_binding(capability.owner_id());
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
         let transaction = connection
-            .unchecked_transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| MemoryApiError::Storage)?;
+        Self::ensure_owner(&transaction, &owner)?;
         if Self::generation(&transaction, &owner)? != expected_generation {
             return Err(MemoryApiError::StaleGeneration);
         }
+        let expected_generation_sql =
+            i64::try_from(expected_generation).map_err(|_| MemoryApiError::StaleGeneration)?;
         transaction
             .execute(
                 "UPDATE memory_records SET active=0 WHERE owner=?1 AND id=?2 AND active=1",
                 params![owner.as_slice(), memory_id],
             )
             .map_err(|_| MemoryApiError::Storage)?;
-        transaction
+        let updated = transaction
             .execute(
-                "UPDATE memory_state SET generation=generation+1 WHERE owner=?1",
-                params![owner.as_slice()],
+                "UPDATE memory_state SET generation=generation+1 WHERE owner=?1 AND generation=?2",
+                params![owner.as_slice(), expected_generation_sql],
             )
             .map_err(|_| MemoryApiError::Storage)?;
+        if updated != 1 {
+            return Err(MemoryApiError::StaleGeneration);
+        }
         let generation = expected_generation
             .checked_add(1)
             .ok_or(MemoryApiError::StaleGeneration)?;
@@ -424,25 +434,31 @@ impl MemoryBackend for SqliteTestBackend {
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError> {
         let owner = Self::owner_binding(capability.owner_id());
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
         let transaction = connection
-            .unchecked_transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| MemoryApiError::Storage)?;
+        Self::ensure_owner(&transaction, &owner)?;
         if Self::generation(&transaction, &owner)? != expected_generation {
             return Err(MemoryApiError::StaleGeneration);
         }
+        let expected_generation_sql =
+            i64::try_from(expected_generation).map_err(|_| MemoryApiError::StaleGeneration)?;
         transaction
             .execute(
                 "UPDATE memory_records SET active=0 WHERE owner=?1 AND active=1",
                 params![owner.as_slice()],
             )
             .map_err(|_| MemoryApiError::Storage)?;
-        transaction
+        let updated = transaction
             .execute(
-                "UPDATE memory_state SET generation=generation+1 WHERE owner=?1",
-                params![owner.as_slice()],
+                "UPDATE memory_state SET generation=generation+1 WHERE owner=?1 AND generation=?2",
+                params![owner.as_slice(), expected_generation_sql],
             )
             .map_err(|_| MemoryApiError::Storage)?;
+        if updated != 1 {
+            return Err(MemoryApiError::StaleGeneration);
+        }
         let generation = expected_generation
             .checked_add(1)
             .ok_or(MemoryApiError::StaleGeneration)?;
@@ -578,6 +594,64 @@ fn writer_child() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn formal_memory_api_serializes_registration_with_owner_delete() {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "serea-memory-delete-race-{}-{sequence}.sqlite",
+        std::process::id(),
+    ));
+    let database = TempDatabase(path.clone());
+    let (candidate, preflight, receipt) = prepare(
+        "conversation-synthetic-race",
+        "message-synthetic-race",
+        "synthetic race input only",
+    );
+    let memory_id = candidate.memory_id().to_owned();
+    let registration_api = MemoryApi::new(SqliteTestBackend::open(&path).unwrap());
+    let deletion_api = MemoryApi::new(SqliteTestBackend::open(&path).unwrap());
+    let barrier = std::sync::Arc::new(Barrier::new(3));
+
+    let registration_barrier = std::sync::Arc::clone(&barrier);
+    let registration = std::thread::spawn(move || {
+        let mut api = registration_api;
+        registration_barrier.wait();
+        api.register(
+            capability(MemoryAuthorizationPurpose::MemoryRegister),
+            candidate,
+            &preflight,
+            receipt,
+        )
+    });
+    let deletion_barrier = std::sync::Arc::clone(&barrier);
+    let deletion = std::thread::spawn(move || {
+        let mut api = deletion_api;
+        deletion_barrier.wait();
+        api.delete(
+            capability(MemoryAuthorizationPurpose::MemoryDelete),
+            &memory_id,
+            1,
+        )
+    });
+
+    barrier.wait();
+    let registration_result = registration.join().unwrap();
+    assert!(matches!(
+        registration_result,
+        Ok(_) | Err(MemoryApiError::StaleGeneration)
+    ));
+    assert_eq!(deletion.join().unwrap(), Ok(2));
+
+    let api = MemoryApi::new(SqliteTestBackend::open(&database.0).unwrap());
+    let page = api
+        .list(
+            capability(MemoryAuthorizationPurpose::MemoryList),
+            &MemoryListRequest::new(2, None, 10).unwrap(),
+        )
+        .unwrap();
+    assert!(page.candidates().is_empty());
 }
 
 #[test]

@@ -213,10 +213,13 @@ pub trait MemoryKeyProvider {
     ) -> Result<Self::KeyHandle, MemoryProtectionError>;
 }
 
-/// Authenticated encryption port. Implementations must bind owner/item/generation
-/// metadata as associated data and reject tampering before returning plaintext.
+/// Authenticated encryption port. Implementations must bind owner/item/generation,
+/// classification, retention kind, and immutable creation-time metadata as associated
+/// data; validate the envelope's associated-data digest; and reject tampering before
+/// returning plaintext. The selected algorithm remains an explicit host decision.
 pub trait MemoryCipher<K> {
     /// Seal plaintext under the opaque key handle and canonical associated data.
+    /// The returned digest must commit to exactly these associated-data bytes.
     fn seal(
         &self,
         key: &K,
@@ -224,7 +227,8 @@ pub trait MemoryCipher<K> {
         plaintext: &[u8],
     ) -> Result<EncryptedMemoryEnvelope, MemoryProtectionError>;
 
-    /// Authenticate and open one envelope. Never return unauthenticated bytes.
+    /// Authenticate and open one envelope. Verify AAD, metadata digest, nonce,
+    /// key version, and tag before returning bytes; never return unauthenticated data.
     fn open(
         &self,
         key: &K,

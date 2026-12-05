@@ -1470,6 +1470,17 @@ internal fun ChatScreen(
                 if (settingsMessage.isNotEmpty()) Text(settingsMessage, style = MaterialTheme.typography.bodySmall)
                 Text("Freeプランの利用枠とモデル数には上限があります。固定probe以外の通常会話のCloud送信は無効です。",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                HorizontalDivider()
+                Text("Memory管理", style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() })
+                Text(
+                    "Memoryは無効です。記憶の抽出・検索・保存・Chatへの追加は行っていません。保存済みMemoryはありません。",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("memory-management-status"),
+                )
+                TextButton(onClick = {}, enabled = false, modifier = Modifier.testTag("memory-forget-all")) {
+                    Text("すべてのMemoryを削除 (無効)")
+                }
                 if (!diagnosticOnly) {
                     HorizontalDivider()
                     if (privateGoogleAuthorizationViewModel != null) {

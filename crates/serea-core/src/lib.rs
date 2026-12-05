@@ -24,6 +24,8 @@ pub mod memory_contract;
 pub mod memory_extraction;
 /// Generic Memory API adapter over injected protected key, cipher, and storage ports.
 pub mod protected_memory_backend;
+#[cfg(feature = "p7-memory-integration-dev")]
+pub mod synthetic_memory_api_dev;
 
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");

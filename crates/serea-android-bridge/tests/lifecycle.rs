@@ -11,9 +11,9 @@ fn lifecycle_and_invalid_handles() {
     #[cfg(feature = "chat-memory-synthetic-integration-dev")]
     {
         use serea_android_bridge::{
-            synthetic_memory_api_delete_fixture, synthetic_memory_api_forget_fixture,
-            synthetic_memory_api_list_fixture, synthetic_memory_api_search_fixture,
-            synthetic_memory_api_seed_fixture,
+            SyntheticMemoryApiMutationKind, synthetic_memory_api_delete_fixture,
+            synthetic_memory_api_forget_fixture, synthetic_memory_api_list_fixture,
+            synthetic_memory_api_search_fixture, synthetic_memory_api_seed_fixture,
         };
         let seed_capability = "gate-c-memory-api-seed-v1".to_owned();
         let list_capability = "gate-c-memory-api-list-v1".to_owned();
@@ -38,21 +38,36 @@ fn lifecycle_and_invalid_handles() {
         let expires_at_ms = searched.records[0].expires_at_ms.unwrap();
         assert!(expires_at_ms > created_at_ms);
 
-        let after_delete = synthetic_memory_api_delete_fixture(
+        let deleted = synthetic_memory_api_delete_fixture(
             h,
-            delete_capability,
+            delete_capability.clone(),
             searched.records[0].memory_id.clone(),
             searched.generation,
         )
         .unwrap();
+        assert_eq!(deleted.kind, SyntheticMemoryApiMutationKind::Applied);
+        let after_delete = deleted.generation.unwrap();
         assert!(after_delete > searched.generation);
+        let stale_delete = synthetic_memory_api_delete_fixture(
+            h,
+            delete_capability,
+            "memory-synthetic-quiet".to_owned(),
+            searched.generation,
+        )
+        .unwrap();
+        assert_eq!(stale_delete.kind, SyntheticMemoryApiMutationKind::Stale);
         let remaining = synthetic_memory_api_list_fixture(h, list_capability.clone()).unwrap();
         assert_eq!(remaining.records.len(), 1);
         assert_eq!(remaining.records[0].memory_id, "memory-synthetic-quiet");
 
-        let after_forget =
+        let forgotten_result =
             synthetic_memory_api_forget_fixture(h, forget_capability, remaining.generation)
                 .unwrap();
+        assert_eq!(
+            forgotten_result.kind,
+            SyntheticMemoryApiMutationKind::Applied
+        );
+        let after_forget = forgotten_result.generation.unwrap();
         assert!(after_forget > remaining.generation);
         let forgotten = synthetic_memory_api_list_fixture(h, list_capability.clone()).unwrap();
         assert!(forgotten.records.is_empty());

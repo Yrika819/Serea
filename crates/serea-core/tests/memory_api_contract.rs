@@ -147,12 +147,7 @@ fn list_lifecycle_metadata_is_valid_and_bound_to_the_matching_candidate() {
         Err(MemoryApiError::InvalidRequest),
     );
     assert_eq!(
-        MemoryListResult::new_with_metadata(
-            vec![candidate.clone()],
-            Vec::new(),
-            None,
-            3,
-        ),
+        MemoryListResult::new_with_metadata(vec![candidate.clone()], Vec::new(), None, 3,),
         Err(MemoryApiError::InvalidRequest),
     );
     assert_eq!(

@@ -458,8 +458,6 @@ pub fn synthetic_memory_delete_conversation(
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-const SYNTHETIC_MEMORY_API_OWNER: &str = "owner-gate-c-synthetic-api";
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
 const SYNTHETIC_MEMORY_API_SEED_TOKEN: &str = "gate-c-memory-api-seed-v1";
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 const SYNTHETIC_MEMORY_API_LIST_TOKEN: &str = "gate-c-memory-api-list-v1";
@@ -489,163 +487,44 @@ pub struct SyntheticMemoryApiSnapshot {
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-struct SyntheticMemoryApiKey([u8; 32]);
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-impl std::fmt::Debug for SyntheticMemoryApiKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SyntheticMemoryApiKey([REDACTED])")
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyntheticMemoryApiMutationKind {
+    Applied,
+    Stale,
+    Unauthorized,
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-struct SyntheticMemoryApiKeyProvider;
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-impl serea_storage::MemoryKeyProvider for SyntheticMemoryApiKeyProvider {
-    type KeyHandle = SyntheticMemoryApiKey;
-
-    fn current_key_version(
-        &self,
-        _owner_binding: &[u8; 32],
-    ) -> Result<u32, serea_storage::MemoryProtectionError> {
-        Ok(1)
-    }
-
-    fn key_for_owner(
-        &self,
-        owner_binding: &[u8; 32],
-        key_version: u32,
-    ) -> Result<Self::KeyHandle, serea_storage::MemoryProtectionError> {
-        use sha2::{Digest as _, Sha256};
-        let mut digest = Sha256::new();
-        digest.update(b"INSECURE_GATE_C_TEST_KEY_ONLY\\0");
-        digest.update(owner_binding);
-        digest.update(key_version.to_be_bytes());
-        Ok(SyntheticMemoryApiKey(digest.finalize().into()))
-    }
-}
-
-/// Insecure synthetic-only XOR/hash fixture. It is never a production cipher.
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-struct SyntheticMemoryApiCipher;
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-fn synthetic_memory_api_tag(
-    key: &SyntheticMemoryApiKey,
-    associated_data: &[u8],
-    ciphertext: &[u8],
-) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(b"INSECURE_GATE_C_TEST_TAG_ONLY\\0");
-    digest.update(key.0);
-    digest.update(associated_data);
-    digest.update(ciphertext);
-    digest.finalize().into()
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryApiMutation {
+    pub kind: SyntheticMemoryApiMutationKind,
+    pub generation: Option<u64>,
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-impl serea_storage::MemoryCipher<SyntheticMemoryApiKey> for SyntheticMemoryApiCipher {
-    fn seal(
-        &self,
-        key: &SyntheticMemoryApiKey,
-        associated_data: &[u8],
-        plaintext: &[u8],
-    ) -> Result<serea_storage::EncryptedMemoryEnvelope, serea_storage::MemoryProtectionError> {
-        use sha2::{Digest as _, Sha256};
-        let mut ciphertext = plaintext
-            .iter()
-            .enumerate()
-            .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
-            .collect::<Vec<_>>();
-        let tag = synthetic_memory_api_tag(key, associated_data, &ciphertext);
-        ciphertext.extend_from_slice(&tag);
-        let retention = match associated_data[associated_data.len() - 21] {
-            0 => serea_storage::MemoryRetentionKind::Working,
-            1 => serea_storage::MemoryRetentionKind::Episodic,
-            2 => serea_storage::MemoryRetentionKind::Semantic,
-            3 => serea_storage::MemoryRetentionKind::Preference,
-            _ => return Err(serea_storage::MemoryProtectionError::InvalidEnvelope),
-        };
-        let created_at_ms = u64::from_be_bytes(
-            associated_data[associated_data.len() - 16..associated_data.len() - 8]
-                .try_into()
-                .map_err(|_| serea_storage::MemoryProtectionError::InvalidEnvelope)?,
-        );
-        serea_storage::EncryptedMemoryEnvelope::new(
-            1,
-            vec![0x6d; 12],
-            ciphertext,
-            Sha256::digest(associated_data).into(),
-            retention,
-            created_at_ms,
-        )
-    }
-
-    fn open(
-        &self,
-        key: &SyntheticMemoryApiKey,
-        associated_data: &[u8],
-        envelope: &serea_storage::EncryptedMemoryEnvelope,
-    ) -> Result<Vec<u8>, serea_storage::MemoryProtectionError> {
-        use sha2::{Digest as _, Sha256};
-        if Sha256::digest(associated_data).as_slice() != envelope.associated_data_digest()
-            || envelope.ciphertext().len() < 32
-        {
-            return Err(serea_storage::MemoryProtectionError::CipherFailure);
-        }
-        let split = envelope.ciphertext().len() - 32;
-        let (ciphertext, tag) = envelope.ciphertext().split_at(split);
-        if synthetic_memory_api_tag(key, associated_data, ciphertext).as_slice() != tag {
-            return Err(serea_storage::MemoryProtectionError::CipherFailure);
-        }
-        Ok(ciphertext
-            .iter()
-            .enumerate()
-            .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
-            .collect())
-    }
-}
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-impl serea_core::protected_memory_backend::MemoryClock for WallClock {
-    fn now_ms(&self) -> u64 {
-        <Self as Clock>::now_ms(self)
-            .map(EpochMillis::get)
-            .ok()
-            .and_then(|timestamp| u64::try_from(timestamp).ok())
-            .unwrap_or(u64::MAX)
-    }
-}
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-struct SyntheticMemoryApiOwnerAuth;
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-impl serea_core::memory_contract::MemoryOwnerAuthenticator for SyntheticMemoryApiOwnerAuth {
-    fn authenticate_owner(
-        &self,
-        owner_id: &str,
-        _purpose: serea_core::memory_contract::MemoryAuthorizationPurpose,
-    ) -> Result<(), serea_core::memory_contract::MemoryAuthorizationError> {
-        if owner_id == SYNTHETIC_MEMORY_API_OWNER {
-            Ok(())
-        } else {
-            Err(serea_core::memory_contract::MemoryAuthorizationError::Denied)
+fn synthetic_memory_api_mutation(
+    result: Result<u64, serea_core::memory_contract::MemoryApiError>,
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
+    use serea_core::memory_contract::MemoryApiError;
+    match result {
+        Ok(generation) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Applied,
+            generation: Some(generation),
+        }),
+        Err(MemoryApiError::StaleGeneration) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Stale,
+            generation: None,
+        }),
+        Err(MemoryApiError::Unauthorized) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Unauthorized,
+            generation: None,
+        }),
+        Err(MemoryApiError::Storage) => Err(BridgeError::StorageUnavailable),
+        Err(MemoryApiError::InvalidRequest | MemoryApiError::ReceiptMismatch) => {
+            Err(BridgeError::InvalidSyntheticInput)
         }
     }
 }
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
-type SyntheticProtectedMemoryApi = serea_core::memory_contract::MemoryApi<
-    serea_core::protected_memory_backend::ProtectedMemoryBackend<
-        serea_storage::SyntheticSqliteMemoryStorage,
-        SyntheticMemoryApiKeyProvider,
-        SyntheticMemoryApiCipher,
-        WallClock,
-    >,
->;
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 fn validate_synthetic_memory_api_token(
@@ -669,21 +548,11 @@ fn validate_synthetic_memory_api_token(
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
-fn synthetic_memory_api_native_capability(
-    purpose: serea_core::memory_contract::MemoryAuthorizationPurpose,
-) -> Result<serea_core::memory_contract::MemoryOwnerCapability, BridgeError> {
-    serea_core::memory_contract::MemoryOwnerCapability::authorize(
-        &SyntheticMemoryApiOwnerAuth,
-        SYNTHETIC_MEMORY_API_OWNER,
-        purpose,
-    )
-    .map_err(|_| BridgeError::InvalidSyntheticInput)
-}
-
-#[cfg(feature = "chat-memory-synthetic-integration-dev")]
 fn with_protected_memory_api<T>(
     handle: u64,
-    operation: impl FnOnce(&mut SyntheticProtectedMemoryApi) -> Result<T, BridgeError>,
+    operation: impl FnOnce(
+        &mut serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev,
+    ) -> Result<T, BridgeError>,
 ) -> Result<T, BridgeError> {
     let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
     let (_, _, _, path) = state
@@ -692,27 +561,20 @@ fn with_protected_memory_api<T>(
         .filter(|(current, _, _, _)| *current == handle)
         .ok_or(BridgeError::InvalidHandle)?;
     let database = format!("{path}.protected-memory-api.sqlite");
-    let storage = serea_storage::SyntheticSqliteMemoryStorage::open(&database)
-        .map_err(|_| BridgeError::StorageUnavailable)?;
-    let backend = serea_core::protected_memory_backend::ProtectedMemoryBackend::new(
-        storage,
-        SyntheticMemoryApiKeyProvider,
-        SyntheticMemoryApiCipher,
-        WallClock,
-    );
-    let mut api = serea_core::memory_contract::MemoryApi::new(backend);
+    let mut api = serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev::open(
+        std::path::Path::new(&database),
+    )
+    .map_err(|_| BridgeError::StorageUnavailable)?;
     operation(&mut api)
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 fn synthetic_memory_api_snapshot(
-    api: &mut SyntheticProtectedMemoryApi,
+    api: &mut serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev,
     capability_token: &str,
     query: Option<&str>,
 ) -> Result<SyntheticMemoryApiSnapshot, BridgeError> {
-    use serea_core::memory_contract::{
-        MemoryAuthorizationPurpose, MemoryListRequest, MemorySearchRequest,
-    };
+    use serea_core::memory_contract::MemoryAuthorizationPurpose;
     validate_synthetic_memory_api_token(
         capability_token,
         if query.is_some() {
@@ -722,25 +584,15 @@ fn synthetic_memory_api_snapshot(
         },
     )?;
     let generation = api
-        .current_generation(synthetic_memory_api_native_capability(
-            MemoryAuthorizationPurpose::MemoryList,
-        )?)
+        .current_generation()
         .map_err(|_| BridgeError::StorageUnavailable)?;
     let listed = api
-        .list(
-            synthetic_memory_api_native_capability(MemoryAuthorizationPurpose::MemoryList)?,
-            &MemoryListRequest::new(generation, None, 100)
-                .map_err(|_| BridgeError::InvalidSyntheticInput)?,
-        )
+        .list(generation, 100)
         .map_err(|_| BridgeError::StorageUnavailable)?;
     let candidates = if let Some(query) = query {
-        api.search(
-            synthetic_memory_api_native_capability(MemoryAuthorizationPurpose::MemorySearch)?,
-            &MemorySearchRequest::new(query.to_owned(), generation, 100)
-                .map_err(|_| BridgeError::InvalidSyntheticInput)?,
-        )
-        .map_err(|_| BridgeError::StorageUnavailable)?
-        .candidates
+        api.search(query, generation, 100)
+            .map_err(|_| BridgeError::StorageUnavailable)?
+            .candidates
     } else {
         listed.candidates().to_vec()
     };
@@ -768,120 +620,20 @@ fn synthetic_memory_api_snapshot(
     })
 }
 
-/// Insert one fixed synthetic candidate through the generic formal Memory API.
+/// Insert two fixed synthetic candidates through the generic formal Memory API.
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_api_seed_fixture(
     handle: u64,
     capability_token: String,
 ) -> Result<u64, BridgeError> {
-    use serea_core::memory_contract::{
-        MemoryAuthorizationPurpose, MemoryCandidate, MemoryKind, MemoryOperationReceipt,
-        MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
-    };
-    use serea_protocol::DataClass;
     validate_synthetic_memory_api_token(
         &capability_token,
-        MemoryAuthorizationPurpose::MemoryRegister,
+        serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryRegister,
     )?;
     with_protected_memory_api(handle, |api| {
-        let owner_generation = api
-            .current_generation(synthetic_memory_api_native_capability(
-                MemoryAuthorizationPurpose::MemoryList,
-            )?)
-            .map_err(|_| BridgeError::StorageUnavailable)?;
-        let source = MemorySourceMetadata::new(
-            SYNTHETIC_MEMORY_API_OWNER,
-            "synthetic-memory-api-conversation",
-            "synthetic-memory-api-user",
-            DataClass::Personal,
-            MemorySourceOrigin::UserAuthored,
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let preflight = preflight_memory_operation(
-            SYNTHETIC_MEMORY_API_OWNER,
-            "synthetic-memory-api-conversation",
-            "synthetic-memory-api-user",
-            "synthetic-memory-api-assistant",
-            1,
-            1,
-            &[source],
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let candidate = MemoryCandidate::new(
-            "memory-synthetic-kyoto".into(),
-            "Synthetic owner prefers Kyoto walks.".into(),
-            MemoryKind::Preference,
-            vec![source],
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let receipt = MemoryOperationReceipt::new(
-            "synthetic-memory-api-operation".into(),
-            *preflight.identity().as_bytes(),
-            *preflight.lineage_identity().as_bytes(),
-            preflight.source_generation(),
-            owner_generation,
-            preflight.contract_version(),
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        api.register(
-            synthetic_memory_api_native_capability(MemoryAuthorizationPurpose::MemoryRegister)?,
-            candidate,
-            &preflight,
-            receipt,
-        )
-        .map_err(|_| BridgeError::StorageUnavailable)?;
-
-        let owner_generation = api
-            .current_generation(synthetic_memory_api_native_capability(
-                MemoryAuthorizationPurpose::MemoryList,
-            )?)
-            .map_err(|_| BridgeError::StorageUnavailable)?;
-        let quiet_source = MemorySourceMetadata::new(
-            SYNTHETIC_MEMORY_API_OWNER,
-            "synthetic-memory-api-quiet-conversation",
-            "synthetic-memory-api-quiet-user",
-            DataClass::Personal,
-            MemorySourceOrigin::UserAuthored,
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let quiet_preflight = preflight_memory_operation(
-            SYNTHETIC_MEMORY_API_OWNER,
-            "synthetic-memory-api-quiet-conversation",
-            "synthetic-memory-api-quiet-user",
-            "synthetic-memory-api-quiet-assistant",
-            1,
-            1,
-            &[quiet_source],
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let quiet_candidate = MemoryCandidate::new(
-            "memory-synthetic-quiet".into(),
-            "Synthetic owner prefers quiet gardens.".into(),
-            MemoryKind::Preference,
-            vec![quiet_source],
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        let quiet_receipt = MemoryOperationReceipt::new(
-            "synthetic-memory-api-quiet-operation".into(),
-            *quiet_preflight.identity().as_bytes(),
-            *quiet_preflight.lineage_identity().as_bytes(),
-            quiet_preflight.source_generation(),
-            owner_generation,
-            quiet_preflight.contract_version(),
-        )
-        .map_err(|_| BridgeError::InvalidSyntheticInput)?;
-        api.register(
-            synthetic_memory_api_native_capability(MemoryAuthorizationPurpose::MemoryRegister)?,
-            quiet_candidate,
-            &quiet_preflight,
-            quiet_receipt,
-        )
-        .map_err(|_| BridgeError::StorageUnavailable)?;
-        api.current_generation(synthetic_memory_api_native_capability(
-            MemoryAuthorizationPurpose::MemoryList,
-        )?)
-        .map_err(|_| BridgeError::StorageUnavailable)
+        api.seed_fixture()
+            .map_err(|_| BridgeError::StorageUnavailable)
     })
 }
 
@@ -924,8 +676,11 @@ pub fn synthetic_memory_api_delete_fixture(
     capability_token: String,
     memory_id: String,
     expected_generation: u64,
-) -> Result<u64, BridgeError> {
-    if memory_id != "memory-synthetic-kyoto" {
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
+    if !matches!(
+        memory_id.as_str(),
+        "memory-synthetic-kyoto" | "memory-synthetic-quiet"
+    ) {
         return Err(BridgeError::InvalidSyntheticInput);
     }
     validate_synthetic_memory_api_token(
@@ -933,14 +688,7 @@ pub fn synthetic_memory_api_delete_fixture(
         serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryDelete,
     )?;
     with_protected_memory_api(handle, |api| {
-        api.delete(
-            synthetic_memory_api_native_capability(
-                serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryDelete,
-            )?,
-            &memory_id,
-            expected_generation,
-        )
-        .map_err(|_| BridgeError::StorageUnavailable)
+        synthetic_memory_api_mutation(api.delete(&memory_id, expected_generation))
     })
 }
 
@@ -951,19 +699,13 @@ pub fn synthetic_memory_api_forget_fixture(
     handle: u64,
     capability_token: String,
     expected_generation: u64,
-) -> Result<u64, BridgeError> {
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
     validate_synthetic_memory_api_token(
         &capability_token,
         serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryForget,
     )?;
     with_protected_memory_api(handle, |api| {
-        api.forget(
-            synthetic_memory_api_native_capability(
-                serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryForget,
-            )?,
-            expected_generation,
-        )
-        .map_err(|_| BridgeError::StorageUnavailable)
+        synthetic_memory_api_mutation(api.forget(expected_generation))
     })
 }
 

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -32,7 +33,8 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             "gate-c-memory-api-${UUID.randomUUID()}.sqlite",
         ).absolutePath
         val coreHandle = initializeCore(databasePath)
-        val controller = MemoryManagementController(SyntheticMemoryManagementRepository(coreHandle))
+        val repository = SyntheticMemoryManagementRepository(coreHandle)
+        val controller = MemoryManagementController(repository)
         try {
             seedSyntheticMemoryManagementFixture(coreHandle)
             compose.setContent { MemoryManagementPanel(controller) }
@@ -49,6 +51,15 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             val createdAtMs = checkNotNull(kyotoRecord.createdAtMs)
             val expiresAtMs = checkNotNull(kyotoRecord.expiresAtMs)
             assertTrue(expiresAtMs > createdAtMs)
+            assertEquals(
+                MemoryManagementMutationResult.StaleGeneration,
+                runBlocking {
+                    repository.delete(
+                        "memory-synthetic-kyoto",
+                        generationBeforeDelete - 1,
+                    )
+                },
+            )
             compose.onNodeWithText("有効期限 $expiresAtMs", substring = true).assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-kyoto").assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()

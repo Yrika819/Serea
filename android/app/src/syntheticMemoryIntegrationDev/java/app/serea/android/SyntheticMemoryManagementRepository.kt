@@ -1,5 +1,7 @@
 package app.serea.android
 
+import uniffi.serea_android_bridge.SyntheticMemoryApiMutation
+import uniffi.serea_android_bridge.SyntheticMemoryApiMutationKind
 import uniffi.serea_android_bridge.SyntheticMemoryApiSnapshot
 import uniffi.serea_android_bridge.syntheticMemoryApiDeleteFixture
 import uniffi.serea_android_bridge.syntheticMemoryApiForgetFixture
@@ -57,28 +59,32 @@ private class SyntheticMemoryManagementCorePort(
         memoryId: String,
         expectedGeneration: Long,
     ): MemoryManagementMutationResult = withContext(Dispatchers.IO) {
-        MemoryManagementMutationResult.Applied(
-            syntheticMemoryApiDeleteFixture(
-                coreHandle,
-                capability.tokenFor(MemoryManagementOperation.Delete),
-                memoryId,
-                expectedGeneration.toULong(),
-            ).toLong(),
-        )
+        syntheticMemoryApiDeleteFixture(
+            coreHandle,
+            capability.tokenFor(MemoryManagementOperation.Delete),
+            memoryId,
+            expectedGeneration.toULong(),
+        ).toMemoryManagementResult()
     }
 
     override suspend fun forget(
         capability: MemoryManagementOwnerCapability,
         expectedGeneration: Long,
     ): MemoryManagementMutationResult = withContext(Dispatchers.IO) {
-        MemoryManagementMutationResult.Applied(
-            syntheticMemoryApiForgetFixture(
-                coreHandle,
-                capability.tokenFor(MemoryManagementOperation.Forget),
-                expectedGeneration.toULong(),
-            ).toLong(),
-        )
+        syntheticMemoryApiForgetFixture(
+            coreHandle,
+            capability.tokenFor(MemoryManagementOperation.Forget),
+            expectedGeneration.toULong(),
+        ).toMemoryManagementResult()
     }
+}
+
+private fun SyntheticMemoryApiMutation.toMemoryManagementResult() = when (kind) {
+    SyntheticMemoryApiMutationKind.APPLIED ->
+        generation?.toLong()?.let { MemoryManagementMutationResult.Applied(it) }
+            ?: MemoryManagementMutationResult.Failed
+    SyntheticMemoryApiMutationKind.STALE -> MemoryManagementMutationResult.StaleGeneration
+    SyntheticMemoryApiMutationKind.UNAUTHORIZED -> MemoryManagementMutationResult.Unauthorized
 }
 
 private fun SyntheticMemoryApiSnapshot.toReadResult() = MemoryManagementReadResult.Ready(

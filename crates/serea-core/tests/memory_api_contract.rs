@@ -5,6 +5,7 @@ use serea_core::memory_contract::{
     MemorySourceOrigin, preflight_memory_operation,
 };
 use serea_protocol::DataClass;
+use serea_storage::MemoryRetentionKind;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -265,6 +266,26 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
     assert_eq!(
         api.search(capability, &request),
         Err(MemoryApiError::Unauthorized)
+    );
+}
+
+#[test]
+fn candidate_kinds_map_to_accepted_adr_0043_retention_classes() {
+    assert_eq!(
+        MemoryKind::Working.retention_kind(),
+        MemoryRetentionKind::Working
+    );
+    assert_eq!(
+        MemoryKind::Episodic.retention_kind(),
+        MemoryRetentionKind::Episodic
+    );
+    assert_eq!(
+        MemoryKind::Semantic.retention_kind(),
+        MemoryRetentionKind::Semantic
+    );
+    assert_eq!(
+        MemoryKind::Preference.retention_kind(),
+        MemoryRetentionKind::Preference
     );
 }
 

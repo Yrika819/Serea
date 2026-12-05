@@ -5,6 +5,7 @@
 //! Hosts must authenticate the owner and validate source lineage independently.
 
 use serea_protocol::DataClass;
+use serea_storage::MemoryRetentionKind;
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 
@@ -599,6 +600,18 @@ pub enum MemoryKind {
     Semantic,
     /// Owner preference.
     Preference,
+}
+
+impl MemoryKind {
+    /// ADR-0043 storage retention class for this candidate kind.
+    pub const fn retention_kind(self) -> MemoryRetentionKind {
+        match self {
+            Self::Working => MemoryRetentionKind::Working,
+            Self::Episodic => MemoryRetentionKind::Episodic,
+            Self::Semantic => MemoryRetentionKind::Semantic,
+            Self::Preference => MemoryRetentionKind::Preference,
+        }
+    }
 }
 
 /// Content-free candidate validation failure.

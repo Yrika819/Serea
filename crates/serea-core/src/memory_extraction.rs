@@ -5,7 +5,8 @@
 //! authenticate the caller, admit candidates, persist them, or access providers.
 
 use crate::memory_contract::{
-    MemoryCandidate, MemoryKind, MemorySourceError, MemorySourceMetadata, MemorySourceOrigin,
+    MemoryAuthorizationPurpose, MemoryCandidate, MemoryKind, MemoryOwnerAuthenticator,
+    MemoryOwnerCapability, MemorySourceError, MemorySourceMetadata, MemorySourceOrigin,
     assess_memory_source_lineage, extracted_candidate_id,
 };
 use serea_protocol::DataClass;
@@ -182,6 +183,8 @@ pub fn resolve_candidate_relations(
 pub enum MemoryExtractionError {
     /// Input source text or identity was invalid.
     InvalidSource,
+    /// Owner authentication was absent, denied, or not scoped to extraction.
+    Unauthorized,
     /// Source lineage was ineligible under the current conservative policy.
     IneligibleSource,
     /// Model call failed; no candidate is returned.
@@ -196,16 +199,39 @@ pub enum MemoryExtractionError {
 ///
 /// This function does not save, admit, or return model output without the exact
 /// user-origin lineage indices. One malformed proposal fails the whole batch.
-pub fn extract_candidates(
+pub fn extract_candidates_for_owner(
+    authenticator: &impl MemoryOwnerAuthenticator,
+    owner_id: &str,
     model: &impl MemoryProposalModel,
     sources: &[MemoryExtractionSource],
     generation: u64,
 ) -> Result<Vec<MemoryCandidate>, MemoryExtractionError> {
+    let capability = MemoryOwnerCapability::authorize(
+        authenticator,
+        owner_id,
+        MemoryAuthorizationPurpose::MemoryExtract,
+    )
+    .map_err(|_| MemoryExtractionError::Unauthorized)?;
+    extract_candidates(&capability, model, sources, generation)
+}
+
+/// Lower-level extraction requiring a one-purpose Owner capability. Platform
+/// integrations should prefer `extract_candidates_for_owner` so denied auth
+/// cannot be accidentally bypassed before model dispatch.
+pub(crate) fn extract_candidates(
+    capability: &MemoryOwnerCapability,
+    model: &impl MemoryProposalModel,
+    sources: &[MemoryExtractionSource],
+    generation: u64,
+) -> Result<Vec<MemoryCandidate>, MemoryExtractionError> {
+    if !capability.permits(MemoryAuthorizationPurpose::MemoryExtract) {
+        return Err(MemoryExtractionError::Unauthorized);
+    }
     if generation == 0 || sources.is_empty() {
         return Err(MemoryExtractionError::InvalidSource);
     }
-    let owner_id = &sources[0].owner_id;
-    if sources.iter().any(|source| source.owner_id != *owner_id) {
+    let owner_id = capability.owner_id();
+    if sources.iter().any(|source| source.owner_id != owner_id) {
         return Err(MemoryExtractionError::IneligibleSource);
     }
     let metadata = sources
@@ -255,6 +281,45 @@ pub fn extract_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_contract::MemoryAuthorizationError;
+    use std::cell::Cell;
+
+    struct TestAuthenticator;
+    impl MemoryOwnerAuthenticator for TestAuthenticator {
+        fn authenticate_owner(
+            &self,
+            owner_id: &str,
+            _: MemoryAuthorizationPurpose,
+        ) -> Result<(), MemoryAuthorizationError> {
+            if owner_id == "owner-synthetic-1" {
+                Ok(())
+            } else {
+                Err(MemoryAuthorizationError::Denied)
+            }
+        }
+    }
+
+    struct DenyAuthenticator;
+    impl MemoryOwnerAuthenticator for DenyAuthenticator {
+        fn authenticate_owner(
+            &self,
+            _: &str,
+            _: MemoryAuthorizationPurpose,
+        ) -> Result<(), MemoryAuthorizationError> {
+            Err(MemoryAuthorizationError::Denied)
+        }
+    }
+
+    struct CountingModel(Cell<usize>);
+    impl MemoryProposalModel for CountingModel {
+        fn propose(
+            &self,
+            _: &[MemoryExtractionSource],
+        ) -> Result<Vec<MemoryProposal>, MemoryModelError> {
+            self.0.set(self.0.get() + 1);
+            Ok(Vec::new())
+        }
+    }
 
     struct SyntheticModel(Vec<MemoryProposal>);
     impl MemoryProposalModel for SyntheticModel {
@@ -278,6 +343,72 @@ mod tests {
         .unwrap()
     }
 
+    fn authorized_extract(
+        model: &impl MemoryProposalModel,
+        sources: &[MemoryExtractionSource],
+        generation: u64,
+    ) -> Result<Vec<MemoryCandidate>, MemoryExtractionError> {
+        extract_candidates_for_owner(
+            &TestAuthenticator,
+            "owner-synthetic-1",
+            model,
+            sources,
+            generation,
+        )
+    }
+
+    #[test]
+    fn denied_owner_auth_wrong_purpose_and_foreign_sources_never_reach_proposal_model() {
+        let sources = vec![source("message-a", "synthetic authorized source")];
+        let model = CountingModel(Cell::new(0));
+        assert_eq!(
+            extract_candidates_for_owner(
+                &DenyAuthenticator,
+                "owner-synthetic-1",
+                &model,
+                &sources,
+                1,
+            ),
+            Err(MemoryExtractionError::Unauthorized),
+        );
+        assert_eq!(model.0.get(), 0);
+
+        let wrong_purpose = MemoryOwnerCapability::authorize(
+            &TestAuthenticator,
+            "owner-synthetic-1",
+            MemoryAuthorizationPurpose::MemoryRegister,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_candidates(&wrong_purpose, &model, &sources, 1),
+            Err(MemoryExtractionError::Unauthorized),
+        );
+        assert_eq!(model.0.get(), 0);
+
+        let foreign = vec![
+            MemoryExtractionSource::new(
+                "different-owner",
+                "conversation-synthetic-1",
+                "message-b",
+                DataClass::Personal,
+                MemorySourceOrigin::UserAuthored,
+                "foreign synthetic source".into(),
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            extract_candidates_for_owner(
+                &TestAuthenticator,
+                "owner-synthetic-1",
+                &model,
+                &foreign,
+                1,
+            ),
+            Err(MemoryExtractionError::IneligibleSource),
+        );
+        assert_eq!(model.0.get(), 0);
+    }
+
     #[test]
     fn multiple_generic_proposals_are_lineage_bound_without_phrase_rules() {
         let sources = vec![
@@ -296,7 +427,7 @@ mod tests {
                 vec![1],
             ),
         ]);
-        let candidates = extract_candidates(&model, &sources, 4).unwrap();
+        let candidates = authorized_extract(&model, &sources, 4).unwrap();
         assert_eq!(candidates.len(), 2);
         assert_ne!(candidates[0].memory_id(), candidates[1].memory_id());
         assert_eq!(candidates[0].body(), "Prefers concise responses");
@@ -324,7 +455,7 @@ mod tests {
             MemoryProposal::new("different fact".into(), MemoryKind::Semantic, vec![0]),
             MemoryProposal::new("updated fact".into(), MemoryKind::Preference, vec![0]),
         ]);
-        let candidates = extract_candidates(&proposals, &sources, 5).unwrap();
+        let candidates = authorized_extract(&proposals, &sources, 5).unwrap();
         let existing = vec![
             MemoryCandidate::new(
                 "memory-existing".into(),
@@ -356,7 +487,7 @@ mod tests {
     #[test]
     fn relationship_model_cannot_target_missing_items_or_other_owners() {
         let sources = vec![source("message-a", "Synthetic source text.")];
-        let candidates = extract_candidates(
+        let candidates = authorized_extract(
             &SyntheticModel(vec![MemoryProposal::new(
                 "candidate".into(),
                 MemoryKind::Semantic,
@@ -428,7 +559,7 @@ mod tests {
         ];
         let model = SyntheticModel(vec![]);
         assert_eq!(
-            extract_candidates(&model, &sources, 1),
+            authorized_extract(&model, &sources, 1),
             Err(MemoryExtractionError::IneligibleSource),
         );
     }
@@ -442,7 +573,7 @@ mod tests {
             vec![1],
         )]);
         assert_eq!(
-            extract_candidates(&invalid_index, &sources, 1),
+            authorized_extract(&invalid_index, &sources, 1),
             Err(MemoryExtractionError::InvalidProposal)
         );
         let duplicate_index = SyntheticModel(vec![MemoryProposal::new(
@@ -451,7 +582,7 @@ mod tests {
             vec![0, 0],
         )]);
         assert_eq!(
-            extract_candidates(&duplicate_index, &sources, 1),
+            authorized_extract(&duplicate_index, &sources, 1),
             Err(MemoryExtractionError::InvalidProposal)
         );
 
@@ -465,7 +596,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            extract_candidates(&invalid_index, &[secret], 1),
+            authorized_extract(&invalid_index, &[secret], 1),
             Err(MemoryExtractionError::IneligibleSource),
         );
     }

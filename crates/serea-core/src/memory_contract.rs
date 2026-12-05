@@ -19,6 +19,8 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 /// scoped to exactly one operation family.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryAuthorizationPurpose {
+    /// Process eligible source text for candidate extraction; authorization is checked before model dispatch.
+    MemoryExtract,
     /// Admit or update a Memory candidate.
     MemoryRegister,
     /// Retrieve and search stored Memory.

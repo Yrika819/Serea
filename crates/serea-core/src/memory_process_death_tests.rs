@@ -504,7 +504,8 @@ fn prepare(
         text.to_owned(),
     )
     .unwrap()];
-    let candidate = extract_candidates(&SyntheticProposalModel, &input, 1)
+    let extraction_capability = capability(MemoryAuthorizationPurpose::MemoryExtract);
+    let candidate = extract_candidates(&extraction_capability, &SyntheticProposalModel, &input, 1)
         .unwrap()
         .into_iter()
         .next()

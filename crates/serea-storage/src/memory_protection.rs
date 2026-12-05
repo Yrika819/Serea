@@ -310,7 +310,7 @@ pub trait ProtectedMemoryStorage {
 
     /// Tombstone expired records from immutable creation deadlines before retrieval.
     /// The operation must advance affected owner generations and never reveal IDs.
-    fn expire_due(&mut self, now_ms: u64) -> Result<usize, MemoryProtectionError>;
+    fn expire_due(&mut self, time_cutoff_ms: u64) -> Result<usize, MemoryProtectionError>;
 
     /// Reconcile interrupted writes/deletions before serving reads.
     fn recover(&mut self) -> Result<(), MemoryProtectionError>;

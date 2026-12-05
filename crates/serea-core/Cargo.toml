@@ -22,4 +22,5 @@ serea-scheduler = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+rusqlite.workspace = true
 serea-testkit = { workspace = true }

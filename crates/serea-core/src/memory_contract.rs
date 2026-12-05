@@ -966,3 +966,7 @@ pub fn preflight_memory_operation(
         source_metadata: sources.to_vec(),
     })
 }
+
+#[cfg(test)]
+#[path = "memory_process_death_tests.rs"]
+mod process_death_tests;

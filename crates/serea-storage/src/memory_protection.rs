@@ -1,0 +1,287 @@
+//! Disabled-by-default contract for encrypted Memory envelopes and bounded retention.
+//!
+//! This module intentionally defines ports and validation only. It supplies no
+//! cipher, key custody, platform protection, SQLite schema, or production backend.
+
+/// Accepted ADR-0043 retention categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryRetentionKind {
+    /// Working facts: seven days from creation.
+    Working,
+    /// Episodic facts: ninety days from creation.
+    Episodic,
+    /// Semantic facts: 365 days from creation.
+    Semantic,
+    /// Owner preferences: 365 days from creation.
+    Preference,
+}
+
+impl MemoryRetentionKind {
+    /// ADR-0043 base retention duration in days, never renewed by retrieval.
+    pub const fn retention_days(self) -> u16 {
+        match self {
+            Self::Working => 7,
+            Self::Episodic => 90,
+            Self::Semantic | Self::Preference => 365,
+        }
+    }
+}
+
+/// ADR-0043 V1 active-memory resource ceilings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryResourcePolicy {
+    /// Maximum active items per Owner.
+    max_active_items: usize,
+    /// Maximum UTF-8 bytes per item body.
+    max_body_bytes: usize,
+    /// Maximum aggregate active body bytes per Owner.
+    max_total_body_bytes: usize,
+    /// Maximum logical full-text source bytes per Owner.
+    max_logical_fts_source_bytes: usize,
+    max_extraction_starts_per_utc_day: usize,
+    max_concurrent_extractions: usize,
+}
+
+impl MemoryResourcePolicy {
+    /// Accepted bounded V1 limits recorded in ADR-0043.
+    pub const ADR_0043_V1: Self = Self {
+        max_active_items: 1_000,
+        max_body_bytes: 4_096,
+        max_total_body_bytes: 4 * 1_024 * 1_024,
+        max_logical_fts_source_bytes: 8 * 1_024 * 1_024,
+        max_extraction_starts_per_utc_day: 20,
+        max_concurrent_extractions: 1,
+    };
+
+    /// Maximum active rows per Owner.
+    pub const fn max_active_items(self) -> usize {
+        self.max_active_items
+    }
+    /// Maximum one body size in UTF-8 bytes.
+    pub const fn max_body_bytes(self) -> usize {
+        self.max_body_bytes
+    }
+    /// Maximum aggregate active body bytes per Owner.
+    pub const fn max_total_body_bytes(self) -> usize {
+        self.max_total_body_bytes
+    }
+    /// Maximum logical FTS source bytes per Owner.
+    pub const fn max_logical_fts_source_bytes(self) -> usize {
+        self.max_logical_fts_source_bytes
+    }
+
+    /// Maximum extraction starts per UTC day.
+    pub const fn max_extraction_starts_per_utc_day(self) -> usize {
+        self.max_extraction_starts_per_utc_day
+    }
+    /// Maximum concurrent extractions per Owner.
+    pub const fn max_concurrent_extractions(self) -> usize {
+        self.max_concurrent_extractions
+    }
+
+    /// Check one proposed item against immutable policy values.
+    pub fn admits_body(
+        self,
+        body_bytes: usize,
+        active_items: usize,
+        active_body_bytes: usize,
+    ) -> bool {
+        body_bytes > 0
+            && body_bytes <= self.max_body_bytes
+            && active_items < self.max_active_items
+            && active_body_bytes
+                .checked_add(body_bytes)
+                .is_some_and(|total| total <= self.max_total_body_bytes)
+    }
+}
+
+/// Opaque ciphertext row suitable for handing to a protected storage port.
+#[derive(Clone, Eq, PartialEq)]
+pub struct EncryptedMemoryEnvelope {
+    key_version: u32,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+    associated_data_digest: [u8; 32],
+}
+
+impl EncryptedMemoryEnvelope {
+    /// Validate cipher output before persistence. This validates structure only,
+    /// not cryptographic strength or authenticated-encryption correctness.
+    pub fn new(
+        key_version: u32,
+        nonce: Vec<u8>,
+        ciphertext: Vec<u8>,
+        associated_data_digest: [u8; 32],
+    ) -> Result<Self, MemoryProtectionError> {
+        if key_version == 0 || nonce.is_empty() || nonce.len() > 64 || ciphertext.is_empty() {
+            return Err(MemoryProtectionError::InvalidEnvelope);
+        }
+        if associated_data_digest.iter().all(|byte| *byte == 0) {
+            return Err(MemoryProtectionError::InvalidEnvelope);
+        }
+        Ok(Self {
+            key_version,
+            nonce,
+            ciphertext,
+            associated_data_digest,
+        })
+    }
+
+    /// Opaque key-version identifier; not a key.
+    pub fn key_version(&self) -> u32 {
+        self.key_version
+    }
+    /// Cipher nonce/IV, not secret.
+    pub fn nonce(&self) -> &[u8] {
+        &self.nonce
+    }
+    /// Ciphertext only; plaintext is never represented in this envelope type.
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+    /// Digest of canonical external associated data.
+    pub fn associated_data_digest(&self) -> &[u8; 32] {
+        &self.associated_data_digest
+    }
+}
+
+impl std::fmt::Debug for EncryptedMemoryEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EncryptedMemoryEnvelope([CIPHERTEXT REDACTED])")
+    }
+}
+
+/// Content-free protected-memory contract failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryProtectionError {
+    /// Envelope fields or required metadata were invalid.
+    InvalidEnvelope,
+    /// Key material was unavailable, revoked, or an unsupported version.
+    KeyUnavailable,
+    /// Cipher rejected authentication or failed closed.
+    CipherFailure,
+    /// Storage rejected the request or exceeded a capacity ceiling.
+    StorageFailure,
+    /// Operation was fenced by an active deletion or generation change.
+    StaleGeneration,
+}
+
+/// Platform-neutral key handle. Implementations must keep actual key bytes
+/// inside the platform/key-provider boundary and must never serialize them.
+pub trait MemoryKeyProvider {
+    /// An opaque, non-loggable handle whose implementation must redact Debug.
+    type KeyHandle;
+
+    /// Obtain an Owner-scoped key version for an explicit synthetic/test or
+    /// platform-controlled purpose. Missing keys fail closed; no silent reset.
+    fn key_for_owner(
+        &self,
+        owner_binding: &[u8; 32],
+        key_version: u32,
+    ) -> Result<Self::KeyHandle, MemoryProtectionError>;
+}
+
+/// Authenticated encryption port. Implementations must bind owner/item/generation
+/// metadata as associated data and reject tampering before returning plaintext.
+pub trait MemoryCipher<K> {
+    /// Seal plaintext under the opaque key handle and canonical associated data.
+    fn seal(
+        &self,
+        key: &K,
+        associated_data: &[u8],
+        plaintext: &[u8],
+    ) -> Result<EncryptedMemoryEnvelope, MemoryProtectionError>;
+
+    /// Authenticate and open one envelope. Never return unauthenticated bytes.
+    fn open(
+        &self,
+        key: &K,
+        associated_data: &[u8],
+        envelope: &EncryptedMemoryEnvelope,
+    ) -> Result<Vec<u8>, MemoryProtectionError>;
+}
+
+/// Durability boundary for encrypted blobs and tombstone/generation metadata.
+/// Implementations must never persist candidate plaintext or key material.
+pub trait ProtectedMemoryStorage {
+    /// Atomically store ciphertext with its owner/item/generation binding.
+    fn put(
+        &mut self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        generation: u64,
+        envelope: EncryptedMemoryEnvelope,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Read only an active row at the requested generation.
+    fn get(
+        &self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        generation: u64,
+    ) -> Result<Option<EncryptedMemoryEnvelope>, MemoryProtectionError>;
+
+    /// Durably fence a deletion before acknowledgement; repeated calls are idempotent.
+    fn tombstone(
+        &mut self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryProtectionError>;
+
+    /// Forget all active rows for one owner and advance the generation atomically.
+    fn forget_owner(
+        &mut self,
+        owner_binding: [u8; 32],
+        expected_generation: u64,
+    ) -> Result<u64, MemoryProtectionError>;
+
+    /// Reconcile interrupted writes/deletions before serving reads.
+    fn recover(&mut self) -> Result<(), MemoryProtectionError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_retention_and_capacity_limits_are_explicit_and_fail_closed() {
+        assert_eq!(MemoryRetentionKind::Working.retention_days(), 7);
+        assert_eq!(MemoryRetentionKind::Episodic.retention_days(), 90);
+        assert_eq!(MemoryRetentionKind::Semantic.retention_days(), 365);
+        assert_eq!(MemoryRetentionKind::Preference.retention_days(), 365);
+        let policy = MemoryResourcePolicy::ADR_0043_V1;
+        assert_eq!(policy.max_active_items(), 1_000);
+        assert_eq!(policy.max_body_bytes(), 4_096);
+        assert_eq!(policy.max_total_body_bytes(), 4 * 1024 * 1024);
+        assert_eq!(policy.max_logical_fts_source_bytes(), 8 * 1024 * 1024);
+        assert_eq!(policy.max_extraction_starts_per_utc_day(), 20);
+        assert_eq!(policy.max_concurrent_extractions(), 1);
+        assert!(policy.admits_body(4096, 999, 4 * 1024 * 1024 - 4096));
+        assert!(!policy.admits_body(4097, 1, 0));
+        assert!(!policy.admits_body(1, 1000, 0));
+        assert!(!policy.admits_body(1, 1, 4 * 1024 * 1024));
+        assert!(!policy.admits_body(0, 1, 0));
+    }
+
+    #[test]
+    fn malformed_or_unbound_ciphertext_envelopes_fail_closed_and_debug_redacts() {
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(0, vec![1], vec![2], [3; 32]),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(1, vec![], vec![2], [3; 32]),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(1, vec![1], vec![2], [0; 32]),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        let envelope =
+            EncryptedMemoryEnvelope::new(1, vec![1, 2], b"synthetic-ciphertext".to_vec(), [3; 32])
+                .unwrap();
+        assert!(!format!("{envelope:?}").contains("synthetic-ciphertext"));
+        assert_eq!(envelope.ciphertext(), b"synthetic-ciphertext");
+    }
+}

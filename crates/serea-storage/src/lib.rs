@@ -31,6 +31,7 @@ mod event;
 mod experimental_memory;
 mod lease;
 mod lifecycle;
+mod memory_protection;
 mod migrate;
 #[cfg(test)]
 mod migration_0002_tests;
@@ -99,6 +100,10 @@ pub use experimental_memory::{
     EXPERIMENTAL_PROVISIONAL, ExperimentalMemoryConfig, MemoryClass, MemoryDraft, MemoryKind,
     MemoryPage, MemoryProvenance, MemoryRecord, MemoryRetrievalEntry, MemoryRetrievalPage,
     ProvisionalValue,
+};
+pub use memory_protection::{
+    EncryptedMemoryEnvelope, MemoryCipher, MemoryKeyProvider, MemoryProtectionError,
+    MemoryResourcePolicy, MemoryRetentionKind, ProtectedMemoryStorage,
 };
 
 #[cfg(all(feature = "p7-experimental", not(debug_assertions)))]

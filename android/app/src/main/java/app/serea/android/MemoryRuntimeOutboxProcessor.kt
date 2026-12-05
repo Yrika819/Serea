@@ -170,7 +170,11 @@ internal class MemoryRuntimeOutboxProcessor(
                 if (result.receipt.matches(row)) {
                     if (store.acknowledge(row, leaseToken)) MemoryRuntimeProcessingOutcome.ACKNOWLEDGED
                     else MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
-                } else revoke(row, leaseToken)
+                } else {
+                    // Core may have committed before returning a mismatched receipt; preserve the
+                    // lease for explicit outcome recovery rather than declaring the operation revoked.
+                    MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+                }
             is MemoryRuntimeCoreResult.RetryAt ->
                 scheduleRetry(row, leaseToken, result.nextAttemptAtMs, nowMs)
             MemoryRuntimeCoreResult.Denied -> revoke(row, leaseToken)

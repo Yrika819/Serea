@@ -84,6 +84,27 @@ class MemoryRuntimeOutboxProcessorTest {
         assertEquals("REVOKED", store.current?.state)
     }
 
+    @Test fun badReceiptLeavesTheClaimForOutcomeRecovery() = runBlocking {
+        val store = FakeStore(row)
+        val processor = MemoryRuntimeOutboxProcessor(
+            store,
+            MemoryRuntimeOwnerAuthenticator { MemoryRuntimeCapability.issue(it, 10_000, "synthetic-grant") },
+            MemoryRuntimeCorePort { claimed, _ ->
+                MemoryRuntimeCoreResult.Applied(
+                    MemoryRuntimeReceipt.forRow(claimed).copy(identityDigest = "d".repeat(64)),
+                )
+            },
+            MemoryRuntimeClock { 100 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
+            processor.process("op-123", 100, "lease-bad-receipt", 500),
+        )
+        assertEquals("CLAIMED", store.current?.state)
+        assertEquals("lease-bad-receipt", store.current?.leaseToken)
+    }
+
     @Test fun staleLeaseCannotAcknowledgeOrRetryAndBadReceiptIsRejected() = runBlocking {
         val store = FakeStore(row, acceptLeaseMutation = false)
         val processor = MemoryRuntimeOutboxProcessor(

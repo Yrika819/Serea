@@ -203,25 +203,33 @@ fn invalid_source_generation_contract_and_references_fail_before_queueing() {
     let mut invalid = conversation();
     invalid.source_generation = 0;
     assert_eq!(
-        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        retry_transient_queue_lock(|| adapter.queue_completed(&invalid))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput,
     );
     invalid = conversation();
     invalid.source_generation = u64::MAX;
     assert_eq!(
-        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        retry_transient_queue_lock(|| adapter.queue_completed(&invalid))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput,
     );
     invalid = conversation();
     invalid.contract_version = 0;
     assert_eq!(
-        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        retry_transient_queue_lock(|| adapter.queue_completed(&invalid))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput,
     );
     invalid = conversation();
     invalid.turns[0].turn_id = "malformed source id".into();
     assert_eq!(
-        adapter.queue_completed(&invalid).unwrap_err().kind(),
+        retry_transient_queue_lock(|| adapter.queue_completed(&invalid))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput,
     );
 }
@@ -237,26 +245,37 @@ fn extraction_request_identity_binds_generation_contract_and_lineage() {
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let source = conversation();
 
-    let identity = adapter.queue_completed(&source).unwrap();
-    assert_eq!(adapter.queue_completed(&source).unwrap(), identity);
+    let identity = retry_transient_queue_lock(|| adapter.queue_completed(&source)).unwrap();
+    assert_eq!(
+        retry_transient_queue_lock(|| adapter.queue_completed(&source)).unwrap(),
+        identity
+    );
 
     let mut next_generation = source.clone();
     next_generation.source_generation = 2;
-    assert_ne!(adapter.queue_completed(&next_generation).unwrap(), identity);
+    assert_ne!(
+        retry_transient_queue_lock(|| adapter.queue_completed(&next_generation)).unwrap(),
+        identity
+    );
 
     let mut next_contract = source.clone();
     next_contract.contract_version = 2;
-    assert_ne!(adapter.queue_completed(&next_contract).unwrap(), identity);
+    assert_ne!(
+        retry_transient_queue_lock(|| adapter.queue_completed(&next_contract)).unwrap(),
+        identity
+    );
 
     let mut next_lineage = source.clone();
     next_lineage.turns[0].class = P7DevTurnClass::Public;
-    assert_ne!(adapter.queue_completed(&next_lineage).unwrap(), identity);
+    assert_ne!(
+        retry_transient_queue_lock(|| adapter.queue_completed(&next_lineage)).unwrap(),
+        identity
+    );
 
     let mut changed_payload_without_generation = source.clone();
     changed_payload_without_generation.turns[0].text = "Synthetic changed payload".into();
     assert!(
-        adapter
-            .queue_completed(&changed_payload_without_generation)
+        retry_transient_queue_lock(|| adapter.queue_completed(&changed_payload_without_generation))
             .is_err()
     );
 }
@@ -273,7 +292,7 @@ fn synthetic_process_exit_after_save_before_queue_ack_recovers_without_duplicate
         )
         .unwrap();
         let turn = conversation();
-        adapter.queue_completed(&turn).unwrap();
+        retry_transient_queue_lock(|| adapter.queue_completed(&turn)).unwrap();
         assert_eq!(
             adapter
                 .on_chat_result(Ok::<_, ()>(()), &turn, &TestClock::at_epoch())
@@ -321,7 +340,7 @@ fn synthetic_process_exit_after_save_before_queue_ack_recovers_without_duplicate
             .unwrap(),
         P7DevForgetStatus::Completed
     );
-    recovered.queue_completed(&conversation()).unwrap();
+    retry_transient_queue_lock(|| recovered.queue_completed(&conversation())).unwrap();
     recovered.process_pending(&clock).unwrap();
     let reopened = recovered.reopen().unwrap();
     assert!(
@@ -350,7 +369,7 @@ fn synthetic_process_exit_after_deletion_intent_blocks_reads_until_recovery() {
         )
         .unwrap();
         let source = conversation();
-        adapter.queue_completed(&source).unwrap();
+        retry_transient_queue_lock(|| adapter.queue_completed(&source)).unwrap();
         adapter.process_pending(&TestClock::at_epoch()).unwrap();
         drop(adapter);
         let storage = P7DevConnection::reopen(
@@ -425,10 +444,10 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
     second.conversation_id = "synthetic-external-core-chat-2".into();
     second.turns[0].turn_id = "synthetic-external-core-turn-2".into();
     second.turns[0].text = "Synthetic unrelated preference for Lisbon".into();
-    adapter.queue_completed(&first).unwrap();
-    adapter.queue_completed(&second).unwrap();
+    retry_transient_queue_lock(|| adapter.queue_completed(&first)).unwrap();
+    retry_transient_queue_lock(|| adapter.queue_completed(&second)).unwrap();
     assert_eq!(adapter.process_pending(&clock).unwrap().len(), 2);
-    adapter.queue_completed(&first).unwrap(); // Old queued replay exists when deletion starts.
+    retry_transient_queue_lock(|| adapter.queue_completed(&first)).unwrap(); // Old queued replay exists when deletion starts.
     delete_conversation(&adapter, &first, &clock).unwrap();
     drop(adapter);
     let reopened = DevMemoryAdapter::open_or_recover(
@@ -474,7 +493,9 @@ fn synthetic_conversation_deletion_fences_old_and_new_extractions_across_reopen(
     reincarnated.turns[0].turn_id = "synthetic-reused-user".into();
     reincarnated.turns[1].turn_id = "synthetic-reused-assistant".into();
     assert_eq!(
-        reopened.queue_completed(&reincarnated).unwrap_err().kind(),
+        retry_transient_queue_lock(|| reopened.queue_completed(&reincarnated))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::PermissionDenied,
     );
     let late = reopened
@@ -492,13 +513,13 @@ fn incomplete_synthetic_deletion_blocks_all_retrieval_until_resumed() {
     let adapter =
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let first = conversation();
-    adapter.queue_completed(&first).unwrap();
+    retry_transient_queue_lock(|| adapter.queue_completed(&first)).unwrap();
     adapter.process_pending(&clock).unwrap();
     let mut second = conversation();
     second.conversation_id = "synthetic-unrelated-during-delete".into();
     second.turns[0].turn_id = "synthetic-second-turn".into();
     second.turns[0].text = "Synthetic marker for Oslo".into();
-    adapter.queue_completed(&second).unwrap();
+    retry_transient_queue_lock(|| adapter.queue_completed(&second)).unwrap();
     drop(adapter);
     let storage = P7DevConnection::reopen(
         &scratch.database(),
@@ -534,7 +555,9 @@ fn incomplete_synthetic_deletion_blocks_all_retrieval_until_resumed() {
         serea_storage::StoreError::LeaseFenced
     );
     assert_eq!(
-        recovered.queue_completed(&first).unwrap_err().kind(),
+        retry_transient_queue_lock(|| recovered.queue_completed(&first))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::PermissionDenied
     );
     assert!(recovered.process_pending(&clock).is_err());
@@ -582,8 +605,11 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let conversation = conversation();
 
-    let request_id = adapter.queue_completed(&conversation).unwrap();
-    assert_eq!(adapter.queue_completed(&conversation).unwrap(), request_id);
+    let request_id = retry_transient_queue_lock(|| adapter.queue_completed(&conversation)).unwrap();
+    assert_eq!(
+        retry_transient_queue_lock(|| adapter.queue_completed(&conversation)).unwrap(),
+        request_id
+    );
     let initial = retry_transient_store_busy(|| {
         adapter.retrieve(
             P7DevTurnClass::Personal,
@@ -1206,9 +1232,9 @@ fn completion_queue_enforces_exclusive_single_writer_lock() {
         .open(lock_path)
         .unwrap();
     lock.try_lock().unwrap();
-    assert!(adapter.queue_completed(&conversation()).is_err());
+    assert!(retry_transient_queue_lock(|| adapter.queue_completed(&conversation())).is_err());
     drop(lock);
-    assert!(adapter.queue_completed(&conversation()).is_ok());
+    assert!(retry_transient_queue_lock(|| adapter.queue_completed(&conversation())).is_ok());
 }
 
 #[test]
@@ -1218,7 +1244,7 @@ fn completion_queue_rejects_input_over_the_fixture_size_limit() {
         DevMemoryAdapter::open(scratch.database(), scratch.ledger(), scratch.checkpoint()).unwrap();
     let mut conversation = conversation();
     conversation.turns[0].text = "x".repeat(20_000);
-    assert!(adapter.queue_completed(&conversation).is_err());
+    assert!(retry_transient_queue_lock(|| adapter.queue_completed(&conversation)).is_err());
 }
 
 #[test]

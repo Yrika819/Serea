@@ -159,7 +159,7 @@ pub enum MemoryApiError {
     Unauthorized,
     /// Current owner generation differs or deletion is pending.
     StaleGeneration,
-    /// Receipt does not bind this candidate's verified owner and source lineage.
+    /// Receipt does not bind this operation, candidate owner, lineage, or generation.
     ReceiptMismatch,
     /// Underlying protected storage failed closed.
     Storage,
@@ -178,6 +178,7 @@ pub trait MemoryBackend {
         &mut self,
         capability: &MemoryOwnerCapability,
         candidate: MemoryCandidate,
+        preflight: &MemoryOperationPreflight,
         receipt: MemoryOperationReceipt,
     ) -> Result<MemoryOperationReceipt, MemoryApiError>;
 
@@ -193,6 +194,13 @@ pub trait MemoryBackend {
         &mut self,
         capability: &MemoryOwnerCapability,
         memory_id: &str,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError>;
+
+    /// Atomically tombstone all Owner rows and advance the Owner generation.
+    fn forget_owner(
+        &mut self,
+        capability: &MemoryOwnerCapability,
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError>;
 }
@@ -213,15 +221,21 @@ impl<B: MemoryBackend> MemoryApi<B> {
         &mut self,
         capability: MemoryOwnerCapability,
         candidate: MemoryCandidate,
+        preflight: &MemoryOperationPreflight,
         receipt: MemoryOperationReceipt,
     ) -> Result<MemoryOperationReceipt, MemoryApiError> {
         capability.require(MemoryAuthorizationPurpose::MemoryRegister)?;
-        if candidate.lineage_identity(capability.owner_id(), receipt.source_generation())
-            != Some(MemoryLineageIdentity(*receipt.lineage_digest()))
+        if candidate.lineage_identity(capability.owner_id(), preflight.source_generation())
+            != Some(preflight.lineage_identity())
+            || receipt.identity_digest() != preflight.identity().as_bytes()
+            || receipt.lineage_digest() != preflight.lineage_identity().as_bytes()
+            || receipt.source_generation() != preflight.source_generation()
+            || receipt.contract_version() != preflight.contract_version()
         {
             return Err(MemoryApiError::ReceiptMismatch);
         }
-        self.backend.register(&capability, candidate, receipt)
+        self.backend
+            .register(&capability, candidate, preflight, receipt)
     }
 
     /// Retrieve a bounded, generation-fenced page for the authenticated owner.
@@ -262,6 +276,25 @@ impl<B: MemoryBackend> MemoryApi<B> {
         let generation = self
             .backend
             .delete(&capability, memory_id, expected_generation)?;
+        if generation <= expected_generation {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        Ok(generation)
+    }
+
+    /// Forget all Memory for this Owner after advancing a durable generation fence.
+    pub fn forget(
+        &mut self,
+        capability: MemoryOwnerCapability,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryForget)?;
+        if expected_generation == 0 {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        let generation = self
+            .backend
+            .forget_owner(&capability, expected_generation)?;
         if generation <= expected_generation {
             return Err(MemoryApiError::StaleGeneration);
         }
@@ -775,6 +808,8 @@ pub struct MemoryOperationPreflight {
     identity: MemoryOperationIdentity,
     lineage_identity: MemoryLineageIdentity,
     classification: DataClass,
+    source_generation: u64,
+    contract_version: u32,
 }
 
 impl MemoryOperationPreflight {
@@ -792,6 +827,16 @@ impl MemoryOperationPreflight {
     pub fn classification(&self) -> DataClass {
         self.classification
     }
+
+    /// Generation represented in the operation identity and lineage.
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
+
+    /// Extractor contract version represented in the operation identity.
+    pub fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
 }
 
 impl fmt::Debug for MemoryOperationPreflight {
@@ -801,6 +846,8 @@ impl fmt::Debug for MemoryOperationPreflight {
             .field("identity", &self.identity)
             .field("lineage_identity", &self.lineage_identity)
             .field("classification", &self.classification)
+            .field("source_generation", &self.source_generation)
+            .field("contract_version", &self.contract_version)
             .finish()
     }
 }
@@ -879,5 +926,7 @@ pub fn preflight_memory_operation(
         identity,
         lineage_identity,
         classification,
+        source_generation: generation,
+        contract_version,
     })
 }

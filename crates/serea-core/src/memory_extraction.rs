@@ -14,6 +14,7 @@ use std::fmt;
 /// One host-verified source supplied to a proposal model.
 #[derive(Clone, Eq, PartialEq)]
 pub struct MemoryExtractionSource {
+    owner_id: String,
     metadata: MemorySourceMetadata,
     text: String,
 }
@@ -34,7 +35,11 @@ impl MemoryExtractionSource {
         let metadata =
             MemorySourceMetadata::new(owner, conversation, message, classification, origin)
                 .map_err(|_| MemoryExtractionError::InvalidSource)?;
-        Ok(Self { metadata, text })
+        Ok(Self {
+            owner_id: owner.to_owned(),
+            metadata,
+            text,
+        })
     }
 
     /// Content that the model may process. Never log this value.
@@ -198,6 +203,10 @@ pub fn extract_candidates(
 ) -> Result<Vec<MemoryCandidate>, MemoryExtractionError> {
     if generation == 0 || sources.is_empty() {
         return Err(MemoryExtractionError::InvalidSource);
+    }
+    let owner_id = &sources[0].owner_id;
+    if sources.iter().any(|source| source.owner_id != *owner_id) {
+        return Err(MemoryExtractionError::IneligibleSource);
     }
     let metadata = sources
         .iter()
@@ -397,6 +406,27 @@ mod tests {
                 &[foreign],
                 &SyntheticRelations(vec![MemoryRelation::New]),
             ),
+            Err(MemoryExtractionError::IneligibleSource),
+        );
+    }
+
+    #[test]
+    fn extraction_rejects_mixed_owner_sources_before_calling_the_model() {
+        let sources = vec![
+            source("message-a", "first synthetic owner input"),
+            MemoryExtractionSource::new(
+                "different-owner",
+                "conversation-synthetic-1",
+                "message-b",
+                DataClass::Personal,
+                MemorySourceOrigin::UserAuthored,
+                "second synthetic owner input".into(),
+            )
+            .unwrap(),
+        ];
+        let model = SyntheticModel(vec![]);
+        assert_eq!(
+            extract_candidates(&model, &sources, 1),
             Err(MemoryExtractionError::IneligibleSource),
         );
     }

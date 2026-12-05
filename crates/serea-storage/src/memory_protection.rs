@@ -25,6 +25,11 @@ impl MemoryRetentionKind {
             Self::Semantic | Self::Preference => 365,
         }
     }
+
+    /// Compute immutable expiry from creation time; retrieval never renews it.
+    pub fn expiry_from_creation_ms(self, created_at_ms: u64) -> Option<u64> {
+        created_at_ms.checked_add(u64::from(self.retention_days()) * 86_400_000)
+    }
 }
 
 /// ADR-0043 V1 active-memory resource ceilings.
@@ -160,8 +165,12 @@ pub enum MemoryProtectionError {
     KeyUnavailable,
     /// Cipher rejected authentication or failed closed.
     CipherFailure,
-    /// Storage rejected the request or exceeded a capacity ceiling.
+    /// Storage failed unexpectedly and no state change is acknowledged.
     StorageFailure,
+    /// Transactional admission reached an ADR-0043 hard ceiling.
+    CapacityExceeded,
+    /// Extraction start quota or single-concurrency owner limit was reached.
+    ExtractionLimit,
     /// Operation was fenced by an active deletion or generation change.
     StaleGeneration,
 }
@@ -204,6 +213,31 @@ pub trait MemoryCipher<K> {
 /// Durability boundary for encrypted blobs and tombstone/generation metadata.
 /// Implementations must never persist candidate plaintext or key material.
 pub trait ProtectedMemoryStorage {
+    /// Reserve durable capacity using current transactional owner accounting.
+    /// The implementation must enforce all `MemoryResourcePolicy::ADR_0043_V1`
+    /// limits rather than trusting caller-supplied item/byte totals.
+    fn reserve_capacity(
+        &mut self,
+        owner_binding: [u8; 32],
+        body_bytes: usize,
+        logical_fts_source_bytes: usize,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Atomically admit one extraction start under daily quota and owner lease.
+    fn reserve_extraction(
+        &mut self,
+        owner_binding: [u8; 32],
+        utc_day_ordinal: u32,
+        lease_id: &str,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Release only the matching extraction lease; preserve daily start count.
+    fn release_extraction(
+        &mut self,
+        owner_binding: [u8; 32],
+        lease_id: &str,
+    ) -> Result<(), MemoryProtectionError>;
+
     /// Atomically store ciphertext with its owner/item/generation binding.
     fn put(
         &mut self,
@@ -250,6 +284,14 @@ mod tests {
         assert_eq!(MemoryRetentionKind::Episodic.retention_days(), 90);
         assert_eq!(MemoryRetentionKind::Semantic.retention_days(), 365);
         assert_eq!(MemoryRetentionKind::Preference.retention_days(), 365);
+        assert_eq!(
+            MemoryRetentionKind::Working.expiry_from_creation_ms(0),
+            Some(7 * 86_400_000)
+        );
+        assert_eq!(
+            MemoryRetentionKind::Preference.expiry_from_creation_ms(u64::MAX),
+            None
+        );
         let policy = MemoryResourcePolicy::ADR_0043_V1;
         assert_eq!(policy.max_active_items(), 1_000);
         assert_eq!(policy.max_body_bytes(), 4_096);

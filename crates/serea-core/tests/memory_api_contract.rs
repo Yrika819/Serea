@@ -5,6 +5,10 @@ use serea_core::memory_contract::{
     MemorySourceOrigin, preflight_memory_operation,
 };
 use serea_protocol::DataClass;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 fn provenance(class: DataClass, origin: MemorySourceOrigin) -> MemorySourceMetadata {
     MemorySourceMetadata::new(
@@ -34,18 +38,19 @@ impl TestAuth {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EmptyBackend {
-    calls: usize,
+    calls: Arc<AtomicUsize>,
 }
 impl MemoryBackend for EmptyBackend {
     fn register(
         &mut self,
         _: &MemoryOwnerCapability,
         _: MemoryCandidate,
+        _: &serea_core::memory_contract::MemoryOperationPreflight,
         receipt: MemoryOperationReceipt,
     ) -> Result<MemoryOperationReceipt, MemoryApiError> {
-        self.calls += 1;
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(receipt)
     }
     fn search(
@@ -64,7 +69,15 @@ impl MemoryBackend for EmptyBackend {
         _: &str,
         generation: u64,
     ) -> Result<u64, MemoryApiError> {
-        self.calls += 1;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(generation + 1)
+    }
+    fn forget_owner(
+        &mut self,
+        _: &MemoryOwnerCapability,
+        generation: u64,
+    ) -> Result<u64, MemoryApiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(generation + 1)
     }
 }
@@ -73,7 +86,9 @@ impl MemoryBackend for EmptyBackend {
 fn facade_rejects_wrong_capability_before_backend_mutation() {
     let auth = TestAuth;
     let wrong_scope = auth.capability(MemoryAuthorizationPurpose::MemorySearch);
-    let mut api = MemoryApi::new(EmptyBackend::default());
+    let backend = EmptyBackend::default();
+    let calls = backend.calls.clone();
+    let mut api = MemoryApi::new(backend);
     let candidate = MemoryCandidate::new(
         "memory-1".into(),
         "summary".into(),
@@ -84,11 +99,30 @@ fn facade_rejects_wrong_capability_before_backend_mutation() {
         )],
     )
     .unwrap();
-    let receipt = MemoryOperationReceipt::new("op-1".into(), [1; 32], [2; 32], 1, 1).unwrap();
+    let source = provenance(DataClass::Public, MemorySourceOrigin::UserAuthored);
+    let preflight = preflight_memory_operation(
+        "owner-synthetic-1",
+        "conversation-1",
+        "user-1",
+        "assistant-1",
+        1,
+        1,
+        &[source],
+    )
+    .unwrap();
+    let receipt = MemoryOperationReceipt::new(
+        "op-1".into(),
+        *preflight.identity().as_bytes(),
+        *preflight.lineage_identity().as_bytes(),
+        1,
+        1,
+    )
+    .unwrap();
     assert_eq!(
-        api.register(wrong_scope, candidate, receipt),
+        api.register(wrong_scope, candidate, &preflight, receipt),
         Err(MemoryApiError::Unauthorized)
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -106,7 +140,7 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
     .unwrap();
     let receipt = MemoryOperationReceipt::new(
         "operation-1".into(),
-        [7; 32],
+        *preflight.identity().as_bytes(),
         *preflight.lineage_identity().as_bytes(),
         3,
         1,
@@ -120,8 +154,110 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
     )
     .unwrap();
     let capability = TestAuth.capability(MemoryAuthorizationPurpose::MemoryRegister);
-    let mut api = MemoryApi::new(EmptyBackend::default());
-    assert!(api.register(capability, candidate, receipt).is_ok());
+    let backend = EmptyBackend::default();
+    let calls = backend.calls.clone();
+    let mut api = MemoryApi::new(backend);
+    let wrong_identity = MemoryOperationReceipt::new(
+        "operation-1".into(),
+        [9; 32],
+        *preflight.lineage_identity().as_bytes(),
+        3,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        api.register(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemoryRegister),
+            candidate.clone(),
+            &preflight,
+            wrong_identity,
+        ),
+        Err(MemoryApiError::ReceiptMismatch),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        api.register(capability, candidate, &preflight, receipt)
+            .is_ok()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+struct ForeignSearchBackend(MemorySearchResult);
+impl MemoryBackend for ForeignSearchBackend {
+    fn register(
+        &mut self,
+        _: &MemoryOwnerCapability,
+        _: MemoryCandidate,
+        _: &serea_core::memory_contract::MemoryOperationPreflight,
+        _: MemoryOperationReceipt,
+    ) -> Result<MemoryOperationReceipt, MemoryApiError> {
+        Err(MemoryApiError::Storage)
+    }
+    fn search(
+        &self,
+        _: &MemoryOwnerCapability,
+        _: &MemorySearchRequest,
+    ) -> Result<MemorySearchResult, MemoryApiError> {
+        Ok(self.0.clone())
+    }
+    fn delete(
+        &mut self,
+        _: &MemoryOwnerCapability,
+        _: &str,
+        _: u64,
+    ) -> Result<u64, MemoryApiError> {
+        Err(MemoryApiError::Storage)
+    }
+    fn forget_owner(&mut self, _: &MemoryOwnerCapability, _: u64) -> Result<u64, MemoryApiError> {
+        Err(MemoryApiError::Storage)
+    }
+}
+
+#[test]
+fn forget_requires_its_own_capability_and_advances_generation() {
+    let backend = EmptyBackend::default();
+    let calls = backend.calls.clone();
+    let mut api = MemoryApi::new(backend);
+    let wrong_scope = TestAuth.capability(MemoryAuthorizationPurpose::MemoryDelete);
+    assert_eq!(
+        api.forget(wrong_scope, 5),
+        Err(MemoryApiError::Unauthorized)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let capability = TestAuth.capability(MemoryAuthorizationPurpose::MemoryForget);
+    assert_eq!(api.forget(capability, 5), Ok(6));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
+    let foreign_metadata = MemorySourceMetadata::new(
+        "foreign-owner",
+        "conversation-foreign",
+        "message-foreign",
+        DataClass::Personal,
+        MemorySourceOrigin::UserAuthored,
+    )
+    .unwrap();
+    let foreign_candidate = MemoryCandidate::new(
+        "foreign-memory".into(),
+        "synthetic foreign text".into(),
+        MemoryKind::Semantic,
+        vec![foreign_metadata],
+    )
+    .unwrap();
+    let backend = ForeignSearchBackend(MemorySearchResult {
+        candidates: vec![foreign_candidate],
+        generation: 8,
+    });
+    let api = MemoryApi::new(backend);
+    let capability = TestAuth.capability(MemoryAuthorizationPurpose::MemorySearch);
+    let request = MemorySearchRequest::new("synthetic query".into(), 8, 10).unwrap();
+    assert_eq!(
+        api.search(capability, &request),
+        Err(MemoryApiError::Unauthorized)
+    );
 }
 
 #[test]

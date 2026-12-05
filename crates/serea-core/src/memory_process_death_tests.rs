@@ -521,7 +521,7 @@ fn prepare(
     )
     .unwrap()];
     let extraction_capability = capability(MemoryAuthorizationPurpose::MemoryExtract);
-    let candidate = extract_candidates(&extraction_capability, &SyntheticProposalModel, &input, 1)
+    let candidate = extract_candidates(extraction_capability, &SyntheticProposalModel, &input, 1)
         .unwrap()
         .into_iter()
         .next()

@@ -212,14 +212,14 @@ pub fn extract_candidates_for_owner(
         MemoryAuthorizationPurpose::MemoryExtract,
     )
     .map_err(|_| MemoryExtractionError::Unauthorized)?;
-    extract_candidates(&capability, model, sources, generation)
+    extract_candidates(capability, model, sources, generation)
 }
 
 /// Lower-level extraction requiring a one-purpose Owner capability. Platform
 /// integrations should prefer `extract_candidates_for_owner` so denied auth
 /// cannot be accidentally bypassed before model dispatch.
 pub(crate) fn extract_candidates(
-    capability: &MemoryOwnerCapability,
+    capability: MemoryOwnerCapability,
     model: &impl MemoryProposalModel,
     sources: &[MemoryExtractionSource],
     generation: u64,
@@ -380,7 +380,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            extract_candidates(&wrong_purpose, &model, &sources, 1),
+            extract_candidates(wrong_purpose, &model, &sources, 1),
             Err(MemoryExtractionError::Unauthorized),
         );
         assert_eq!(model.0.get(), 0);

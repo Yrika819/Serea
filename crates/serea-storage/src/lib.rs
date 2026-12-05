@@ -53,6 +53,8 @@ pub mod p7_gate_c;
 mod policy;
 #[cfg(test)]
 mod policy_tests;
+#[cfg(feature = "p7-gate-c")]
+mod protected_memory_sqlite;
 mod recovery;
 mod scheduler;
 mod store;
@@ -102,9 +104,12 @@ pub use experimental_memory::{
     ProvisionalValue,
 };
 pub use memory_protection::{
-    EncryptedMemoryEnvelope, MemoryCipher, MemoryKeyProvider, MemoryProtectionError,
-    MemoryResourcePolicy, MemoryRetentionKind, ProtectedMemoryStorage,
+    EncryptedMemoryEnvelope, MemoryCapacityReservation, MemoryCipher, MemoryKeyProvider,
+    MemoryProtectionError, MemoryResourcePolicy, MemoryRetentionKind, ProtectedMemoryStorage,
+    StoredMemoryEnvelope,
 };
+#[cfg(feature = "p7-gate-c")]
+pub use protected_memory_sqlite::SyntheticSqliteMemoryStorage;
 
 #[cfg(all(feature = "p7-experimental", not(debug_assertions)))]
 compile_error!("p7-experimental is test/development-only and cannot be built optimized");

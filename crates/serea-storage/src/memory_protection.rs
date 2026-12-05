@@ -190,11 +190,53 @@ impl std::fmt::Debug for EncryptedMemoryEnvelope {
     }
 }
 
+/// Persisted row including the generation used in its associated-data binding.
+/// Owner-wide generations may advance after unrelated deletions; callers need
+/// this original generation to authenticate an unchanged surviving envelope.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StoredMemoryEnvelope {
+    record_generation: u64,
+    envelope: EncryptedMemoryEnvelope,
+}
+
+impl StoredMemoryEnvelope {
+    /// Construct a stored row projection. This does not authenticate the row.
+    pub fn new(
+        record_generation: u64,
+        envelope: EncryptedMemoryEnvelope,
+    ) -> Result<Self, MemoryProtectionError> {
+        if record_generation == 0 {
+            return Err(MemoryProtectionError::InvalidEnvelope);
+        }
+        Ok(Self {
+            record_generation,
+            envelope,
+        })
+    }
+
+    /// Generation used when the envelope's associated data was sealed.
+    pub fn record_generation(&self) -> u64 {
+        self.record_generation
+    }
+    /// Opaque ciphertext envelope.
+    pub fn envelope(&self) -> &EncryptedMemoryEnvelope {
+        &self.envelope
+    }
+}
+
+impl std::fmt::Debug for StoredMemoryEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StoredMemoryEnvelope([CIPHERTEXT REDACTED])")
+    }
+}
+
 /// Content-free protected-memory contract failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryProtectionError {
     /// Envelope fields or required metadata were invalid.
     InvalidEnvelope,
+    /// Capacity reservation identity or requested logical accounting was invalid.
+    InvalidReservation,
     /// Key material was unavailable, revoked, or an unsupported version.
     KeyUnavailable,
     /// Cipher rejected authentication or failed closed.
@@ -205,6 +247,8 @@ pub enum MemoryProtectionError {
     CapacityExceeded,
     /// Extraction start quota or single-concurrency owner limit was reached.
     ExtractionLimit,
+    /// Explicit UTC day or retention cutoff moved backwards relative to persisted time.
+    ClockRollback,
     /// Operation was fenced by an active deletion or generation change.
     StaleGeneration,
 }
@@ -248,17 +292,110 @@ pub trait MemoryCipher<K> {
     ) -> Result<Vec<u8>, MemoryProtectionError>;
 }
 
+/// Stable, content-free identity and accounting request for a transactional
+/// storage reservation. Constructing this value is not authorization: storage
+/// must durably admit it and revalidate it when committing the ciphertext.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryCapacityReservation {
+    owner_binding: [u8; 32],
+    reservation_id: String,
+    memory_id: String,
+    generation: u64,
+    body_bytes: usize,
+    logical_fts_source_bytes: usize,
+}
+
+impl MemoryCapacityReservation {
+    /// Create a bounded reservation request. `reservation_id` must be stable
+    /// across retries so a storage implementation can recover admission after a
+    /// process restart; it must reject reuse with different bound values.
+    pub fn new(
+        owner_binding: [u8; 32],
+        reservation_id: String,
+        memory_id: String,
+        generation: u64,
+        body_bytes: usize,
+        logical_fts_source_bytes: usize,
+    ) -> Result<Self, MemoryProtectionError> {
+        fn valid_identifier(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        }
+        let policy = MemoryResourcePolicy::ADR_0043_V1;
+        if owner_binding.iter().all(|byte| *byte == 0)
+            || !valid_identifier(&reservation_id)
+            || !valid_identifier(&memory_id)
+            || generation == 0
+            || body_bytes == 0
+            || body_bytes > policy.max_body_bytes()
+            || logical_fts_source_bytes > policy.max_logical_fts_source_bytes()
+        {
+            return Err(MemoryProtectionError::InvalidReservation);
+        }
+        Ok(Self {
+            owner_binding,
+            reservation_id,
+            memory_id,
+            generation,
+            body_bytes,
+            logical_fts_source_bytes,
+        })
+    }
+
+    /// Opaque owner binding used for durable quota scoping.
+    pub fn owner_binding(&self) -> &[u8; 32] {
+        &self.owner_binding
+    }
+    /// Stable idempotency key; not an authorization capability.
+    pub fn reservation_id(&self) -> &str {
+        &self.reservation_id
+    }
+    /// Item identity whose capacity is reserved.
+    pub fn memory_id(&self) -> &str {
+        &self.memory_id
+    }
+    /// Expected source generation fenced by the storage transaction.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Logical UTF-8 body size to account on commit.
+    pub fn body_bytes(&self) -> usize {
+        self.body_bytes
+    }
+    /// Logical full-text source size to account on commit.
+    pub fn logical_fts_source_bytes(&self) -> usize {
+        self.logical_fts_source_bytes
+    }
+}
+
+impl std::fmt::Debug for MemoryCapacityReservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MemoryCapacityReservation([IDENTITY REDACTED])")
+    }
+}
+
 /// Durability boundary for encrypted blobs and tombstone/generation metadata.
 /// Implementations must never persist candidate plaintext or key material.
 pub trait ProtectedMemoryStorage {
-    /// Reserve durable capacity using current transactional owner accounting.
-    /// The implementation must enforce all `MemoryResourcePolicy::ADR_0043_V1`
-    /// limits rather than trusting caller-supplied item/byte totals.
+    /// Durably reserve capacity under the current owner accounting. This is an
+    /// idempotent request keyed by `reservation_id`; replays with different
+    /// owner/item/generation/size fields must fail closed. The implementation
+    /// enforces all `MemoryResourcePolicy::ADR_0043_V1` limits rather than
+    /// trusting caller-supplied totals, and persists the reservation so a caller
+    /// can re-submit the same request after process death.
     fn reserve_capacity(
         &mut self,
-        owner_binding: [u8; 32],
-        body_bytes: usize,
-        logical_fts_source_bytes: usize,
+        reservation: MemoryCapacityReservation,
+    ) -> Result<MemoryCapacityReservation, MemoryProtectionError>;
+
+    /// Release only the exact matching durable reservation after a definite
+    /// pre-commit failure. Missing/mismatched reservations fail closed.
+    fn release_capacity(
+        &mut self,
+        reservation: &MemoryCapacityReservation,
     ) -> Result<(), MemoryProtectionError>;
 
     /// Atomically admit one extraction start under daily quota and owner lease.
@@ -276,22 +413,26 @@ pub trait ProtectedMemoryStorage {
         lease_id: &str,
     ) -> Result<(), MemoryProtectionError>;
 
-    /// Atomically store ciphertext with its owner/item/generation binding.
+    /// Atomically store ciphertext and consume the exact durable reservation.
+    /// The backend must compare every reservation field, verify the generation,
+    /// and account the replacement item atomically with the envelope write.
     fn put(
         &mut self,
-        owner_binding: [u8; 32],
-        memory_id: &str,
-        generation: u64,
+        reservation: &MemoryCapacityReservation,
         envelope: EncryptedMemoryEnvelope,
     ) -> Result<(), MemoryProtectionError>;
 
-    /// Read only an active row at the requested generation.
+    /// Read an active envelope only if its owner generation matches and its
+    /// immutable retention deadline is later than the explicit caller cutoff.
+    /// Passing time explicitly keeps tests deterministic and prevents ambient
+    /// clock use in storage.
     fn get(
         &self,
         owner_binding: [u8; 32],
         memory_id: &str,
         generation: u64,
-    ) -> Result<Option<EncryptedMemoryEnvelope>, MemoryProtectionError>;
+        time_cutoff_ms: u64,
+    ) -> Result<Option<StoredMemoryEnvelope>, MemoryProtectionError>;
 
     /// Durably fence a deletion before acknowledgement; repeated calls are idempotent.
     fn tombstone(
@@ -382,6 +523,49 @@ mod tests {
                 .enumerate()
                 .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
                 .collect())
+        }
+    }
+
+    #[test]
+    fn capacity_reservation_binds_owner_item_generation_and_bounded_accounting() {
+        let owner = [9; 32];
+        let reservation = MemoryCapacityReservation::new(
+            owner,
+            "reserve-123".into(),
+            "memory-456".into(),
+            7,
+            128,
+            512,
+        )
+        .unwrap();
+        assert_eq!(reservation.owner_binding(), &owner);
+        assert_eq!(reservation.reservation_id(), "reserve-123");
+        assert_eq!(reservation.memory_id(), "memory-456");
+        assert_eq!(reservation.generation(), 7);
+        assert_eq!(reservation.body_bytes(), 128);
+        assert_eq!(reservation.logical_fts_source_bytes(), 512);
+        assert!(!format!("{reservation:?}").contains("reserve-123"));
+
+        for (reservation_id, memory_id, generation, body_bytes, fts_bytes) in [
+            ("", "memory-456", 7, 1, 0),
+            ("reserve-123", "", 7, 1, 0),
+            ("reserve-123", "memory-456", 0, 1, 0),
+            ("reserve-123", "memory-456", 7, 0, 0),
+            ("reserve-123", "memory-456", 7, 4097, 0),
+            ("reserve-123", "memory-456", 7, 1, 8 * 1024 * 1024 + 1),
+            ("bad/id", "memory-456", 7, 1, 0),
+        ] {
+            assert_eq!(
+                MemoryCapacityReservation::new(
+                    owner,
+                    reservation_id.into(),
+                    memory_id.into(),
+                    generation,
+                    body_bytes,
+                    fts_bytes,
+                ),
+                Err(MemoryProtectionError::InvalidReservation),
+            );
         }
     }
 

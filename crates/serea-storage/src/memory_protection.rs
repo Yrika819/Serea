@@ -230,6 +230,46 @@ impl std::fmt::Debug for StoredMemoryEnvelope {
     }
 }
 
+/// One opaque stored item and its associated-data generation.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StoredMemoryRecord {
+    memory_id: String,
+    stored: StoredMemoryEnvelope,
+}
+
+impl StoredMemoryRecord {
+    /// Construct a record projection returned by a protected-store adapter.
+    pub fn new(
+        memory_id: String,
+        stored: StoredMemoryEnvelope,
+    ) -> Result<Self, MemoryProtectionError> {
+        if memory_id.is_empty()
+            || memory_id.len() > 128
+            || !memory_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(MemoryProtectionError::InvalidRequest);
+        }
+        Ok(Self { memory_id, stored })
+    }
+
+    /// Opaque stable item identifier; do not log or display without user review.
+    pub fn memory_id(&self) -> &str {
+        &self.memory_id
+    }
+    /// Stored envelope and the generation used in its authenticated data.
+    pub fn record(&self) -> &StoredMemoryEnvelope {
+        &self.stored
+    }
+}
+
+impl std::fmt::Debug for StoredMemoryRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StoredMemoryRecord([IDENTITY AND CIPHERTEXT REDACTED])")
+    }
+}
+
 /// Content-free protected-memory contract failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryProtectionError {
@@ -237,6 +277,8 @@ pub enum MemoryProtectionError {
     InvalidEnvelope,
     /// Capacity reservation identity or requested logical accounting was invalid.
     InvalidReservation,
+    /// Read/list request bounds or identifiers were invalid.
+    InvalidRequest,
     /// Key material was unavailable, revoked, or an unsupported version.
     KeyUnavailable,
     /// Cipher rejected authentication or failed closed.
@@ -433,6 +475,18 @@ pub trait ProtectedMemoryStorage {
         generation: u64,
         time_cutoff_ms: u64,
     ) -> Result<Option<StoredMemoryEnvelope>, MemoryProtectionError>;
+
+    /// Return one bounded stable page of active owner records after an optional
+    /// opaque cursor. Enforce owner generation and explicit retention cutoff;
+    /// each row preserves its original associated-data generation.
+    fn list_active(
+        &self,
+        owner_binding: [u8; 32],
+        generation: u64,
+        time_cutoff_ms: u64,
+        after_memory_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<StoredMemoryRecord>, MemoryProtectionError>;
 
     /// Durably fence a deletion before acknowledgement; repeated calls are idempotent.
     fn tombstone(

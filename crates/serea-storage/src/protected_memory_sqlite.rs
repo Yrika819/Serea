@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     EncryptedMemoryEnvelope, MemoryCapacityReservation, MemoryProtectionError,
-    MemoryResourcePolicy, ProtectedMemoryStorage, StoredMemoryEnvelope,
+    MemoryResourcePolicy, ProtectedMemoryStorage, StoredMemoryEnvelope, StoredMemoryRecord,
 };
 
 /// File-backed, synthetic-only protected Memory contract adapter.
@@ -158,6 +158,20 @@ impl SyntheticSqliteMemoryStorage {
             envelope,
         )
         .map_err(|_| rusqlite::Error::InvalidQuery)
+    }
+
+    fn decode_memory_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMemoryRecord> {
+        let memory_id: String = row.get(0)?;
+        let generation: i64 = row.get(1)?;
+        let envelope = Self::decode_envelope_at(row, 2)?;
+        let stored = StoredMemoryEnvelope::new(
+            generation
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            envelope,
+        )
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        StoredMemoryRecord::new(memory_id, stored).map_err(|_| rusqlite::Error::InvalidQuery)
     }
 
     fn decode_envelope_at(
@@ -521,6 +535,80 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         Ok(result)
     }
 
+    fn list_active(
+        &self,
+        owner: [u8; 32],
+        generation: u64,
+        time_cutoff_ms: u64,
+        after_memory_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<StoredMemoryRecord>, MemoryProtectionError> {
+        let valid_id = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        };
+        if owner.iter().all(|byte| *byte == 0)
+            || after_memory_id.is_some_and(|value| !valid_id(value))
+            || limit == 0
+            || usize::from(limit) > MemoryResourcePolicy::ADR_0043_V1.max_active_items()
+        {
+            return Err(MemoryProtectionError::InvalidRequest);
+        }
+        let mut c = self.connection()?;
+        let tx = c
+            .transaction()
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        Self::ensure_owner(&tx, &owner)?;
+        if Self::owner_generation(&tx, &owner)? != generation {
+            return Err(MemoryProtectionError::StaleGeneration);
+        }
+        let cutoff = Self::sql_u64(time_cutoff_ms)?;
+        let last_cutoff: i64 = tx
+            .query_row(
+                "SELECT last_cutoff_ms FROM memory_clock_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        if cutoff < last_cutoff {
+            return Err(MemoryProtectionError::ClockRollback);
+        }
+        tx.execute(
+            "UPDATE memory_clock_state SET last_cutoff_ms=MAX(last_cutoff_ms,?1) WHERE singleton=1",
+            [cutoff],
+        )
+        .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        let records = {
+            let mut statement = tx.prepare(
+                "SELECT memory_id,generation,key_version,nonce,ciphertext,aad_digest,retention_kind,created_at_ms,expires_at_ms
+                 FROM memory_envelopes
+                 WHERE owner=?1 AND active=1 AND generation<=?2 AND expires_at_ms>?3
+                   AND (?4 IS NULL OR memory_id COLLATE BINARY > ?4)
+                 ORDER BY memory_id COLLATE BINARY ASC LIMIT ?5",
+            ).map_err(|_| MemoryProtectionError::StorageFailure)?;
+            statement
+                .query_map(
+                    params![
+                        owner.as_slice(),
+                        Self::sql_u64(generation)?,
+                        cutoff,
+                        after_memory_id,
+                        i64::from(limit)
+                    ],
+                    Self::decode_memory_record,
+                )
+                .map_err(|_| MemoryProtectionError::StorageFailure)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| MemoryProtectionError::StorageFailure)?
+        };
+        tx.commit()
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        Ok(records)
+    }
+
     fn tombstone(
         &mut self,
         owner: [u8; 32],
@@ -837,6 +925,41 @@ mod tests {
         assert_eq!(
             storage.release_capacity(&first),
             Err(MemoryProtectionError::InvalidReservation)
+        );
+    }
+
+    #[test]
+    fn list_active_is_owner_scoped_stably_paginated_and_preserves_record_generation() {
+        let db = TestDb::new();
+        let owner = [11; 32];
+        let other_owner = [12; 32];
+        let mut storage = SyntheticSqliteMemoryStorage::open(&db.0).unwrap();
+        for (id, owner_id) in [
+            ("memory-a", owner),
+            ("memory-b", owner),
+            ("memory-c", other_owner),
+        ] {
+            let request = reservation(owner_id, &format!("reserve-{id}"), id, 1, 8);
+            storage.reserve_capacity(request.clone()).unwrap();
+            storage
+                .put(
+                    &request,
+                    envelope(crate::MemoryRetentionKind::Episodic, 0, id.as_bytes()),
+                )
+                .unwrap();
+        }
+        storage.tombstone(owner, "memory-a", 1).unwrap();
+        let page1 = storage.list_active(owner, 2, 1, None, 1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].memory_id(), "memory-b");
+        assert_eq!(page1[0].record().record_generation(), 1);
+        let page2 = storage
+            .list_active(owner, 2, 1, Some("memory-b"), 1)
+            .unwrap();
+        assert!(page2.is_empty());
+        assert_eq!(
+            storage.list_active(owner, 2, 1, None, 0),
+            Err(MemoryProtectionError::InvalidRequest)
         );
     }
 

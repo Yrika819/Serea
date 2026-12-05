@@ -84,6 +84,17 @@ impl MemoryResourcePolicy {
         self.max_concurrent_extractions
     }
 
+    /// Check logical full-text source bytes against the per-Owner hard ceiling.
+    pub fn admits_fts_source(self, aggregate_source_bytes: usize) -> bool {
+        aggregate_source_bytes <= self.max_logical_fts_source_bytes
+    }
+
+    /// Check daily extraction starts and concurrent Owner lease ceilings.
+    pub fn admits_extraction(self, starts_today: usize, active_extractions: usize) -> bool {
+        starts_today < self.max_extraction_starts_per_utc_day
+            && active_extractions < self.max_concurrent_extractions
+    }
+
     /// Check one proposed item against immutable policy values.
     pub fn admits_body(
         self,
@@ -335,6 +346,11 @@ mod tests {
         assert!(!policy.admits_body(1, 1000, 0));
         assert!(!policy.admits_body(1, 1, 4 * 1024 * 1024));
         assert!(!policy.admits_body(0, 1, 0));
+        assert!(policy.admits_fts_source(8 * 1024 * 1024));
+        assert!(!policy.admits_fts_source(8 * 1024 * 1024 + 1));
+        assert!(policy.admits_extraction(19, 0));
+        assert!(!policy.admits_extraction(20, 0));
+        assert!(!policy.admits_extraction(0, 1));
     }
 
     #[test]

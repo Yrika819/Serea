@@ -30,18 +30,23 @@ impl MemoryOwnerAuthenticator for SyntheticAuth {
     }
 }
 
-struct SyntheticModel(String);
+struct SyntheticModel;
 impl MemoryProposalModel for SyntheticModel {
     fn propose(
         &self,
         sources: &[MemoryExtractionSource],
     ) -> Result<Vec<MemoryProposal>, MemoryModelError> {
-        assert_eq!(sources.len(), 1);
-        Ok(vec![MemoryProposal::new(
-            self.0.clone(),
-            MemoryKind::Semantic,
-            vec![0],
-        )])
+        Ok(sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                MemoryProposal::new(
+                    format!("synthetic-semantic-summary:{}", source.text()),
+                    MemoryKind::Semantic,
+                    vec![index],
+                )
+            })
+            .collect())
     }
 }
 
@@ -145,12 +150,7 @@ struct PreparedCandidate {
     receipt: MemoryOperationReceipt,
 }
 
-fn prepare(
-    conversation: &str,
-    message: &str,
-    source_text: &str,
-    proposal: &str,
-) -> PreparedCandidate {
+fn prepare(conversation: &str, message: &str, source_text: &str) -> PreparedCandidate {
     let input = vec![
         MemoryExtractionSource::new(
             OWNER,
@@ -162,12 +162,7 @@ fn prepare(
         )
         .unwrap(),
     ];
-    let mut candidates = extract_candidates(
-        &SyntheticModel(proposal.to_owned()),
-        &input,
-        INITIAL_GENERATION,
-    )
-    .unwrap();
+    let mut candidates = extract_candidates(&SyntheticModel, &input, INITIAL_GENERATION).unwrap();
     let candidate = candidates.pop().unwrap();
     let metadata = MemorySourceMetadata::new(
         OWNER,
@@ -212,13 +207,11 @@ fn multi_conversation_forget_fences_retrieval_and_stale_regeneration() {
         "conversation-alpha",
         "message-alpha",
         "Synthetic user text in Spanish, unrelated to any fixed phrase.",
-        "Prefers brief replies in Spanish",
     );
     let second = prepare(
         "conversation-beta",
         "message-beta",
         "Synthetic user text about weekend activities.",
-        "Often goes trail running on Saturdays",
     );
     assert_ne!(first.candidate.memory_id(), second.candidate.memory_id());
 

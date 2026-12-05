@@ -1006,6 +1006,7 @@ internal fun ChatScreen(
     focusClearRequest: Int = 0,
     diagnosticOnly: Boolean = false,
     cloudProbeChatWrapper: ((GatedCloudModelChatPort) -> ModelChatPort)? = null,
+    memoryManagementRepository: MemoryManagementRepository = DisabledMemoryManagementRepository,
 ) {
     val state by chatViewModel.state.collectAsState()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1018,6 +1019,9 @@ internal fun ChatScreen(
     }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val memoryManagementController = remember(memoryManagementRepository) {
+        MemoryManagementController(memoryManagementRepository)
+    }
     var settingsVisible by rememberSaveable(settingsDestination) { mutableStateOf(settingsDestination) }
     var previewVisible by remember { mutableStateOf(false) }
     var secretText by remember { mutableStateOf("") }
@@ -1476,16 +1480,7 @@ internal fun ChatScreen(
                 Text("Freeプランの利用枠とモデル数には上限があります。固定probe以外の通常会話のCloud送信は無効です。",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 HorizontalDivider()
-                Text("Memory管理", style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.semantics { heading() })
-                Text(
-                    "Memoryは無効です。記憶の抽出・検索・保存・Chatへの追加は行っていません。保存済みMemoryはありません。",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.testTag("memory-management-status"),
-                )
-                TextButton(onClick = {}, enabled = false, modifier = Modifier.testTag("memory-forget-all")) {
-                    Text("すべてのMemoryを削除 (無効)")
-                }
+                MemoryManagementPanel(memoryManagementController)
                 if (!diagnosticOnly) {
                     HorizontalDivider()
                     if (privateGoogleAuthorizationViewModel != null) {

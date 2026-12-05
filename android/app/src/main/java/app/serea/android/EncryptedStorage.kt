@@ -198,6 +198,44 @@ data class SyntheticMemoryItemDeletionRow(
     val completedAtMs: Long?,
 )
 
+// Formal-runtime durable operation identity only. No Chat/Memory body or raw owner ID is persisted.
+@Entity(
+    tableName = "memory_runtime_outbox",
+    indices = [Index(value = ["state", "nextAttemptAtMs"]), Index(value = ["ownerBinding", "sourceGeneration"])],
+)
+data class MemoryRuntimeOutboxRow(
+    @PrimaryKey val operationId: String,
+    val ownerBinding: String,
+    val conversationId: String,
+    val userMessageId: String,
+    val assistantMessageId: String,
+    val sourceGeneration: Long,
+    val contractVersion: Int,
+    val identityDigest: String,
+    val lineageDigest: String,
+    val state: String = "PENDING",
+    val attempts: Int = 0,
+    val nextAttemptAtMs: Long = 0,
+    val leaseToken: String? = null,
+    val leaseUntilMs: Long? = null,
+) {
+    internal fun isValid(): Boolean {
+        val canonicalId = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+        val digest = Regex("[0-9a-f]{64}")
+        return canonicalId.matches(operationId) && !operationId.startsWith("core-p7-dev-") &&
+            canonicalId.matches(conversationId) && canonicalId.matches(userMessageId) &&
+            canonicalId.matches(assistantMessageId) && digest.matches(ownerBinding) &&
+            digest.matches(identityDigest) && digest.matches(lineageDigest) &&
+            sourceGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
+            nextAttemptAtMs >= 0 && (leaseUntilMs == null || leaseUntilMs >= 0) &&
+            state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED") &&
+            ((state == "CLAIMED" && leaseToken != null && leaseUntilMs != null) ||
+                (state != "CLAIMED" && leaseToken == null && leaseUntilMs == null))
+    }
+
+    override fun toString(): String = "MemoryRuntimeOutboxRow([REDACTED])"
+}
+
 enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
@@ -226,6 +264,95 @@ internal fun syntheticDeletionOperationId(
 
 @Dao
 interface HistoryDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMemoryRuntimeOutbox(row: MemoryRuntimeOutboxRow): Long
+
+    @Query("SELECT * FROM memory_runtime_outbox WHERE operationId = :operationId")
+    suspend fun memoryRuntimeOperation(operationId: String): MemoryRuntimeOutboxRow?
+
+    @Transaction
+    suspend fun enqueueMemoryRuntimeOperation(row: MemoryRuntimeOutboxRow): Boolean {
+        if (!row.isValid() || row.state != "PENDING" || row.attempts != 0 || row.leaseToken != null) return false
+        val inserted = insertMemoryRuntimeOutbox(row)
+        if (inserted != -1L) return true
+        return memoryRuntimeOperation(row.operationId) == row
+    }
+
+    @Query("""
+        UPDATE memory_runtime_outbox
+        SET state = 'CLAIMED', attempts = attempts + 1, leaseToken = :leaseToken, leaseUntilMs = :leaseUntilMs
+        WHERE operationId = :operationId AND (
+          (state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
+          (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs)
+        )
+    """)
+    suspend fun claimMemoryRuntimeOperationRow(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): Int
+
+    @Transaction
+    suspend fun claimMemoryRuntimeOperation(
+        operationId: String,
+        nowMs: Long,
+        leaseToken: String,
+        leaseUntilMs: Long,
+    ): MemoryRuntimeOutboxRow? {
+        if (!Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(operationId) ||
+            !Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(leaseToken) ||
+            nowMs < 0 || leaseUntilMs <= nowMs) return null
+        if (claimMemoryRuntimeOperationRow(operationId, nowMs, leaseToken, leaseUntilMs) != 1) return null
+        return memoryRuntimeOperation(operationId)
+    }
+
+    @Transaction
+    suspend fun acknowledgeMemoryRuntimeOperation(
+        operationId: String,
+        leaseToken: String,
+        identityDigest: String,
+        lineageDigest: String,
+        sourceGeneration: Long,
+        contractVersion: Int,
+    ): Boolean = acknowledgeMemoryRuntimeOperationRows(
+        operationId, leaseToken, identityDigest, lineageDigest, sourceGeneration, contractVersion,
+    ) == 1
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'RETRY', nextAttemptAtMs = :nextAttemptAtMs,
+          leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+    """)
+    suspend fun retryMemoryRuntimeOperationRow(
+        operationId: String,
+        leaseToken: String,
+        nextAttemptAtMs: Long,
+    ): Int
+
+    suspend fun retryMemoryRuntimeOperation(
+        operationId: String,
+        leaseToken: String,
+        nextAttemptAtMs: Long,
+    ): Boolean = nextAttemptAtMs >= 0 &&
+        retryMemoryRuntimeOperationRow(operationId, leaseToken, nextAttemptAtMs) == 1
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+          AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest
+          AND sourceGeneration = :sourceGeneration AND contractVersion = :contractVersion
+    """)
+    suspend fun acknowledgeMemoryRuntimeOperationRows(
+        operationId: String,
+        leaseToken: String,
+        identityDigest: String,
+        lineageDigest: String,
+        sourceGeneration: Long,
+        contractVersion: Int,
+    ): Int
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE ownerBinding = :ownerBinding AND sourceGeneration < :revokedBeforeGeneration
+          AND state IN ('PENDING','RETRY','CLAIMED')
+    """)
+    suspend fun revokeMemoryRuntimeOperations(ownerBinding: String, revokedBeforeGeneration: Long): Int
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
@@ -546,7 +673,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 10, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 11, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -555,7 +682,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                 .build().also { instance = it }
         }
 
@@ -638,6 +765,13 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         internal val MIGRATION_9_10 = object : Migration(9, 10) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_item_deletions (memoryId TEXT NOT NULL, sourceConversationId TEXT NOT NULL, operationId TEXT NOT NULL, requestedAtMs INTEGER NOT NULL, state TEXT NOT NULL, completedAtMs INTEGER, PRIMARY KEY(memoryId))")
+            }
+        }
+        internal val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_outbox (operationId TEXT NOT NULL, ownerBinding TEXT NOT NULL, conversationId TEXT NOT NULL, userMessageId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, contractVersion INTEGER NOT NULL, identityDigest TEXT NOT NULL, lineageDigest TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(operationId))")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_outbox_state_nextAttemptAtMs ON memory_runtime_outbox(state, nextAttemptAtMs)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_outbox_ownerBinding_sourceGeneration ON memory_runtime_outbox(ownerBinding, sourceGeneration)")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {

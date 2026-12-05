@@ -1,0 +1,500 @@
+//! Disabled-by-default contract for encrypted Memory envelopes and bounded retention.
+//!
+//! This module intentionally defines ports and validation only. It supplies no
+//! cipher, key custody, platform protection, SQLite schema, or production backend.
+
+/// Accepted ADR-0043 retention categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryRetentionKind {
+    /// Working facts: seven days from creation.
+    Working,
+    /// Episodic facts: ninety days from creation.
+    Episodic,
+    /// Semantic facts: 365 days from creation.
+    Semantic,
+    /// Owner preferences: 365 days from creation.
+    Preference,
+}
+
+impl MemoryRetentionKind {
+    /// ADR-0043 base retention duration in days, never renewed by retrieval.
+    pub const fn retention_days(self) -> u16 {
+        match self {
+            Self::Working => 7,
+            Self::Episodic => 90,
+            Self::Semantic | Self::Preference => 365,
+        }
+    }
+
+    /// Compute immutable expiry from creation time; retrieval never renews it.
+    pub fn expiry_from_creation_ms(self, created_at_ms: u64) -> Option<u64> {
+        created_at_ms.checked_add(u64::from(self.retention_days()) * 86_400_000)
+    }
+}
+
+/// ADR-0043 V1 active-memory resource ceilings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryResourcePolicy {
+    /// Maximum active items per Owner.
+    max_active_items: usize,
+    /// Maximum UTF-8 bytes per item body.
+    max_body_bytes: usize,
+    /// Maximum aggregate active body bytes per Owner.
+    max_total_body_bytes: usize,
+    /// Maximum logical full-text source bytes per Owner.
+    max_logical_fts_source_bytes: usize,
+    max_extraction_starts_per_utc_day: usize,
+    max_concurrent_extractions: usize,
+}
+
+impl MemoryResourcePolicy {
+    /// Accepted bounded V1 limits recorded in ADR-0043.
+    pub const ADR_0043_V1: Self = Self {
+        max_active_items: 1_000,
+        max_body_bytes: 4_096,
+        max_total_body_bytes: 4 * 1_024 * 1_024,
+        max_logical_fts_source_bytes: 8 * 1_024 * 1_024,
+        max_extraction_starts_per_utc_day: 20,
+        max_concurrent_extractions: 1,
+    };
+
+    /// Maximum active rows per Owner.
+    pub const fn max_active_items(self) -> usize {
+        self.max_active_items
+    }
+    /// Maximum one body size in UTF-8 bytes.
+    pub const fn max_body_bytes(self) -> usize {
+        self.max_body_bytes
+    }
+    /// Maximum aggregate active body bytes per Owner.
+    pub const fn max_total_body_bytes(self) -> usize {
+        self.max_total_body_bytes
+    }
+    /// Maximum logical FTS source bytes per Owner.
+    pub const fn max_logical_fts_source_bytes(self) -> usize {
+        self.max_logical_fts_source_bytes
+    }
+
+    /// Maximum extraction starts per UTC day.
+    pub const fn max_extraction_starts_per_utc_day(self) -> usize {
+        self.max_extraction_starts_per_utc_day
+    }
+    /// Maximum concurrent extractions per Owner.
+    pub const fn max_concurrent_extractions(self) -> usize {
+        self.max_concurrent_extractions
+    }
+
+    /// Check logical full-text source bytes against the per-Owner hard ceiling.
+    pub fn admits_fts_source(self, aggregate_source_bytes: usize) -> bool {
+        aggregate_source_bytes <= self.max_logical_fts_source_bytes
+    }
+
+    /// Check daily extraction starts and concurrent Owner lease ceilings.
+    pub fn admits_extraction(self, starts_today: usize, active_extractions: usize) -> bool {
+        starts_today < self.max_extraction_starts_per_utc_day
+            && active_extractions < self.max_concurrent_extractions
+    }
+
+    /// Check one proposed item against immutable policy values.
+    pub fn admits_body(
+        self,
+        body_bytes: usize,
+        active_items: usize,
+        active_body_bytes: usize,
+    ) -> bool {
+        body_bytes > 0
+            && body_bytes <= self.max_body_bytes
+            && active_items < self.max_active_items
+            && active_body_bytes
+                .checked_add(body_bytes)
+                .is_some_and(|total| total <= self.max_total_body_bytes)
+    }
+}
+
+/// Opaque ciphertext row suitable for handing to a protected storage port.
+#[derive(Clone, Eq, PartialEq)]
+pub struct EncryptedMemoryEnvelope {
+    key_version: u32,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+    associated_data_digest: [u8; 32],
+    retention_kind: MemoryRetentionKind,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+impl EncryptedMemoryEnvelope {
+    /// Validate cipher output before persistence. This validates structure only,
+    /// not cryptographic strength or authenticated-encryption correctness.
+    pub fn new(
+        key_version: u32,
+        nonce: Vec<u8>,
+        ciphertext: Vec<u8>,
+        associated_data_digest: [u8; 32],
+        retention_kind: MemoryRetentionKind,
+        created_at_ms: u64,
+    ) -> Result<Self, MemoryProtectionError> {
+        if key_version == 0 || nonce.is_empty() || nonce.len() > 64 || ciphertext.is_empty() {
+            return Err(MemoryProtectionError::InvalidEnvelope);
+        }
+        if associated_data_digest.iter().all(|byte| *byte == 0) {
+            return Err(MemoryProtectionError::InvalidEnvelope);
+        }
+        let expires_at_ms = retention_kind
+            .expiry_from_creation_ms(created_at_ms)
+            .ok_or(MemoryProtectionError::InvalidEnvelope)?;
+        Ok(Self {
+            key_version,
+            nonce,
+            ciphertext,
+            associated_data_digest,
+            retention_kind,
+            created_at_ms,
+            expires_at_ms,
+        })
+    }
+
+    /// Opaque key-version identifier; not a key.
+    pub fn key_version(&self) -> u32 {
+        self.key_version
+    }
+    /// Cipher nonce/IV, not secret.
+    pub fn nonce(&self) -> &[u8] {
+        &self.nonce
+    }
+    /// Ciphertext only; plaintext is never represented in this envelope type.
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+    /// Digest of canonical external associated data.
+    pub fn associated_data_digest(&self) -> &[u8; 32] {
+        &self.associated_data_digest
+    }
+    /// Retention class captured once at creation.
+    pub fn retention_kind(&self) -> MemoryRetentionKind {
+        self.retention_kind
+    }
+    /// Immutable creation time in epoch milliseconds.
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+    /// Immutable expiry from creation; reads must not renew it.
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+}
+
+impl std::fmt::Debug for EncryptedMemoryEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EncryptedMemoryEnvelope([CIPHERTEXT REDACTED])")
+    }
+}
+
+/// Content-free protected-memory contract failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryProtectionError {
+    /// Envelope fields or required metadata were invalid.
+    InvalidEnvelope,
+    /// Key material was unavailable, revoked, or an unsupported version.
+    KeyUnavailable,
+    /// Cipher rejected authentication or failed closed.
+    CipherFailure,
+    /// Storage failed unexpectedly and no state change is acknowledged.
+    StorageFailure,
+    /// Transactional admission reached an ADR-0043 hard ceiling.
+    CapacityExceeded,
+    /// Extraction start quota or single-concurrency owner limit was reached.
+    ExtractionLimit,
+    /// Operation was fenced by an active deletion or generation change.
+    StaleGeneration,
+}
+
+/// Platform-neutral key handle. Implementations must keep actual key bytes
+/// inside the platform/key-provider boundary and must never serialize them.
+pub trait MemoryKeyProvider {
+    /// An opaque, non-loggable handle whose implementation must redact Debug.
+    type KeyHandle;
+
+    /// Obtain an Owner-scoped key version for an explicit synthetic/test or
+    /// platform-controlled purpose. Missing keys fail closed; no silent reset.
+    fn key_for_owner(
+        &self,
+        owner_binding: &[u8; 32],
+        key_version: u32,
+    ) -> Result<Self::KeyHandle, MemoryProtectionError>;
+}
+
+/// Authenticated encryption port. Implementations must bind owner/item/generation,
+/// classification, retention kind, and immutable creation-time metadata as associated
+/// data; validate the envelope's associated-data digest; and reject tampering before
+/// returning plaintext. The selected algorithm remains an explicit host decision.
+pub trait MemoryCipher<K> {
+    /// Seal plaintext under the opaque key handle and canonical associated data.
+    /// The returned digest must commit to exactly these associated-data bytes.
+    fn seal(
+        &self,
+        key: &K,
+        associated_data: &[u8],
+        plaintext: &[u8],
+    ) -> Result<EncryptedMemoryEnvelope, MemoryProtectionError>;
+
+    /// Authenticate and open one envelope. Verify AAD, metadata digest, nonce,
+    /// key version, and tag before returning bytes; never return unauthenticated data.
+    fn open(
+        &self,
+        key: &K,
+        associated_data: &[u8],
+        envelope: &EncryptedMemoryEnvelope,
+    ) -> Result<Vec<u8>, MemoryProtectionError>;
+}
+
+/// Durability boundary for encrypted blobs and tombstone/generation metadata.
+/// Implementations must never persist candidate plaintext or key material.
+pub trait ProtectedMemoryStorage {
+    /// Reserve durable capacity using current transactional owner accounting.
+    /// The implementation must enforce all `MemoryResourcePolicy::ADR_0043_V1`
+    /// limits rather than trusting caller-supplied item/byte totals.
+    fn reserve_capacity(
+        &mut self,
+        owner_binding: [u8; 32],
+        body_bytes: usize,
+        logical_fts_source_bytes: usize,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Atomically admit one extraction start under daily quota and owner lease.
+    fn reserve_extraction(
+        &mut self,
+        owner_binding: [u8; 32],
+        utc_day_ordinal: u32,
+        lease_id: &str,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Release only the matching extraction lease; preserve daily start count.
+    fn release_extraction(
+        &mut self,
+        owner_binding: [u8; 32],
+        lease_id: &str,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Atomically store ciphertext with its owner/item/generation binding.
+    fn put(
+        &mut self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        generation: u64,
+        envelope: EncryptedMemoryEnvelope,
+    ) -> Result<(), MemoryProtectionError>;
+
+    /// Read only an active row at the requested generation.
+    fn get(
+        &self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        generation: u64,
+    ) -> Result<Option<EncryptedMemoryEnvelope>, MemoryProtectionError>;
+
+    /// Durably fence a deletion before acknowledgement; repeated calls are idempotent.
+    fn tombstone(
+        &mut self,
+        owner_binding: [u8; 32],
+        memory_id: &str,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryProtectionError>;
+
+    /// Forget all active rows for one owner and advance the generation atomically.
+    fn forget_owner(
+        &mut self,
+        owner_binding: [u8; 32],
+        expected_generation: u64,
+    ) -> Result<u64, MemoryProtectionError>;
+
+    /// Tombstone expired records from immutable creation deadlines before retrieval.
+    /// The operation must advance affected owner generations and never reveal IDs.
+    fn expire_due(&mut self, time_cutoff_ms: u64) -> Result<usize, MemoryProtectionError>;
+
+    /// Reconcile interrupted writes/deletions before serving reads.
+    fn recover(&mut self) -> Result<(), MemoryProtectionError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    struct TestKey([u8; 32]);
+    impl std::fmt::Debug for TestKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TestKey([REDACTED])")
+        }
+    }
+
+    struct TestKeyProvider;
+    impl MemoryKeyProvider for TestKeyProvider {
+        type KeyHandle = TestKey;
+        fn key_for_owner(
+            &self,
+            owner_binding: &[u8; 32],
+            key_version: u32,
+        ) -> Result<Self::KeyHandle, MemoryProtectionError> {
+            let mut material = *owner_binding;
+            material[0] ^= key_version as u8;
+            Ok(TestKey(material))
+        }
+    }
+
+    // Insecure XOR test double only. Never use as a cipher or promote to runtime.
+    struct TestOnlyInsecureCipher;
+    impl MemoryCipher<TestKey> for TestOnlyInsecureCipher {
+        fn seal(
+            &self,
+            key: &TestKey,
+            associated_data: &[u8],
+            plaintext: &[u8],
+        ) -> Result<EncryptedMemoryEnvelope, MemoryProtectionError> {
+            let ciphertext = plaintext
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
+                .collect();
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![7; 12],
+                ciphertext,
+                Sha256::digest(associated_data).into(),
+                MemoryRetentionKind::Episodic,
+                1_000,
+            )
+        }
+
+        fn open(
+            &self,
+            key: &TestKey,
+            associated_data: &[u8],
+            envelope: &EncryptedMemoryEnvelope,
+        ) -> Result<Vec<u8>, MemoryProtectionError> {
+            let associated_data_digest: [u8; 32] = Sha256::digest(associated_data).into();
+            if &associated_data_digest != envelope.associated_data_digest() {
+                return Err(MemoryProtectionError::CipherFailure);
+            }
+            Ok(envelope
+                .ciphertext
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ key.0[index % key.0.len()])
+                .collect())
+        }
+    }
+
+    #[test]
+    fn synthetic_key_cipher_port_round_trips_and_rejects_changed_associated_data() {
+        let provider = TestKeyProvider;
+        let cipher = TestOnlyInsecureCipher;
+        let owner = [5; 32];
+        let key = provider.key_for_owner(&owner, 1).unwrap();
+        let aad = b"owner/item/generation/class/retention/created";
+        let sealed = cipher.seal(&key, aad, b"synthetic plaintext only").unwrap();
+        assert!(!format!("{key:?}").contains("5, 5"));
+        assert_eq!(
+            cipher.open(&key, aad, &sealed).unwrap(),
+            b"synthetic plaintext only"
+        );
+        assert_eq!(
+            cipher.open(&key, b"different owner", &sealed),
+            Err(MemoryProtectionError::CipherFailure),
+        );
+    }
+
+    #[test]
+    fn accepted_retention_and_capacity_limits_are_explicit_and_fail_closed() {
+        assert_eq!(MemoryRetentionKind::Working.retention_days(), 7);
+        assert_eq!(MemoryRetentionKind::Episodic.retention_days(), 90);
+        assert_eq!(MemoryRetentionKind::Semantic.retention_days(), 365);
+        assert_eq!(MemoryRetentionKind::Preference.retention_days(), 365);
+        assert_eq!(
+            MemoryRetentionKind::Working.expiry_from_creation_ms(0),
+            Some(7 * 86_400_000)
+        );
+        assert_eq!(
+            MemoryRetentionKind::Preference.expiry_from_creation_ms(u64::MAX),
+            None
+        );
+        let policy = MemoryResourcePolicy::ADR_0043_V1;
+        assert_eq!(policy.max_active_items(), 1_000);
+        assert_eq!(policy.max_body_bytes(), 4_096);
+        assert_eq!(policy.max_total_body_bytes(), 4 * 1024 * 1024);
+        assert_eq!(policy.max_logical_fts_source_bytes(), 8 * 1024 * 1024);
+        assert_eq!(policy.max_extraction_starts_per_utc_day(), 20);
+        assert_eq!(policy.max_concurrent_extractions(), 1);
+        assert!(policy.admits_body(4096, 999, 4 * 1024 * 1024 - 4096));
+        assert!(!policy.admits_body(4097, 1, 0));
+        assert!(!policy.admits_body(1, 1000, 0));
+        assert!(!policy.admits_body(1, 1, 4 * 1024 * 1024));
+        assert!(!policy.admits_body(0, 1, 0));
+        assert!(policy.admits_fts_source(8 * 1024 * 1024));
+        assert!(!policy.admits_fts_source(8 * 1024 * 1024 + 1));
+        assert!(policy.admits_extraction(19, 0));
+        assert!(!policy.admits_extraction(20, 0));
+        assert!(!policy.admits_extraction(0, 1));
+    }
+
+    #[test]
+    fn malformed_or_unbound_ciphertext_envelopes_fail_closed_and_debug_redacts() {
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(
+                0,
+                vec![1],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![1],
+                vec![2],
+                [0; 32],
+                MemoryRetentionKind::Episodic,
+                1000,
+            ),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        assert_eq!(
+            EncryptedMemoryEnvelope::new(
+                1,
+                vec![1],
+                vec![2],
+                [3; 32],
+                MemoryRetentionKind::Working,
+                u64::MAX,
+            ),
+            Err(MemoryProtectionError::InvalidEnvelope),
+        );
+        let envelope = EncryptedMemoryEnvelope::new(
+            1,
+            vec![1, 2],
+            b"synthetic-ciphertext".to_vec(),
+            [3; 32],
+            MemoryRetentionKind::Episodic,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(envelope.created_at_ms(), 1000);
+        assert_eq!(envelope.expires_at_ms(), 1000 + 90 * 86_400_000);
+        assert!(!format!("{envelope:?}").contains("synthetic-ciphertext"));
+        assert_eq!(envelope.ciphertext(), b"synthetic-ciphertext");
+    }
+}

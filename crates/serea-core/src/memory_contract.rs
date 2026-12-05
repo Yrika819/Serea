@@ -5,6 +5,7 @@
 //! Hosts must authenticate the owner and validate source lineage independently.
 
 use serea_protocol::DataClass;
+use serea_storage::MemoryRetentionKind;
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 
@@ -13,6 +14,311 @@ const OWNER_DOMAIN: &[u8] = b"serea.memory.owner-binding.v1\0";
 const SOURCE_DOMAIN: &[u8] = b"serea.memory.source-reference.v1\0";
 const LINEAGE_DOMAIN: &[u8] = b"serea.memory.lineage.v1\0";
 const MAX_IDENTIFIER_BYTES: usize = 128;
+
+/// Sensitive Memory operations require a fresh host-authentication decision
+/// scoped to exactly one operation family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryAuthorizationPurpose {
+    /// Admit or update a Memory candidate.
+    MemoryRegister,
+    /// Retrieve and search stored Memory.
+    MemorySearch,
+    /// Remove one Memory item.
+    MemoryDelete,
+    /// Remove all Memory in the authenticated owner scope.
+    MemoryForget,
+}
+
+/// Content-free host authorization failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryAuthorizationError {
+    /// Authentication was absent, stale, or not valid for this owner and purpose.
+    Denied,
+    /// The owner reference was not a canonical bounded identifier.
+    InvalidOwner,
+}
+
+/// Trusted host boundary that performs fresh, purpose-bound owner authentication.
+/// Implementations must not treat device possession or a caller-provided owner
+/// string as proof of human authentication. This trait is an integration seam;
+/// it does not implement or certify any platform authenticator.
+pub trait MemoryOwnerAuthenticator {
+    /// Authenticate the requested owner for this exact operation purpose.
+    fn authenticate_owner(
+        &self,
+        owner_id: &str,
+        purpose: MemoryAuthorizationPurpose,
+    ) -> Result<(), MemoryAuthorizationError>;
+}
+
+/// Non-cloneable authority token minted only after successful host authentication.
+/// It grants one operation purpose and is not a production OS-authentication
+/// implementation. Keep tokens short-lived and never serialize or log them.
+pub struct MemoryOwnerCapability {
+    owner_id: String,
+    purpose: MemoryAuthorizationPurpose,
+}
+
+impl MemoryOwnerCapability {
+    /// Ask the trusted host boundary to authenticate this owner for one operation.
+    /// A caller cannot construct the capability by supplying an owner string alone.
+    pub fn authorize(
+        authenticator: &impl MemoryOwnerAuthenticator,
+        owner_id: &str,
+        purpose: MemoryAuthorizationPurpose,
+    ) -> Result<Self, MemoryAuthorizationError> {
+        if !valid_identifier(owner_id) {
+            return Err(MemoryAuthorizationError::InvalidOwner);
+        }
+        authenticator.authenticate_owner(owner_id, purpose)?;
+        Ok(Self {
+            owner_id: owner_id.to_owned(),
+            purpose,
+        })
+    }
+
+    /// Authenticated opaque owner scope. Treat as sensitive correlatable metadata.
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    /// The single operation purpose authorized by the host.
+    pub fn purpose(&self) -> MemoryAuthorizationPurpose {
+        self.purpose
+    }
+
+    /// Check a token's scope without granting additional authority.
+    pub fn permits(&self, purpose: MemoryAuthorizationPurpose) -> bool {
+        self.purpose == purpose
+    }
+
+    fn require(&self, purpose: MemoryAuthorizationPurpose) -> Result<(), MemoryApiError> {
+        if self.purpose == purpose {
+            Ok(())
+        } else {
+            Err(MemoryApiError::Unauthorized)
+        }
+    }
+}
+
+/// Generic Memory search request. Query text is caller data and must not be logged.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemorySearchRequest {
+    query: String,
+    generation: u64,
+    limit: u16,
+}
+
+impl MemorySearchRequest {
+    /// Construct a bounded search request; generation zero is reserved.
+    pub fn new(query: String, generation: u64, limit: u16) -> Result<Self, MemoryApiError> {
+        if query.trim().is_empty() || query.len() > 4096 || limit == 0 || generation == 0 {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        Ok(Self {
+            query,
+            generation,
+            limit,
+        })
+    }
+
+    /// Search text, which may contain sensitive information.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    /// Expected current source generation for fail-closed stale-result checks.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Maximum rows requested.
+    pub fn limit(&self) -> u16 {
+        self.limit
+    }
+}
+
+impl fmt::Debug for MemorySearchRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemorySearchRequest([REDACTED])")
+    }
+}
+
+/// Generic response from authenticated Memory search.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemorySearchResult {
+    /// Results in backend-defined stable order.
+    pub candidates: Vec<MemoryCandidate>,
+    /// Generation used by the backend's read fence.
+    pub generation: u64,
+}
+
+/// Content-free Memory API failure. Backend errors must not include data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryApiError {
+    /// Request data or generation was invalid.
+    InvalidRequest,
+    /// Capability was missing or scoped to a different operation.
+    Unauthorized,
+    /// Current owner generation differs or deletion is pending.
+    StaleGeneration,
+    /// Receipt does not bind this operation, candidate owner, lineage, or generation.
+    ReceiptMismatch,
+    /// Underlying protected storage failed closed.
+    Storage,
+}
+
+/// Host implementation boundary for generic Memory persistence.
+///
+/// Implementations must atomically bind registration and its receipt, filter all
+/// reads by `capability.owner_id()`, enforce source classification/provenance,
+/// honor generation and tombstone fences, and report deletion only after durable
+/// intent is recorded. This trait provides no storage, encryption, key custody,
+/// or production authorization by itself.
+pub trait MemoryBackend {
+    /// Persist one candidate and its idempotent receipt under one transaction.
+    fn register(
+        &mut self,
+        capability: &MemoryOwnerCapability,
+        candidate: MemoryCandidate,
+        preflight: &MemoryOperationPreflight,
+        receipt: MemoryOperationReceipt,
+    ) -> Result<MemoryOperationReceipt, MemoryApiError>;
+
+    /// Search only the authenticated owner's active items at the requested generation.
+    fn search(
+        &self,
+        capability: &MemoryOwnerCapability,
+        request: &MemorySearchRequest,
+    ) -> Result<MemorySearchResult, MemoryApiError>;
+
+    /// Record deletion intent/tombstone before acknowledging the deletion request.
+    fn delete(
+        &mut self,
+        capability: &MemoryOwnerCapability,
+        memory_id: &str,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError>;
+
+    /// Atomically tombstone all Owner rows and advance the Owner generation.
+    fn forget_owner(
+        &mut self,
+        capability: &MemoryOwnerCapability,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError>;
+}
+
+/// Purpose-enforcing facade over a host-supplied Memory backend.
+pub struct MemoryApi<B> {
+    backend: B,
+}
+
+impl<B: MemoryBackend> MemoryApi<B> {
+    /// Wrap the caller-owned backend; constructing this facade activates no storage.
+    pub fn new(backend: B) -> Self {
+        Self { backend }
+    }
+
+    /// Register/update an item with an idempotent operation receipt.
+    pub fn register(
+        &mut self,
+        capability: MemoryOwnerCapability,
+        candidate: MemoryCandidate,
+        preflight: &MemoryOperationPreflight,
+        receipt: MemoryOperationReceipt,
+    ) -> Result<MemoryOperationReceipt, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryRegister)?;
+        if !preflight.covers_candidate(capability.owner_id(), &candidate)
+            || receipt.identity_digest() != preflight.identity().as_bytes()
+            || receipt.lineage_digest() != preflight.lineage_identity().as_bytes()
+            || receipt.source_generation() != preflight.source_generation()
+            || receipt.contract_version() != preflight.contract_version()
+        {
+            return Err(MemoryApiError::ReceiptMismatch);
+        }
+        let expected_receipt = receipt.clone();
+        let returned_receipt = self
+            .backend
+            .register(&capability, candidate, preflight, receipt)?;
+        if returned_receipt != expected_receipt {
+            return Err(MemoryApiError::ReceiptMismatch);
+        }
+        Ok(returned_receipt)
+    }
+
+    /// Retrieve a bounded, generation-fenced page for the authenticated owner.
+    pub fn search(
+        &self,
+        capability: MemoryOwnerCapability,
+        request: &MemorySearchRequest,
+    ) -> Result<MemorySearchResult, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemorySearch)?;
+        let result = self.backend.search(&capability, request)?;
+        if result.generation != request.generation() {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        if result.candidates.len() > usize::from(request.limit()) {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        if result
+            .candidates
+            .iter()
+            .any(|candidate| !candidate.is_bound_to(capability.owner_id()))
+        {
+            return Err(MemoryApiError::Unauthorized);
+        }
+        Ok(result)
+    }
+
+    /// Delete one item; backend must durably fence stale extraction before success.
+    pub fn delete(
+        &mut self,
+        capability: MemoryOwnerCapability,
+        memory_id: &str,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryDelete)?;
+        if !valid_identifier(memory_id) || expected_generation == 0 {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or(MemoryApiError::StaleGeneration)?;
+        let generation = self
+            .backend
+            .delete(&capability, memory_id, expected_generation)?;
+        if generation != next_generation {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        Ok(generation)
+    }
+
+    /// Forget all Memory for this Owner after advancing a durable generation fence.
+    pub fn forget(
+        &mut self,
+        capability: MemoryOwnerCapability,
+        expected_generation: u64,
+    ) -> Result<u64, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryForget)?;
+        if expected_generation == 0 {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or(MemoryApiError::StaleGeneration)?;
+        let generation = self
+            .backend
+            .forget_owner(&capability, expected_generation)?;
+        if generation != next_generation {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        Ok(generation)
+    }
+}
+
+impl fmt::Debug for MemoryOwnerCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MemoryOwnerCapability([REDACTED])")
+    }
+}
 
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
@@ -42,6 +348,39 @@ fn hash_source_reference(owner: &str, conversation: &str, message: &str) -> [u8;
         add_field(&mut digest, index as u8 + 1, field.as_bytes());
     }
     digest.finalize().into()
+}
+
+pub(crate) fn extracted_candidate_id(
+    owner: &str,
+    generation: u64,
+    sources: &[MemorySourceMetadata],
+    ordinal: usize,
+) -> Option<String> {
+    if generation == 0 || assess_memory_source_lineage(sources).is_err() {
+        return None;
+    }
+    let owner_binding = hash_owner(owner);
+    let mut references = sources
+        .iter()
+        .map(|source| {
+            (source.owner_binding == owner_binding).then_some((
+                source.source_reference,
+                source.classification,
+                source.origin,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    references.sort_unstable_by_key(|(reference, _, _)| *reference);
+    if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+    let lineage = hash_lineage(owner, generation, &references);
+    let mut encoded = String::with_capacity(64);
+    for byte in lineage.as_bytes() {
+        use fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").ok()?;
+    }
+    Some(format!("memory-{encoded}-{ordinal}"))
 }
 
 fn hash_lineage(
@@ -250,6 +589,128 @@ impl fmt::Debug for MemoryOperationReceipt {
     }
 }
 
+/// Generic retained-memory category, independent of source phrasing or language.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryKind {
+    /// Short-lived working fact.
+    Working,
+    /// Event or episodic fact.
+    Episodic,
+    /// Generalized semantic fact.
+    Semantic,
+    /// Owner preference.
+    Preference,
+}
+
+impl MemoryKind {
+    /// ADR-0043 storage retention class for this candidate kind.
+    pub const fn retention_kind(self) -> MemoryRetentionKind {
+        match self {
+            Self::Working => MemoryRetentionKind::Working,
+            Self::Episodic => MemoryRetentionKind::Episodic,
+            Self::Semantic => MemoryRetentionKind::Semantic,
+            Self::Preference => MemoryRetentionKind::Preference,
+        }
+    }
+}
+
+/// Content-free candidate validation failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryCandidateError {
+    /// Candidate reference was not canonical and bounded.
+    InvalidIdentifier,
+    /// Candidate body was empty or contained only whitespace.
+    InvalidBody,
+    /// Candidate exceeded the ADR-0043 accepted 4,096 UTF-8-byte body ceiling.
+    BodyTooLarge,
+    /// Candidate has no eligible source lineage or uses a disallowed class/origin.
+    IneligibleProvenance,
+}
+
+/// Generic candidate supplied to the Memory registration contract.
+///
+/// This value is not authenticated, admitted, persisted, or suitable for model
+/// context by itself. A host must validate source records, obtain a matching
+/// purpose-bound capability, and atomically persist its receipt and lineage.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryCandidate {
+    memory_id: String,
+    body: String,
+    kind: MemoryKind,
+    provenance: Vec<MemorySourceMetadata>,
+    classification: DataClass,
+}
+
+impl MemoryCandidate {
+    /// Validate a generic candidate and compute its conservative class from sources.
+    pub fn new(
+        memory_id: String,
+        body: String,
+        kind: MemoryKind,
+        provenance: Vec<MemorySourceMetadata>,
+    ) -> Result<Self, MemoryCandidateError> {
+        if !valid_identifier(&memory_id) {
+            return Err(MemoryCandidateError::InvalidIdentifier);
+        }
+        if body.trim().is_empty() {
+            return Err(MemoryCandidateError::InvalidBody);
+        }
+        if body.len() > 4096 {
+            return Err(MemoryCandidateError::BodyTooLarge);
+        }
+        let classification = assess_memory_source_lineage(&provenance)
+            .map_err(|_| MemoryCandidateError::IneligibleProvenance)?;
+        Ok(Self {
+            memory_id,
+            body,
+            kind,
+            provenance,
+            classification,
+        })
+    }
+
+    /// Opaque candidate identity.
+    pub fn memory_id(&self) -> &str {
+        &self.memory_id
+    }
+    /// Candidate text; callers must preserve its classification and provenance.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+    /// Semantic retention category.
+    pub fn kind(&self) -> MemoryKind {
+        self.kind
+    }
+    /// Conservative maximum source classification.
+    pub fn classification(&self) -> DataClass {
+        self.classification
+    }
+    /// Immutable source attribution asserted by the caller and requiring host validation.
+    pub fn provenance(&self) -> &[MemorySourceMetadata] {
+        &self.provenance
+    }
+
+    pub(crate) fn is_bound_to(&self, owner_id: &str) -> bool {
+        let binding = hash_owner(owner_id);
+        self.provenance
+            .iter()
+            .all(|source| source.owner_binding == binding)
+    }
+}
+
+impl fmt::Debug for MemoryCandidate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryCandidate")
+            .field("memory_id", &"[REDACTED]")
+            .field("body", &"[REDACTED]")
+            .field("kind", &self.kind)
+            .field("provenance", &self.provenance)
+            .field("classification", &self.classification)
+            .finish()
+    }
+}
+
 /// Reported origin of one source. This value is metadata, not authentication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemorySourceOrigin {
@@ -377,11 +838,14 @@ pub fn assess_memory_source_lineage(
 /// callers must separately authenticate the owner and verify that the metadata
 /// describes the actual durable Chat rows before extraction, storage, retrieval,
 /// or dispatch.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct MemoryOperationPreflight {
     identity: MemoryOperationIdentity,
     lineage_identity: MemoryLineageIdentity,
     classification: DataClass,
+    source_generation: u64,
+    contract_version: u32,
+    source_metadata: Vec<MemorySourceMetadata>,
 }
 
 impl MemoryOperationPreflight {
@@ -399,6 +863,27 @@ impl MemoryOperationPreflight {
     pub fn classification(&self) -> DataClass {
         self.classification
     }
+
+    /// Generation represented in the operation identity and lineage.
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
+
+    /// Extractor contract version represented in the operation identity.
+    pub fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+
+    fn covers_candidate(&self, owner_id: &str, candidate: &MemoryCandidate) -> bool {
+        let owner_binding = hash_owner(owner_id);
+        self.source_metadata
+            .iter()
+            .all(|source| source.owner_binding == owner_binding)
+            && candidate
+                .provenance
+                .iter()
+                .all(|candidate_source| self.source_metadata.contains(candidate_source))
+    }
 }
 
 impl fmt::Debug for MemoryOperationPreflight {
@@ -408,6 +893,9 @@ impl fmt::Debug for MemoryOperationPreflight {
             .field("identity", &self.identity)
             .field("lineage_identity", &self.lineage_identity)
             .field("classification", &self.classification)
+            .field("source_generation", &self.source_generation)
+            .field("contract_version", &self.contract_version)
+            .field("source_count", &self.source_metadata.len())
             .finish()
     }
 }
@@ -486,5 +974,12 @@ pub fn preflight_memory_operation(
         identity,
         lineage_identity,
         classification,
+        source_generation: generation,
+        contract_version,
+        source_metadata: sources.to_vec(),
     })
 }
+
+#[cfg(test)]
+#[path = "memory_process_death_tests.rs"]
+mod process_death_tests;

@@ -5,12 +5,17 @@ import org.junit.Test
 import kotlinx.coroutines.runBlocking
 
 class SecurityPortsTest {
-    private fun verifiedMemoryContext(targetConversation: String): ContextMessage {
+    private fun verifiedMemoryContext(
+        targetConversation: String,
+        family: MemoryContextContractFamily = MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE,
+    ): ContextMessage {
         val text = "Saved synthetic preference"
         val sourceMessageId = "memory-source-message"
         val provenance = MemoryContextProvenance(
             ownerId = "own_${"0".repeat(31)}1",
-            operationId = "core-p7-dev-${"a".repeat(64)}",
+            operationId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                "core-p7-dev-${"a".repeat(64)}"
+            } else "memory-op-${"a".repeat(32)}",
             identityDigest = "b".repeat(64),
             lineageDigest = "c".repeat(64),
             sourceConversationId = "source-conversation",
@@ -22,6 +27,7 @@ class SecurityPortsTest {
             sourceOrigin = DataOrigin.USER_AUTHORED,
             expiresAtMillis = Long.MAX_VALUE,
             contentSha256 = sha256Utf8(text),
+            contractFamily = family,
         )
         return ContextMessage(
             role = MessageRole.SYSTEM,
@@ -31,7 +37,9 @@ class SecurityPortsTest {
             origin = DataOrigin.MEMORY,
             conversationId = "source-conversation",
             sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
-            memoryId = "mem-${"d".repeat(64)}",
+            memoryId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                "mem-${"d".repeat(64)}"
+            } else "memory-${"d".repeat(64)}-0",
             sourceConversationId = "source-conversation",
             memoryProvenance = provenance,
         )
@@ -277,6 +285,12 @@ class SecurityPortsTest {
         assertEquals(EgressContractDecision.ORIGIN_DENIED,
             ChatEgressGate.evaluate(localContract.copy(context = listOf(memory.copy(memoryProvenance = null))), now).decision)
 
+        val formalMemory = verifiedMemoryContext(
+            "local-conversation", MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+        )
+        val formalApproved = ChatEgressGate.evaluate(localContract.copy(context = listOf(formalMemory)), now)
+        assertEquals(EgressContractDecision.APPROVED, formalApproved.decision)
+        assertEquals("system" to formalMemory.text, formalApproved.payload?.messages?.first())
         val cloudContract = EgressContract(
             conversationId = "local-conversation", currentMessageId = "local-send",
             origin = DataOrigin.USER_AUTHORED, classification = DataClassification.PUBLIC,
@@ -287,6 +301,8 @@ class SecurityPortsTest {
         )
         assertEquals(EgressContractDecision.SOURCE_LINEAGE_DENIED,
             ChatEgressGate.evaluate(cloudContract, now).decision)
+        assertEquals(EgressContractDecision.SOURCE_LINEAGE_DENIED,
+            ChatEgressGate.evaluate(cloudContract.copy(context = listOf(formalMemory)), now).decision)
     }
 
     @Test fun localDemoContractIsExplicitLocalOnlyAndNeedsNoCloudIntent() {

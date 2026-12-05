@@ -523,7 +523,7 @@ class UsageLedgerDatabaseTest {
 
         database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName)
             .addMigrations(SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
-                SereaHistoryDatabase.MIGRATION_9_10)
+                SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11)
             .build()
         val dao = database!!.historyDao()
         val deletion = dao.pendingSyntheticDeletions().single()
@@ -563,13 +563,14 @@ class UsageLedgerDatabaseTest {
         val file = context.getDatabasePath(dbName)
         val raw = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE)
         raw.execSQL("DROP TABLE synthetic_memory_item_deletions")
+        raw.execSQL("DROP TABLE memory_runtime_outbox")
         raw.version = 9
         raw.close()
 
         database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_9_10)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11)
             .build()
-        assertEquals(10, database!!.openHelper.writableDatabase.version)
+        assertEquals(11, database!!.openHelper.writableDatabase.version)
         val receipt = database!!.historyDao().memoryContextDispatchAuthorization(
             "migration-send", "mem-${"a".repeat(64)}",
         )
@@ -580,6 +581,12 @@ class UsageLedgerDatabaseTest {
         assertTrue(table.moveToFirst())
         assertEquals(1, table.getInt(0))
         table.close()
+        val runtimeOutbox = database!!.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_runtime_outbox'",
+        )
+        assertTrue(runtimeOutbox.moveToFirst())
+        assertEquals(1, runtimeOutbox.getInt(0))
+        runtimeOutbox.close()
     }
 
     @Test fun migrationsFromVersionsOneTwoAndThreePreserveHistoryAndUnknownAttribution() = runBlocking {
@@ -611,9 +618,9 @@ class UsageLedgerDatabaseTest {
                     SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5,
                     SereaHistoryDatabase.MIGRATION_5_6, SereaHistoryDatabase.MIGRATION_6_7,
                     SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
-                    SereaHistoryDatabase.MIGRATION_9_10)
+                    SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11)
                 .allowMainThreadQueries().build()
-            assertEquals(10, migrated.openHelper.writableDatabase.version)
+            assertEquals(11, migrated.openHelper.writableDatabase.version)
             assertNotNull(migrated.historyDao().conversation("conversation"))
             val legacyGeneration = migrated.openHelper.readableDatabase.query(
                 "SELECT syntheticMemorySourceGeneration, syntheticMemoryContractVersion FROM messages WHERE id = 'message'",
@@ -721,7 +728,7 @@ class UsageLedgerDatabaseTest {
                 SereaHistoryDatabase.MIGRATION_3_4, SereaHistoryDatabase.MIGRATION_4_5,
                 SereaHistoryDatabase.MIGRATION_5_6, SereaHistoryDatabase.MIGRATION_6_7,
                 SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
-                SereaHistoryDatabase.MIGRATION_9_10)
+                SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11)
             .allowMainThreadQueries().build()
         try {
             assertThrows(Exception::class.java) { failedDatabase.openHelper.writableDatabase }

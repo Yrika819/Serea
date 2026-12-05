@@ -77,34 +77,70 @@ class MemoryRuntimeOutboxTest {
         assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
     }
 
-    @Test fun completedTurnObserverEnqueuesOnlyMatchingContentFreeIdentity() = runBlocking {
+    @Test fun completePendingTurnEnqueuesMemoryOperationAtomically() = runBlocking {
         val dao = open().historyDao()
-        val turn = CompletedTurnIdentity(
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-user-message",
+                classification = "PERSONAL",
+                createdAt = 1,
+                status = "PENDING",
+            ),
+        )
+        val operation = row()
+        val assistant = MessageRow(
+            id = "assistant-message-alpha",
             conversationId = "conversation-alpha",
-            userMessageId = "user-message-alpha",
-            assistantMessageId = "assistant-message-alpha",
-        )
-        val expected = row()
-        val observer = RoomMemoryRuntimeOutboxObserver(
-            dao,
-            MemoryRuntimeOutboxIdentityPort { expected },
+            role = "ASSISTANT",
+            encryptedBody = "encrypted-assistant-message",
+            classification = "PERSONAL",
+            createdAt = 2,
+            status = "COMPLETED",
         )
 
-        observer.onCompleted(turn)
-        assertEquals(expected, dao.memoryRuntimeOperation(expected.operationId))
-        assertFalse(checkNotNull(dao.memoryRuntimeOperation(expected.operationId)).toString().contains("hello"))
+        dao.completePendingTurn("user-message-alpha", assistant, memoryRuntimeOperation = operation)
 
-        val badRow = expected.copy(
-            operationId = "memory-op-mismatch",
-            assistantMessageId = "other-assistant",
+        assertEquals("COMPLETED", dao.messageStatus("user-message-alpha", "conversation-alpha"))
+        assertEquals(assistant, dao.message("assistant-message-alpha"))
+        assertEquals(operation, dao.memoryRuntimeOperation(operation.operationId))
+        assertFalse(checkNotNull(dao.memoryRuntimeOperation(operation.operationId)).toString().contains("encrypted-assistant-message"))
+    }
+
+    @Test fun invalidOutboxIdentityRollsBackBothTurnAndOperation() = runBlocking {
+        val dao = open().historyDao()
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-user-message",
+                classification = "PERSONAL",
+                createdAt = 1,
+                status = "PENDING",
+            ),
         )
-        val mismatched = RoomMemoryRuntimeOutboxObserver(
-            dao,
-            MemoryRuntimeOutboxIdentityPort { badRow },
+        val operation = row().copy(assistantMessageId = "mismatched-assistant")
+        val assistant = MessageRow(
+            id = "assistant-message-alpha",
+            conversationId = "conversation-alpha",
+            role = "ASSISTANT",
+            encryptedBody = "encrypted-assistant-message",
+            classification = "PERSONAL",
+            createdAt = 2,
+            status = "COMPLETED",
         )
-        val rejected = runCatching { mismatched.onCompleted(turn) }.isFailure
-        assertTrue(rejected)
-        assertNull(dao.memoryRuntimeOperation(badRow.operationId))
+
+        assertTrue(runCatching {
+            dao.completePendingTurn("user-message-alpha", assistant, memoryRuntimeOperation = operation)
+        }.isFailure)
+        assertEquals("PENDING", dao.messageStatus("user-message-alpha", "conversation-alpha"))
+        assertNull(dao.message("assistant-message-alpha"))
+        assertNull(dao.memoryRuntimeOperation(operation.operationId))
     }
 
     @Test fun processorAcknowledgesRoomBackedCoreReceipt() = runBlocking {

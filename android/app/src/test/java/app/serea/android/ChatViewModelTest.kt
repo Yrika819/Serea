@@ -74,6 +74,7 @@ class ChatViewModelTest {
         val releaseComplete = kotlinx.coroutines.CompletableDeferred<Unit>()
         var persistedUser: StoredMessage? = null
         var persistedAssistant: StoredMessage? = null
+        var persistedMemoryRuntimeOperation: MemoryRuntimeOutboxRow? = null
         var getCalls = 0
 
         override suspend fun list() = emptyList<StoredConversation>()
@@ -91,6 +92,19 @@ class ChatViewModelTest {
             releaseComplete.await()
             persistedUser = persistedUser?.copy(status = "COMPLETED")
             persistedAssistant = assistant
+        }
+        override suspend fun completeTurnWithMemoryRuntimeOperation(
+            userMessageId: String,
+            assistant: StoredMessage,
+            operation: MemoryRuntimeOutboxRow,
+        ): Boolean {
+            if (failCompleteTurn) error("simulated atomic completion failure")
+            completeStarted.complete(Unit)
+            releaseComplete.await()
+            persistedUser = persistedUser?.copy(status = "COMPLETED")
+            persistedAssistant = assistant
+            persistedMemoryRuntimeOperation = operation
+            return true
         }
         override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
             persistedUser = persistedUser?.copy(status = status)
@@ -157,14 +171,28 @@ class ChatViewModelTest {
     @Test fun completedTurnObserverRunsOnlyAfterHistoryCommit() = runTest(dispatcher) {
         val history = BlockingCompleteHistory()
         val observed = mutableListOf<CompletedTurnIdentity>()
-        val outboxObserved = mutableListOf<CompletedTurnIdentity>()
         val vm = ChatViewModel(
             modelChat = object : ModelChatPort {
                 override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
             },
             historyRepository = history,
             completedTurnObserver = CompletedTurnObserver { observed += it },
-            memoryRuntimeOutboxObserver = CompletedTurnObserver { outboxObserved += it },
+            memoryRuntimeOutboxIdentityPort = MemoryRuntimeOutboxIdentityPort { turn ->
+                MemoryRuntimeOutboxRow(
+                    operationId = turn.assistantMessageId,
+                    ownerBinding = "a".repeat(64),
+                    conversationId = turn.conversationId,
+                    userMessageId = turn.userMessageId,
+                    assistantMessageId = turn.assistantMessageId,
+                    sourceGeneration = 1,
+                    contractVersion = 1,
+                    identityDigest = "b".repeat(64),
+                    lineageDigest = "c".repeat(64),
+                    nextAttemptAtMs = 0,
+                    attempts = 0,
+                    state = "PENDING",
+                )
+            },
             initialConversation = Conversation(id = "observer-conversation"),
         )
         vm.updateInput("hello")
@@ -173,15 +201,15 @@ class ChatViewModelTest {
         history.completeStarted.await()
 
         assertTrue(observed.isEmpty())
-        assertTrue(outboxObserved.isEmpty())
         assertEquals(null, history.persistedAssistant)
+        assertEquals(null, history.persistedMemoryRuntimeOperation)
 
         history.releaseComplete.complete(Unit)
         advanceUntilIdle()
 
         assertEquals(1, observed.size)
-        assertEquals(1, outboxObserved.size)
-        assertEquals(observed.single(), outboxObserved.single())
+        assertEquals(observed.single().assistantMessageId, history.persistedMemoryRuntimeOperation?.assistantMessageId)
+        assertEquals(observed.single().conversationId, history.persistedMemoryRuntimeOperation?.conversationId)
         assertEquals(
             CompletedTurnIdentity(
                 conversationId = vm.state.value.conversation.id,

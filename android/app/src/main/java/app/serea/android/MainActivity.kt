@@ -293,7 +293,7 @@ internal class ChatViewModel(
     initialConversation: Conversation? = null,
     private val completedTurnObserver: CompletedTurnObserver? = null,
     private val memoryContextPort: MemoryContextPort = DisabledMemoryContextPort,
-    private val memoryRuntimeOutboxObserver: CompletedTurnObserver? = null,
+    private val memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -585,7 +585,32 @@ internal class ChatViewModel(
                 }
                 finalizingMessageIds += userMessage.id
                 withContext(NonCancellable) {
-                    historyRepository?.completeTurn(userMessage.id, assistant.toStoredMessage(conversationId))
+                    val assistantRecord = assistant.toStoredMessage(conversationId)
+                    val completedIdentity = CompletedTurnIdentity(conversationId, userMessage.id, assistant.id)
+                    val operation = if (historyRepository != null) {
+                        try {
+                            memoryRuntimeOutboxIdentityPort?.identityFor(completedIdentity)
+                                ?.takeIf { it.matchesCompletedTurn(completedIdentity) }
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    val atomicallyEnqueued = if (operation != null && historyRepository != null) {
+                        try {
+                            historyRepository.completeTurnWithMemoryRuntimeOperation(
+                                userMessage.id,
+                                assistantRecord,
+                                operation,
+                            )
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if (!atomicallyEnqueued) historyRepository?.completeTurn(userMessage.id, assistantRecord)
                     turnFinalized = true
                     mutableState.update { current ->
                         if (current.conversation.id != conversationId) current
@@ -602,16 +627,10 @@ internal class ChatViewModel(
                     }
                     if (historyRepository != null && turnFinalized && activeMessageId == userMessage.id &&
                         mutableState.value.conversation.id == conversationId) {
-                        val completedIdentity = CompletedTurnIdentity(conversationId, userMessage.id, assistant.id)
                         try {
                             completedTurnObserver?.onCompleted(completedIdentity)
                         } catch (_: Exception) {
                             // Observer failures must not change the completed Chat result.
-                        }
-                        try {
-                            memoryRuntimeOutboxObserver?.onCompleted(completedIdentity)
-                        } catch (_: Exception) {
-                            // Durable outbox admission is best-effort and never downgrades completed Chat.
                         }
                     }
                 }

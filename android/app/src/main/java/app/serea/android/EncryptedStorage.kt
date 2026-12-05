@@ -620,7 +620,12 @@ interface HistoryDao {
     @Query("DELETE FROM completed_turn_outbox")
     suspend fun deleteAllCompletedTurns()
     @Transaction
-    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow, recordCompletion: Boolean = false) {
+    suspend fun completePendingTurn(
+        userMessageId: String,
+        assistant: MessageRow,
+        recordCompletion: Boolean = false,
+        memoryRuntimeOperation: MemoryRuntimeOutboxRow? = null,
+    ) {
         val conversation = conversation(assistant.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
         val userMessage = messages(assistant.conversationId).firstOrNull { it.id == userMessageId }
@@ -650,6 +655,15 @@ interface HistoryDao {
                 "Synthetic completion identity unavailable"
             }
             refillSyntheticOutbox()
+        }
+        memoryRuntimeOperation?.let { row ->
+            check(row.matchesCompletedTurn(
+                CompletedTurnIdentity(assistant.conversationId, userMessageId, assistant.id),
+            )) { "Memory runtime identity does not match the completed Chat turn" }
+            val inserted = insertMemoryRuntimeOutbox(row)
+            check(inserted != -1L || memoryRuntimeOperation(row.operationId) == row) {
+                "Memory runtime operation identity conflict"
+            }
         }
     }
     @Query("UPDATE conversations SET deletedAt = :at, updatedAt = :at WHERE id = :id") suspend fun deleteConversation(id: String, at: Long)
@@ -807,6 +821,12 @@ internal interface ConversationHistoryPort {
     suspend fun addMessage(message: StoredMessage)
     suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String = "demo-local")
     suspend fun completeTurn(userMessageId: String, assistant: StoredMessage)
+    /** Returns true only when Chat completion and outbox admission commit atomically. */
+    suspend fun completeTurnWithMemoryRuntimeOperation(
+        userMessageId: String,
+        assistant: StoredMessage,
+        operation: MemoryRuntimeOutboxRow,
+    ): Boolean = false
     suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean
     suspend fun delete(id: String, now: Long = System.currentTimeMillis())
     suspend fun deleteAll()
@@ -840,13 +860,32 @@ internal class ConversationRepository(
     }
     override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) {
         require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
-        dao.completePendingTurn(userMessageId, MessageRow(
-            assistant.id, assistant.conversationId, assistant.role.name,
-            encrypt(assistant.text, historyMessageBodyAad(assistant.id)), assistant.classification.name,
-            assistant.createdAt, assistant.status, origin = assistant.origin.name,
-            encryptedSourceLineage = encrypt(encodeSourceLineage(assistant.sourceLineage), "message:${assistant.id}:lineage"),
-        ), recordCompletion = recordSyntheticCompletions)
+        dao.completePendingTurn(
+            userMessageId,
+            encryptedMessageRow(assistant),
+            recordCompletion = recordSyntheticCompletions,
+        )
     }
+    override suspend fun completeTurnWithMemoryRuntimeOperation(
+        userMessageId: String,
+        assistant: StoredMessage,
+        operation: MemoryRuntimeOutboxRow,
+    ): Boolean {
+        require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
+        dao.completePendingTurn(
+            userMessageId,
+            encryptedMessageRow(assistant),
+            recordCompletion = recordSyntheticCompletions,
+            memoryRuntimeOperation = operation,
+        )
+        return true
+    }
+    private fun encryptedMessageRow(message: StoredMessage): MessageRow = MessageRow(
+        message.id, message.conversationId, message.role.name,
+        encrypt(message.text, historyMessageBodyAad(message.id)), message.classification.name,
+        message.createdAt, message.status, origin = message.origin.name,
+        encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage"),
+    )
     override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
         require(status in setOf("COMPLETED", "FAILED", "OUTCOME_UNKNOWN"))
         val updated = dao.transitionPendingMessage(messageId, conversationId, status)

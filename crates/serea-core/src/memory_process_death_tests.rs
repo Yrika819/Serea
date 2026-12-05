@@ -14,6 +14,7 @@ use crate::memory_extraction::{
 
 const OWNER: &str = "owner-synthetic-process-test";
 const WRITER_ENV: &str = "SEREA_MEMORY_PROCESS_TEST_DB";
+const UNCOMMITTED_ENV: &str = "SEREA_MEMORY_UNCOMMITTED_TEST_DB";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct SqliteTestBackend {
@@ -576,6 +577,87 @@ fn writer_child() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn uncommitted_transaction_child() {
+    let Ok(path) = std::env::var(UNCOMMITTED_ENV) else {
+        return;
+    };
+    let backend = SqliteTestBackend::open(path).unwrap();
+    let mut connection = backend.connection().unwrap();
+    let transaction = connection.transaction().unwrap();
+    let owner = SqliteTestBackend::owner_binding(OWNER);
+    transaction
+        .execute(
+            "INSERT INTO memory_state(owner,generation) VALUES(?1,1)",
+            params![owner.as_slice()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO memory_records(owner,id,body,kind,class,active) VALUES(?1,'memory-uncommitted','synthetic only',2,1,1)",
+            params![owner.as_slice()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO memory_receipts(owner,operation_id,identity,lineage,source_generation,contract_version) VALUES(?1,'operation-uncommitted',zeroblob(32),zeroblob(32),1,1)",
+            params![owner.as_slice()],
+        )
+        .unwrap();
+
+    // Simulate process death while both Memory and its operation receipt are in
+    // the same uncommitted transaction. `exit` deliberately skips Rust Drop.
+    std::process::exit(0);
+}
+
+#[test]
+fn synthetic_sqlite_rolls_back_memory_and_receipt_on_process_death_inside_transaction() {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "serea-memory-uncommitted-{}-{sequence}.sqlite",
+        std::process::id(),
+    ));
+    let database = TempDatabase(path.clone());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "memory_contract::process_death_tests::uncommitted_transaction_child",
+            "--nocapture",
+        ])
+        .env(UNCOMMITTED_ENV, &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "synthetic interrupted transaction subprocess failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = SqliteTestBackend::open(&database.0).unwrap();
+    let connection = backend.connection().unwrap();
+    let owner = SqliteTestBackend::owner_binding(OWNER);
+    let records: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM memory_records WHERE owner=?1",
+            params![owner.as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let receipts: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM memory_receipts WHERE owner=?1",
+            params![owner.as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(records, 0);
+    assert_eq!(receipts, 0);
+    assert_eq!(
+        SqliteTestBackend::generation(&connection, &owner).unwrap(),
+        1
+    );
 }
 
 #[test]

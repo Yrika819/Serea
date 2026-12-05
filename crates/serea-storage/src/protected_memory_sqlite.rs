@@ -222,7 +222,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     ) -> Result<MemoryCapacityReservation, MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         let owner = reservation.owner_binding();
         Self::ensure_owner(&tx, owner)?;
@@ -342,7 +342,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         }
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         Self::ensure_owner(&tx, &owner)?;
         let last_day: i64 = tx
@@ -417,7 +417,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     ) -> Result<(), MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         let owner = reservation.owner_binding();
         let created = Self::sql_u64(envelope.created_at_ms())?;
@@ -504,7 +504,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     ) -> Result<Option<StoredMemoryEnvelope>, MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         Self::ensure_owner(&tx, &owner)?;
         if Self::owner_generation(&tx, &owner)? != generation {
@@ -559,7 +559,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         }
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         Self::ensure_owner(&tx, &owner)?;
         if Self::owner_generation(&tx, &owner)? != generation {
@@ -617,7 +617,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     ) -> Result<u64, MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         if let Some(g)=tx.query_row("SELECT generation FROM memory_tombstones WHERE owner=?1 AND memory_id=?2 AND deleted_from_generation=?3",params![owner.as_slice(),id,Self::sql_u64(expected)?],|r|r.get::<_,i64>(0)).optional().map_err(|_|MemoryProtectionError::StorageFailure)?{tx.commit().map_err(|_|MemoryProtectionError::StorageFailure)?;return Ok(g as u64)}
         Self::ensure_owner(&tx, &owner)?;
@@ -661,7 +661,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     ) -> Result<u64, MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         Self::ensure_owner(&tx, &owner)?;
         if Self::owner_generation(&tx, &owner)? != expected {
@@ -713,7 +713,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
     fn expire_due(&mut self, cutoff: u64) -> Result<usize, MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         let cutoff = Self::sql_u64(cutoff)?;
         let last_cutoff: i64 = tx
@@ -781,6 +781,7 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -1083,6 +1084,60 @@ mod tests {
         storage
             .reserve_extraction(owner, 20_001, "next-day")
             .unwrap();
+    }
+
+    #[test]
+    fn concurrent_put_and_delete_cannot_resurrect_a_tombstoned_memory() {
+        let db = TestDb::new();
+        let owner = [9; 32];
+        let request = reservation(owner, "reserve-race", "memory-race", 1, 16);
+        let mut storage = SyntheticSqliteMemoryStorage::open(&db.0).unwrap();
+        let durable = storage.reserve_capacity(request).unwrap();
+        let put_storage = SyntheticSqliteMemoryStorage::open(&db.0).unwrap();
+        let delete_storage = SyntheticSqliteMemoryStorage::open(&db.0).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+
+        let put_barrier = Arc::clone(&barrier);
+        let put = std::thread::spawn(move || {
+            let mut storage = put_storage;
+            put_barrier.wait();
+            storage.put(
+                &durable,
+                envelope(
+                    crate::MemoryRetentionKind::Semantic,
+                    10,
+                    b"sealed race bytes",
+                ),
+            )
+        });
+        let delete_barrier = Arc::clone(&barrier);
+        let delete = std::thread::spawn(move || {
+            let mut storage = delete_storage;
+            delete_barrier.wait();
+            storage.tombstone(owner, "memory-race", 1)
+        });
+
+        barrier.wait();
+        let put_result = put.join().unwrap();
+        assert_eq!(delete.join().unwrap(), Ok(2));
+        assert!(matches!(
+            put_result,
+            Ok(()) | Err(MemoryProtectionError::StaleGeneration)
+        ));
+
+        let reopened = SyntheticSqliteMemoryStorage::open(&db.0).unwrap();
+        assert_eq!(reopened.get(owner, "memory-race", 2, 10).unwrap(), None);
+        let connection = reopened.connection().unwrap();
+        let (active, nonce, ciphertext): (i64, Vec<u8>, Vec<u8>) = connection
+            .query_row(
+                "SELECT active,nonce,ciphertext FROM memory_envelopes WHERE owner=?1 AND memory_id='memory-race'",
+                [owner.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap_or((0, Vec::new(), Vec::new()));
+        assert_eq!(active, 0);
+        assert!(nonce.is_empty());
+        assert!(ciphertext.is_empty());
     }
 
     #[test]

@@ -77,6 +77,31 @@ class MemoryRuntimeOutboxTest {
         assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
     }
 
+    @Test fun processorAcknowledgesRoomBackedCoreReceipt() = runBlocking {
+        val dao = open().historyDao()
+        val row = row().copy(nextAttemptAtMs = 50)
+        assertTrue(dao.enqueueMemoryRuntimeOperation(row))
+        var coreCalls = 0
+        val processor = MemoryRuntimeOutboxProcessor(
+            store = RoomMemoryRuntimeOutboxStore(dao),
+            ownerAuthenticator = MemoryRuntimeOwnerAuthenticator { claimed ->
+                MemoryRuntimeCapability.issue(claimed, expiresAtMs = 100, opaqueToken = "test-owner-grant")
+            },
+            core = MemoryRuntimeCorePort { claimed, _ ->
+                coreCalls++
+                MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
+            },
+            clock = MemoryRuntimeClock { 50 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.ACKNOWLEDGED,
+            processor.process(row.operationId, 50, "processor-lease", 100),
+        )
+        assertEquals(1, coreCalls)
+        assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
+    }
+
     @Test fun retriesReleaseOnlyTheCurrentLeaseAndReclaimAtTheDurableDeadline() = runBlocking {
         val dao = open().historyDao()
         val row = row()

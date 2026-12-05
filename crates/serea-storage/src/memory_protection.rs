@@ -301,6 +301,9 @@ pub trait MemoryKeyProvider {
     /// An opaque, non-loggable handle whose implementation must redact Debug.
     type KeyHandle;
 
+    /// Select the active key version for a new synthetic or platform-controlled write.
+    fn current_key_version(&self, owner_binding: &[u8; 32]) -> Result<u32, MemoryProtectionError>;
+
     /// Obtain an Owner-scoped key version for an explicit synthetic/test or
     /// platform-controlled purpose. Missing keys fail closed; no silent reset.
     fn key_for_owner(
@@ -464,6 +467,9 @@ pub trait ProtectedMemoryStorage {
         envelope: EncryptedMemoryEnvelope,
     ) -> Result<(), MemoryProtectionError>;
 
+    /// Return the current durable Owner generation, defaulting to the initial generation 1.
+    fn current_generation(&self, owner_binding: [u8; 32]) -> Result<u64, MemoryProtectionError>;
+
     /// Read an active envelope only if its owner generation matches and its
     /// immutable retention deadline is later than the explicit caller cutoff.
     /// Passing time explicitly keeps tests deterministic and prevents ambient
@@ -526,6 +532,12 @@ mod tests {
     struct TestKeyProvider;
     impl MemoryKeyProvider for TestKeyProvider {
         type KeyHandle = TestKey;
+        fn current_key_version(
+            &self,
+            _owner_binding: &[u8; 32],
+        ) -> Result<u32, MemoryProtectionError> {
+            Ok(1)
+        }
         fn key_for_owner(
             &self,
             owner_binding: &[u8; 32],

@@ -74,7 +74,7 @@ class MemoryManagementPanelTest {
             runCatching { compose.onNodeWithText("保存済みMemory: 1件").assertIsDisplayed() }.isSuccess
         }
         compose.onNodeWithTag("memory-forget-all").assertIsEnabled().performClick()
-        compose.onNodeWithText("すべてのMemoryを削除します。この操作は取り消せません。").assertIsDisplayed()
+        compose.onNodeWithText("Ownerの保存領域にあるMemoryをすべて削除します。この操作は取り消せません。").assertIsDisplayed()
         compose.onNodeWithTag("memory-forget-confirm").performClick()
         compose.waitUntil(10_000) {
             runCatching { compose.onNodeWithText("保存済みMemoryはありません。").assertIsDisplayed() }.isSuccess

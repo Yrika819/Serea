@@ -22,6 +22,8 @@ pub mod dev_memory;
 pub mod memory_contract;
 /// Model-agnostic, source-bound candidate extraction contract; no provider is activated.
 pub mod memory_extraction;
+/// Generic Memory API adapter over injected protected key, cipher, and storage ports.
+pub mod protected_memory_backend;
 
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");

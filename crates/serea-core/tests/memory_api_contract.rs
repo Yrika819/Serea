@@ -157,6 +157,7 @@ fn facade_rejects_wrong_capability_before_backend_mutation() {
         *preflight.lineage_identity().as_bytes(),
         1,
         1,
+        1,
     )
     .unwrap();
     assert_eq!(
@@ -171,7 +172,7 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
     let source = provenance(DataClass::Personal, MemorySourceOrigin::UserAuthored);
     let additional_source = MemorySourceMetadata::new(
         "owner-synthetic-1",
-        "conversation-2",
+        "conversation-1",
         "message-2",
         DataClass::Personal,
         MemorySourceOrigin::UserAuthored,
@@ -193,6 +194,7 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
         *preflight.lineage_identity().as_bytes(),
         3,
         1,
+        1,
     )
     .unwrap();
     let candidate = MemoryCandidate::new(
@@ -211,6 +213,7 @@ fn register_requires_receipt_for_the_same_owner_generation_and_lineage() {
         [9; 32],
         *preflight.lineage_identity().as_bytes(),
         3,
+        1,
         1,
     )
     .unwrap();

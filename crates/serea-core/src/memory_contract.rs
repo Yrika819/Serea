@@ -11,6 +11,7 @@ use std::fmt;
 
 const DOMAIN: &[u8] = b"serea.memory.operation.v1\0";
 const OWNER_DOMAIN: &[u8] = b"serea.memory.owner-binding.v1\0";
+const CONVERSATION_DOMAIN: &[u8] = b"serea.memory.conversation-binding.v1\0";
 const SOURCE_DOMAIN: &[u8] = b"serea.memory.source-reference.v1\0";
 const LINEAGE_DOMAIN: &[u8] = b"serea.memory.lineage.v1\0";
 const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -84,6 +85,10 @@ impl MemoryOwnerCapability {
     /// Authenticated opaque owner scope. Treat as sensitive correlatable metadata.
     pub fn owner_id(&self) -> &str {
         &self.owner_id
+    }
+
+    pub(crate) fn owner_binding(&self) -> [u8; 32] {
+        hash_owner(&self.owner_id)
     }
 
     /// The single operation purpose authorized by the host.
@@ -287,6 +292,8 @@ pub enum MemoryApiError {
 /// or production authorization by itself.
 pub trait MemoryBackend {
     /// Persist one candidate and its idempotent receipt under one transaction.
+    /// The receipt's owner generation is a separate durable storage fence from
+    /// its source generation and must be checked atomically before admission.
     fn register(
         &mut self,
         capability: &MemoryOwnerCapability,
@@ -308,6 +315,15 @@ pub trait MemoryBackend {
         capability: &MemoryOwnerCapability,
         request: &MemoryListRequest,
     ) -> Result<MemoryListResult, MemoryApiError>;
+
+    /// Return the authenticated Owner's current storage generation for a fresh list session.
+    /// Backends that cannot read durable generation state fail closed by default.
+    fn current_generation(
+        &self,
+        _capability: &MemoryOwnerCapability,
+    ) -> Result<u64, MemoryApiError> {
+        Err(MemoryApiError::Storage)
+    }
 
     /// Record deletion intent/tombstone before acknowledging the deletion request.
     fn delete(
@@ -428,6 +444,20 @@ impl<B: MemoryBackend> MemoryApi<B> {
         Ok(result)
     }
 
+    /// Read current Owner storage generation before constructing a list/search request.
+    /// This requires the same fresh Owner authentication as listing Memory.
+    pub fn current_generation(
+        &self,
+        capability: MemoryOwnerCapability,
+    ) -> Result<u64, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemoryList)?;
+        let generation = self.backend.current_generation(&capability)?;
+        if generation == 0 {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        Ok(generation)
+    }
+
     /// Delete one item; backend must durably fence stale extraction before success.
     pub fn delete(
         &mut self,
@@ -501,6 +531,14 @@ fn hash_owner(owner: &str) -> [u8; 32] {
     digest.finalize().into()
 }
 
+fn hash_conversation_binding(owner: &str, conversation: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(CONVERSATION_DOMAIN);
+    add_field(&mut digest, 1, owner.as_bytes());
+    add_field(&mut digest, 2, conversation.as_bytes());
+    digest.finalize().into()
+}
+
 fn hash_source_reference(owner: &str, conversation: &str, message: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(SOURCE_DOMAIN);
@@ -524,14 +562,15 @@ pub(crate) fn extracted_candidate_id(
         .iter()
         .map(|source| {
             (source.owner_binding == owner_binding).then_some((
+                source.conversation_binding,
                 source.source_reference,
                 source.classification,
                 source.origin,
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    references.sort_unstable_by_key(|(reference, _, _)| *reference);
-    if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    references.sort_unstable_by_key(|(conversation, reference, _, _)| (*conversation, *reference));
+    if references.windows(2).any(|pair| pair[0].1 == pair[1].1) {
         return None;
     }
     let lineage = hash_lineage(owner, generation, &references);
@@ -546,14 +585,15 @@ pub(crate) fn extracted_candidate_id(
 fn hash_lineage(
     owner: &str,
     generation: u64,
-    references: &[([u8; 32], DataClass, MemorySourceOrigin)],
+    references: &[([u8; 32], [u8; 32], DataClass, MemorySourceOrigin)],
 ) -> MemoryLineageIdentity {
     let mut digest = Sha256::new();
     digest.update(LINEAGE_DOMAIN);
     add_field(&mut digest, 1, owner.as_bytes());
     add_field(&mut digest, 2, &generation.to_be_bytes());
-    for (source_reference, classification, origin) in references {
-        add_field(&mut digest, 3, source_reference);
+    for (conversation_binding, source_reference, classification, origin) in references {
+        add_field(&mut digest, 3, conversation_binding);
+        add_field(&mut digest, 4, source_reference);
         let class_tag = match classification {
             DataClass::Public => 1,
             DataClass::Personal => 2,
@@ -567,8 +607,8 @@ fn hash_lineage(
             MemorySourceOrigin::GoogleOrigin => 3,
             MemorySourceOrigin::Unknown => 4,
         };
-        add_field(&mut digest, 4, &[class_tag]);
-        add_field(&mut digest, 5, &[origin_tag]);
+        add_field(&mut digest, 5, &[class_tag]);
+        add_field(&mut digest, 6, &[origin_tag]);
     }
     MemoryLineageIdentity(digest.finalize().into())
 }
@@ -679,6 +719,7 @@ pub struct MemoryOperationReceipt {
     identity_digest: [u8; 32],
     lineage_digest: [u8; 32],
     source_generation: u64,
+    owner_generation: u64,
     contract_version: u32,
 }
 
@@ -687,7 +728,7 @@ pub struct MemoryOperationReceipt {
 pub enum MemoryOperationReceiptError {
     /// Operation reference was not a bounded canonical identifier.
     InvalidOperationId,
-    /// Source generation or contract version was zero.
+    /// Source generation, owner generation, or contract version was zero.
     InvalidVersion,
     /// Identity or lineage digest was absent.
     EmptyDigest,
@@ -701,12 +742,13 @@ impl MemoryOperationReceipt {
         identity_digest: [u8; 32],
         lineage_digest: [u8; 32],
         source_generation: u64,
+        owner_generation: u64,
         contract_version: u32,
     ) -> Result<Self, MemoryOperationReceiptError> {
         if !valid_identifier(&operation_id) {
             return Err(MemoryOperationReceiptError::InvalidOperationId);
         }
-        if source_generation == 0 || contract_version == 0 {
+        if source_generation == 0 || owner_generation == 0 || contract_version == 0 {
             return Err(MemoryOperationReceiptError::InvalidVersion);
         }
         if identity_digest == [0; 32] || lineage_digest == [0; 32] {
@@ -717,6 +759,7 @@ impl MemoryOperationReceipt {
             identity_digest,
             lineage_digest,
             source_generation,
+            owner_generation,
             contract_version,
         })
     }
@@ -736,6 +779,11 @@ impl MemoryOperationReceipt {
     /// Source generation bound to the operation.
     pub fn source_generation(&self) -> u64 {
         self.source_generation
+    }
+    /// Durable Owner-storage generation captured by the host before this operation.
+    /// It is distinct from the source conversation generation.
+    pub fn owner_generation(&self) -> u64 {
+        self.owner_generation
     }
     /// Extraction contract version bound to the operation.
     pub fn contract_version(&self) -> u32 {
@@ -891,6 +939,7 @@ pub enum MemorySourceOrigin {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MemorySourceMetadata {
     owner_binding: [u8; 32],
+    conversation_binding: [u8; 32],
     source_reference: [u8; 32],
     classification: DataClass,
     origin: MemorySourceOrigin,
@@ -912,10 +961,53 @@ impl MemorySourceMetadata {
         }
         Ok(Self {
             owner_binding: hash_owner(owner),
+            conversation_binding: hash_conversation_binding(owner, conversation),
             source_reference: hash_source_reference(owner, conversation, message),
             classification,
             origin,
         })
+    }
+
+    pub(crate) fn from_persisted_hashes(
+        owner_binding: [u8; 32],
+        conversation_binding: [u8; 32],
+        source_reference: [u8; 32],
+        classification: DataClass,
+        origin: MemorySourceOrigin,
+    ) -> Result<Self, MemorySourceError> {
+        if owner_binding == [0; 32]
+            || conversation_binding == [0; 32]
+            || source_reference == [0; 32]
+        {
+            return Err(MemorySourceError::InvalidReference);
+        }
+        Ok(Self {
+            owner_binding,
+            conversation_binding,
+            source_reference,
+            classification,
+            origin,
+        })
+    }
+
+    pub(crate) fn owner_binding(&self) -> &[u8; 32] {
+        &self.owner_binding
+    }
+
+    pub(crate) fn conversation_binding(&self) -> &[u8; 32] {
+        &self.conversation_binding
+    }
+
+    pub(crate) fn source_reference(&self) -> &[u8; 32] {
+        &self.source_reference
+    }
+
+    pub(crate) fn classification(&self) -> DataClass {
+        self.classification
+    }
+
+    pub(crate) fn origin(&self) -> MemorySourceOrigin {
+        self.origin
     }
 }
 
@@ -926,6 +1018,7 @@ impl fmt::Debug for MemorySourceMetadata {
             .field("classification", &self.classification)
             .field("origin", &self.origin)
             .field("owner_binding", &"[REDACTED]")
+            .field("conversation_binding", &"[REDACTED]")
             .field("source_reference", &"[REDACTED]")
             .finish()
     }
@@ -1116,6 +1209,7 @@ pub fn preflight_memory_operation(
                 return Err(MemorySourceError::OwnerMismatch);
             }
             Ok((
+                source.conversation_binding,
                 source.source_reference,
                 source.classification,
                 source.origin,
@@ -1123,8 +1217,10 @@ pub fn preflight_memory_operation(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(MemoryPreflightError::Source)?;
-    references.sort_unstable_by_key(|(source_reference, _, _)| *source_reference);
-    if references.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    references.sort_unstable_by_key(|(conversation, source_reference, _, _)| {
+        (*conversation, *source_reference)
+    });
+    if references.windows(2).any(|pair| pair[0].1 == pair[1].1) {
         return Err(MemoryPreflightError::Source(
             MemorySourceError::DuplicateSource,
         ));

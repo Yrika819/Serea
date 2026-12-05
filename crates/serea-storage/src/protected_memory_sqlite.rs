@@ -216,6 +216,11 @@ impl SyntheticSqliteMemoryStorage {
 }
 
 impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
+    fn current_generation(&self, owner_binding: [u8; 32]) -> Result<u64, MemoryProtectionError> {
+        let connection = self.connection()?;
+        Self::owner_generation(&connection, &owner_binding)
+    }
+
     fn reserve_capacity(
         &mut self,
         reservation: MemoryCapacityReservation,

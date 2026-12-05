@@ -39,14 +39,15 @@ impl SqliteTestBackend {
                  );
                  CREATE TABLE IF NOT EXISTS memory_sources (
                    owner BLOB NOT NULL, id TEXT NOT NULL, ordinal INTEGER NOT NULL,
-                   owner_binding BLOB NOT NULL, source_reference BLOB NOT NULL,
-                   class INTEGER NOT NULL, origin INTEGER NOT NULL,
+                   owner_binding BLOB NOT NULL, conversation_binding BLOB NOT NULL,
+                   source_reference BLOB NOT NULL, class INTEGER NOT NULL, origin INTEGER NOT NULL,
                    PRIMARY KEY(owner,id,ordinal)
                  );
                  CREATE TABLE IF NOT EXISTS memory_receipts (
                    owner BLOB NOT NULL, operation_id TEXT NOT NULL,
                    identity BLOB NOT NULL, lineage BLOB NOT NULL,
-                   source_generation INTEGER NOT NULL, contract_version INTEGER NOT NULL,
+                   source_generation INTEGER NOT NULL, owner_generation INTEGER NOT NULL,
+                   contract_version INTEGER NOT NULL,
                    PRIMARY KEY(owner,operation_id)
                  );",
             )
@@ -160,25 +161,35 @@ impl SqliteTestBackend {
     ) -> Result<MemoryCandidate, MemoryApiError> {
         let mut statement = connection
             .prepare(
-                "SELECT owner_binding,source_reference,class,origin
+                "SELECT owner_binding,conversation_binding,source_reference,class,origin
                  FROM memory_sources WHERE owner=?1 AND id=?2 ORDER BY ordinal",
             )
             .map_err(|_| MemoryApiError::Storage)?;
         let rows = statement
             .query_map(params![owner.as_slice(), &id], |row| {
                 let owner_binding: Vec<u8> = row.get(0)?;
-                let source_reference: Vec<u8> = row.get(1)?;
-                let class: i64 = row.get(2)?;
-                let origin: i64 = row.get(3)?;
-                Ok((owner_binding, source_reference, class, origin))
+                let conversation_binding: Vec<u8> = row.get(1)?;
+                let source_reference: Vec<u8> = row.get(2)?;
+                let class: i64 = row.get(3)?;
+                let origin: i64 = row.get(4)?;
+                Ok((
+                    owner_binding,
+                    conversation_binding,
+                    source_reference,
+                    class,
+                    origin,
+                ))
             })
             .map_err(|_| MemoryApiError::Storage)?;
         let mut provenance = Vec::new();
         for row in rows {
-            let (owner_binding, source_reference, class, origin) =
+            let (owner_binding, conversation_binding, source_reference, class, origin) =
                 row.map_err(|_| MemoryApiError::Storage)?;
             provenance.push(MemorySourceMetadata {
                 owner_binding: owner_binding
+                    .try_into()
+                    .map_err(|_| MemoryApiError::Storage)?,
+                conversation_binding: conversation_binding
                     .try_into()
                     .map_err(|_| MemoryApiError::Storage)?,
                 source_reference: source_reference
@@ -203,7 +214,7 @@ impl MemoryBackend for SqliteTestBackend {
         &mut self,
         capability: &MemoryOwnerCapability,
         candidate: MemoryCandidate,
-        preflight: &MemoryOperationPreflight,
+        _preflight: &MemoryOperationPreflight,
         receipt: MemoryOperationReceipt,
     ) -> Result<MemoryOperationReceipt, MemoryApiError> {
         let owner = Self::owner_binding(capability.owner_id());
@@ -212,12 +223,12 @@ impl MemoryBackend for SqliteTestBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| MemoryApiError::Storage)?;
         Self::ensure_owner(&transaction, &owner)?;
-        if Self::generation(&transaction, &owner)? != preflight.source_generation() {
+        if Self::generation(&transaction, &owner)? != receipt.owner_generation() {
             return Err(MemoryApiError::StaleGeneration);
         }
-        if let Some((identity, lineage, generation, version)) = transaction
+        if let Some((identity, lineage, source_generation, owner_generation, version)) = transaction
             .query_row(
-                "SELECT identity,lineage,source_generation,contract_version
+                "SELECT identity,lineage,source_generation,owner_generation,contract_version
                  FROM memory_receipts WHERE owner=?1 AND operation_id=?2",
                 params![owner.as_slice(), receipt.operation_id()],
                 |row| {
@@ -226,6 +237,7 @@ impl MemoryBackend for SqliteTestBackend {
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
@@ -234,7 +246,8 @@ impl MemoryBackend for SqliteTestBackend {
         {
             let matches = identity == receipt.identity_digest()
                 && lineage == receipt.lineage_digest()
-                && generation as u64 == receipt.source_generation()
+                && source_generation as u64 == receipt.source_generation()
+                && owner_generation as u64 == receipt.owner_generation()
                 && version as u32 == receipt.contract_version();
             if matches {
                 transaction.commit().map_err(|_| MemoryApiError::Storage)?;
@@ -258,13 +271,14 @@ impl MemoryBackend for SqliteTestBackend {
         for (ordinal, source) in candidate.provenance.iter().enumerate() {
             transaction
                 .execute(
-                    "INSERT INTO memory_sources(owner,id,ordinal,owner_binding,source_reference,class,origin)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO memory_sources(owner,id,ordinal,owner_binding,conversation_binding,source_reference,class,origin)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![
                         owner.as_slice(),
                         candidate.memory_id,
                         ordinal as i64,
                         source.owner_binding.as_slice(),
+                        source.conversation_binding.as_slice(),
                         source.source_reference.as_slice(),
                         Self::class_code(source.classification),
                         Self::origin_code(source.origin),
@@ -274,14 +288,15 @@ impl MemoryBackend for SqliteTestBackend {
         }
         transaction
             .execute(
-                "INSERT INTO memory_receipts(owner,operation_id,identity,lineage,source_generation,contract_version)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO memory_receipts(owner,operation_id,identity,lineage,source_generation,owner_generation,contract_version)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     owner.as_slice(),
                     receipt.operation_id(),
                     receipt.identity_digest().as_slice(),
                     receipt.lineage_digest().as_slice(),
                     receipt.source_generation() as i64,
+                    receipt.owner_generation() as i64,
                     receipt.contract_version() as i64,
                 ],
             )
@@ -387,6 +402,15 @@ impl MemoryBackend for SqliteTestBackend {
             None
         };
         MemoryListResult::new(candidates, next_cursor, request.generation())
+    }
+
+    fn current_generation(
+        &self,
+        capability: &MemoryOwnerCapability,
+    ) -> Result<u64, MemoryApiError> {
+        let owner = Self::owner_binding(capability.owner_id());
+        let connection = self.connection()?;
+        Self::generation(&connection, &owner)
     }
 
     fn delete(
@@ -550,6 +574,7 @@ fn prepare(
         *preflight.lineage_identity().as_bytes(),
         1,
         1,
+        1,
     )
     .unwrap();
     (candidate, preflight, receipt)
@@ -677,7 +702,7 @@ fn uncommitted_transaction_child() {
         .unwrap();
     transaction
         .execute(
-            "INSERT INTO memory_receipts(owner,operation_id,identity,lineage,source_generation,contract_version) VALUES(?1,'operation-uncommitted',zeroblob(32),zeroblob(32),1,1)",
+            "INSERT INTO memory_receipts(owner,operation_id,identity,lineage,source_generation,owner_generation,contract_version) VALUES(?1,'operation-uncommitted',zeroblob(32),zeroblob(32),1,1,1)",
             params![owner.as_slice()],
         )
         .unwrap();

@@ -333,6 +333,15 @@ interface HistoryDao {
         retryMemoryRuntimeOperationRow(operationId, leaseToken, nextAttemptAtMs) == 1
 
     @Query("""
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+    """)
+    suspend fun revokeMemoryRuntimeOperationRow(operationId: String, leaseToken: String): Int
+
+    suspend fun revokeMemoryRuntimeOperation(operationId: String, leaseToken: String): Boolean =
+        revokeMemoryRuntimeOperationRow(operationId, leaseToken) == 1
+
+    @Query("""
         UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL
         WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
           AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest

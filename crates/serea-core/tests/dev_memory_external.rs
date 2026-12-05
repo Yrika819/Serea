@@ -55,6 +55,23 @@ fn retry_transient_store_busy<T>(
     unreachable!("the last attempt always returns")
 }
 
+/// The development Forget API currently collapses lock contention and durable
+/// I/O faults to `LedgerError::Io`. Retrying the same idempotent operation is
+/// bounded and still surfaces persistent failures; logical refusals are immediate.
+fn retry_transient_ledger_io<T>(
+    mut action: impl FnMut() -> Result<T, serea_storage::p7_gate_c::LedgerError>,
+) -> Result<T, serea_storage::p7_gate_c::LedgerError> {
+    for attempt in 0..=50 {
+        match action() {
+            Err(serea_storage::p7_gate_c::LedgerError::Io) if attempt < 50 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the last attempt always returns")
+}
+
 #[test]
 fn transient_lock_retry_is_bounded_and_never_retries_queue_full() {
     let mut calls = 0;
@@ -96,6 +113,28 @@ fn transient_lock_retry_is_bounded_and_never_retries_queue_full() {
     });
     assert_eq!(fenced.unwrap_err(), StoreError::LeaseFenced);
     assert_eq!(fenced_calls, 1);
+    let mut ledger_calls = 0;
+    let ledger_retry = retry_transient_ledger_io(|| {
+        ledger_calls += 1;
+        if ledger_calls < 3 {
+            Err(serea_storage::p7_gate_c::LedgerError::Io)
+        } else {
+            Ok(11)
+        }
+    });
+    assert_eq!(ledger_retry.unwrap(), 11);
+    assert_eq!(ledger_calls, 3);
+    let mut ledger_refusal_calls = 0;
+    let ledger_refusal: Result<(), serea_storage::p7_gate_c::LedgerError> =
+        retry_transient_ledger_io(|| {
+            ledger_refusal_calls += 1;
+            Err(serea_storage::p7_gate_c::LedgerError::Invalid)
+        });
+    assert_eq!(
+        ledger_refusal.unwrap_err(),
+        serea_storage::p7_gate_c::LedgerError::Invalid
+    );
+    assert_eq!(ledger_refusal_calls, 1);
     let mut lock_calls = 0;
     let result: std::io::Result<()> = retry_transient_queue_lock(|| {
         lock_calls += 1;
@@ -660,8 +699,7 @@ fn queued_synthetic_completion_recovers_idempotently_and_respects_forget() {
     assert_eq!(found.entries.len(), 1);
     let memory_id = found.entries[0].record.memory_id.clone();
     assert_eq!(
-        recovered
-            .forget("synthetic-queued-forget-1", &memory_id)
+        retry_transient_ledger_io(|| { recovered.forget("synthetic-queued-forget-1", &memory_id) })
             .unwrap(),
         P7DevForgetStatus::Completed
     );

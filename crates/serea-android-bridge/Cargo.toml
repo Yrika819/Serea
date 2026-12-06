@@ -12,19 +12,13 @@ crate-type = ["lib", "cdylib"]
 [features]
 default = []
 s1b-diagnostic = []
-chat-memory-synthetic-integration-dev = [
-    "serea-core/p7-memory-integration-dev",
-    "serea-storage/p7-gate-c",
-    "dep:sha2",
-]
+chat-memory-synthetic-integration-dev = ["serea-core/chat-memory-synthetic-integration-dev"]
 
 [dependencies]
 serea-core.workspace = true
 serea-event-bus.workspace = true
 serea-protocol.workspace = true
-serea-storage.workspace = true
 getrandom.workspace = true
-sha2 = { workspace = true, optional = true }
 uniffi = { version = "=0.32.2", default-features = false }
 
 [dev-dependencies]

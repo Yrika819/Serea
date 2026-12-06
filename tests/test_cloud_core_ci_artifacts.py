@@ -49,8 +49,11 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         bridge = (root / "crates/serea-android-bridge/src/lib.rs").read_text()
         ordinary = "\n".join(path.read_text() for path in (root / "android/app/src/main").rglob("*.kt"))
         method = "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"
+        formal_memory_method = "app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement"
         self.assertIn(method, workflow)
         self.assertIn(method, script)
+        self.assertIn(formal_memory_method, workflow)
+        self.assertIn(formal_memory_method, script)
         self.assertIn('#[cfg(feature = "chat-memory-synthetic-integration-dev")]', bridge)
         self.assertNotIn("syntheticMemoryQueueCompletedChat", ordinary)
         self.assertIn("SEREA_CLOUD_CORE_METHOD", workflow)

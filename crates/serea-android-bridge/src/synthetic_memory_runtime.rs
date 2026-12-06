@@ -25,6 +25,40 @@ const SUMMARY: &str = "Synthetic runtime memory: S1-02 synthetic runtime check";
 const CONTRACT_VERSION: u32 = 1;
 const MAX_PAGE_SIZE: u16 = 32;
 
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryRuntimeApplyRequest {
+    pub conversation_id: String,
+    pub user_message_id: String,
+    pub assistant_message_id: String,
+    pub source_generation: u64,
+    pub expected_owner_generation: u64,
+    pub contract_version: u32,
+    pub classification: MemoryRuntimeSourceClassification,
+    pub expected_owner_binding: String,
+    pub expected_identity_digest: String,
+    pub expected_lineage_digest: String,
+    pub user_text: String,
+}
+
+impl std::fmt::Debug for SyntheticMemoryRuntimeApplyRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SyntheticMemoryRuntimeApplyRequest")
+            .field("conversation_id", &"REDACTED")
+            .field("user_message_id", &"REDACTED")
+            .field("assistant_message_id", &"REDACTED")
+            .field("source_generation", &self.source_generation)
+            .field("expected_owner_generation", &self.expected_owner_generation)
+            .field("contract_version", &self.contract_version)
+            .field("classification", &self.classification)
+            .field("expected_owner_binding", &"REDACTED")
+            .field("expected_identity_digest", &"REDACTED")
+            .field("expected_lineage_digest", &"REDACTED")
+            .field("user_text", &"REDACTED")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SyntheticMemoryRuntimeError {
     Unauthorized,
@@ -199,39 +233,38 @@ fn runtime_identity(
 fn register_at(
     path: &Path,
     now_ms: u64,
-    conversation: &str,
-    user_message: &str,
-    assistant_message: &str,
-    source_generation: u64,
-    expected_owner_generation: u64,
-    contract_version: u32,
-    classification: MemoryRuntimeSourceClassification,
-    user_text: &str,
+    request: &SyntheticMemoryRuntimeApplyRequest,
     authorization_token: &str,
 ) -> Result<SyntheticMemoryRuntimeReceipt, SyntheticMemoryRuntimeError> {
     if authorization_token != "synthetic-memory-register-v1" {
         return Err(SyntheticMemoryRuntimeError::Unauthorized);
     }
-    if user_text != SOURCE_TEXT
-        || source_generation == 0
-        || expected_owner_generation == 0
-        || contract_version != CONTRACT_VERSION
+    if request.user_text != SOURCE_TEXT
+        || request.source_generation == 0
+        || request.expected_owner_generation == 0
+        || request.contract_version != CONTRACT_VERSION
     {
         return Err(SyntheticMemoryRuntimeError::InvalidInput);
     }
     let (identity, preflight) = runtime_identity(
-        conversation,
-        user_message,
-        assistant_message,
-        source_generation,
-        contract_version,
-        classification,
+        &request.conversation_id,
+        &request.user_message_id,
+        &request.assistant_message_id,
+        request.source_generation,
+        request.contract_version,
+        request.classification,
     )?;
+    if identity.owner_binding != request.expected_owner_binding
+        || identity.identity_digest != request.expected_identity_digest
+        || identity.lineage_digest != request.expected_lineage_digest
+    {
+        return Err(SyntheticMemoryRuntimeError::InvalidInput);
+    }
     let source = MemorySourceMetadata::new(
         OWNER,
-        conversation,
-        user_message,
-        match classification {
+        &request.conversation_id,
+        &request.user_message_id,
+        match request.classification {
             MemoryRuntimeSourceClassification::Public => DataClass::Public,
             MemoryRuntimeSourceClassification::Personal => DataClass::Personal,
         },
@@ -249,16 +282,16 @@ fn register_at(
     let owner_generation = api
         .current_generation(authorize(MemoryAuthorizationPurpose::MemoryList)?)
         .map_err(map_api_error)?;
-    if owner_generation != expected_owner_generation {
+    if owner_generation != request.expected_owner_generation {
         return Err(SyntheticMemoryRuntimeError::StaleGeneration);
     }
     let receipt = MemoryOperationReceipt::new(
         identity.operation_id.clone(),
         digest_bytes(&identity.identity_digest)?,
         digest_bytes(&identity.lineage_digest)?,
-        source_generation,
+        request.source_generation,
         owner_generation,
-        contract_version,
+        request.contract_version,
     )
     .map_err(|_| SyntheticMemoryRuntimeError::InvalidInput)?;
     let committed = api
@@ -492,7 +525,11 @@ fn digest_bytes(value: &str) -> Result<[u8; 32], SyntheticMemoryRuntimeError> {
         return Err(SyntheticMemoryRuntimeError::InvalidInput);
     }
     let mut output = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(SyntheticMemoryRuntimeError::InvalidInput);
+    }
+    for (index, pair) in pairs.iter().enumerate() {
         let text =
             std::str::from_utf8(pair).map_err(|_| SyntheticMemoryRuntimeError::InvalidInput)?;
         output[index] =
@@ -554,44 +591,13 @@ fn map_bridge_error(error: SyntheticMemoryRuntimeError) -> BridgeError {
 pub fn synthetic_memory_runtime_apply(
     handle: u64,
     authorization_token: String,
-    conversation_id: String,
-    user_message_id: String,
-    assistant_message_id: String,
-    source_generation: u64,
-    expected_owner_generation: u64,
-    contract_version: u32,
-    classification: MemoryRuntimeSourceClassification,
-    expected_owner_binding: String,
-    expected_identity_digest: String,
-    expected_lineage_digest: String,
-    user_text: String,
+    request: SyntheticMemoryRuntimeApplyRequest,
     now_ms: u64,
 ) -> Result<SyntheticMemoryRuntimeReceipt, BridgeError> {
-    let identity = crate::synthetic_memory_runtime_identity(
-        conversation_id.clone(),
-        user_message_id.clone(),
-        assistant_message_id.clone(),
-        source_generation,
-        contract_version,
-        classification,
-    )?;
-    if identity.owner_binding != expected_owner_binding
-        || identity.identity_digest != expected_identity_digest
-        || identity.lineage_digest != expected_lineage_digest
-    {
-        return Err(BridgeError::InvalidSyntheticInput);
-    }
     register_at(
         &runtime_path_for_handle(handle)?,
         now_ms,
-        &conversation_id,
-        &user_message_id,
-        &assistant_message_id,
-        source_generation,
-        expected_owner_generation,
-        contract_version,
-        classification,
-        &user_text,
+        &request,
         &authorization_token,
     )
     .map_err(map_bridge_error)
@@ -722,25 +728,28 @@ mod tests {
         .unwrap()
     }
 
+    fn apply_request(user_text: &str) -> SyntheticMemoryRuntimeApplyRequest {
+        let identity = identity();
+        SyntheticMemoryRuntimeApplyRequest {
+            conversation_id: "synthetic-chat-runtime-a".into(),
+            user_message_id: "user-runtime-a".into(),
+            assistant_message_id: "assistant-runtime-a".into(),
+            source_generation: 1,
+            expected_owner_generation: 1,
+            contract_version: 1,
+            classification: MemoryRuntimeSourceClassification::Public,
+            expected_owner_binding: identity.owner_binding,
+            expected_identity_digest: identity.identity_digest,
+            expected_lineage_digest: identity.lineage_digest,
+            user_text: user_text.to_owned(),
+        }
+    }
+
     #[test]
     fn formal_runtime_registration_is_encrypted_idempotent_and_generation_fenced() {
         let db = TempDb::new();
         let identity = identity();
-        let register = |token: &str| {
-            register_at(
-                &db.0,
-                1_000,
-                "synthetic-chat-runtime-a",
-                "user-runtime-a",
-                "assistant-runtime-a",
-                1,
-                1,
-                1,
-                MemoryRuntimeSourceClassification::Public,
-                USER_TEXT,
-                token,
-            )
-        };
+        let register = |token: &str| register_at(&db.0, 1_000, &apply_request(USER_TEXT), token);
         let receipt = register("synthetic-memory-register-v1").unwrap();
         let replay = register("synthetic-memory-register-v1").unwrap();
         assert_eq!(receipt, replay);
@@ -851,21 +860,8 @@ mod tests {
     #[test]
     fn formal_runtime_requires_exact_synthetic_input_and_purpose_capability() {
         let db = TempDb::new();
-        let register = |text: &str, token: &str| {
-            register_at(
-                &db.0,
-                1_000,
-                "synthetic-chat-runtime-a",
-                "user-runtime-a",
-                "assistant-runtime-a",
-                1,
-                1,
-                1,
-                MemoryRuntimeSourceClassification::Public,
-                text,
-                token,
-            )
-        };
+        let register =
+            |text: &str, token: &str| register_at(&db.0, 1_000, &apply_request(text), token);
         assert_eq!(
             register(
                 "a real personal phrase must not be stored",

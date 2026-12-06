@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import uniffi.serea_android_bridge.BridgeException
 import uniffi.serea_android_bridge.MemoryRuntimeOperationIdentity
 import uniffi.serea_android_bridge.MemoryRuntimeSourceClassification
+import uniffi.serea_android_bridge.SyntheticMemoryRuntimeApplyRequest
 import uniffi.serea_android_bridge.SyntheticMemoryRuntimePage
 import uniffi.serea_android_bridge.SyntheticMemoryRuntimeRecord
 import uniffi.serea_android_bridge.SyntheticMemoryRuntimeSearch
@@ -145,17 +146,19 @@ internal class SyntheticFormalMemoryRuntimeCorePort(
             val receipt = syntheticMemoryRuntimeApply(
                 coreHandle(),
                 token,
-                row.conversationId,
-                row.userMessageId,
-                row.assistantMessageId,
-                row.sourceGeneration.toULong(),
-                row.coreOwnerGeneration.toULong(),
-                row.contractVersion.toUInt(),
-                MemoryRuntimeSourceClassification.PUBLIC,
-                row.ownerBinding,
-                row.identityDigest,
-                row.lineageDigest,
-                source.text,
+                SyntheticMemoryRuntimeApplyRequest(
+                    conversationId = row.conversationId,
+                    userMessageId = row.userMessageId,
+                    assistantMessageId = row.assistantMessageId,
+                    sourceGeneration = row.sourceGeneration.toULong(),
+                    expectedOwnerGeneration = row.coreOwnerGeneration.toULong(),
+                    contractVersion = row.contractVersion.toUInt(),
+                    classification = MemoryRuntimeSourceClassification.PUBLIC,
+                    expectedOwnerBinding = row.ownerBinding,
+                    expectedIdentityDigest = row.identityDigest,
+                    expectedLineageDigest = row.lineageDigest,
+                    userText = source.text,
+                ),
                 nowMs.toULong(),
             )
             if (receipt.operationId == row.operationId &&

@@ -422,6 +422,103 @@ impl std::fmt::Debug for MemoryCapacityReservation {
     }
 }
 
+/// Durable conversation-source deletion barrier. The conversation binding and operation ID are
+/// correlatable and are deliberately redacted from Debug output.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemorySourceTombstone {
+    owner_binding: [u8; 32],
+    conversation_binding: [u8; 32],
+    source_generation: u64,
+    tombstone_generation: u64,
+    operation_id: String,
+    state: MemorySourceTombstoneState,
+    result_owner_generation: Option<u64>,
+}
+
+/// Persistent state of a source-scoped tombstone operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemorySourceTombstoneState {
+    /// Durable barrier installed; cleanup may need to be resumed after process death.
+    Pending,
+    /// All existing matching memory rows have been tombstoned.
+    Complete,
+}
+
+impl MemorySourceTombstone {
+    /// Validate the content-free deletion identity loaded from protected storage.
+    pub fn new(
+        owner_binding: [u8; 32],
+        conversation_binding: [u8; 32],
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: String,
+        state: MemorySourceTombstoneState,
+        result_owner_generation: Option<u64>,
+    ) -> Result<Self, MemoryProtectionError> {
+        let valid_id = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        };
+        if owner_binding.iter().all(|byte| *byte == 0)
+            || conversation_binding.iter().all(|byte| *byte == 0)
+            || tombstone_generation <= source_generation
+            || !valid_id(&operation_id)
+            || (state == MemorySourceTombstoneState::Pending && result_owner_generation.is_some())
+            || (state == MemorySourceTombstoneState::Complete
+                && result_owner_generation.is_none_or(|generation| generation == 0))
+        {
+            return Err(MemoryProtectionError::InvalidRequest);
+        }
+        Ok(Self {
+            owner_binding,
+            conversation_binding,
+            source_generation,
+            tombstone_generation,
+            operation_id,
+            state,
+            result_owner_generation,
+        })
+    }
+
+    /// Authenticated Owner storage scope.
+    pub fn owner_binding(&self) -> &[u8; 32] {
+        &self.owner_binding
+    }
+    /// Opaque conversation binding, never a plain conversation ID.
+    pub fn conversation_binding(&self) -> &[u8; 32] {
+        &self.conversation_binding
+    }
+    /// Room generation whose source rows are fenced by this deletion.
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
+    /// Room generation advanced by the deletion intent.
+    pub fn tombstone_generation(&self) -> u64 {
+        self.tombstone_generation
+    }
+    /// Content-free idempotency key for cross-store reconciliation.
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+    /// Current durable reconciliation state.
+    pub fn state(&self) -> MemorySourceTombstoneState {
+        self.state
+    }
+    /// Owner storage generation returned by a completed deletion, if any.
+    pub fn result_owner_generation(&self) -> Option<u64> {
+        self.result_owner_generation
+    }
+}
+
+impl std::fmt::Debug for MemorySourceTombstone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MemorySourceTombstone([IDENTITY REDACTED])")
+    }
+}
+
 /// Durability boundary for encrypted blobs and tombstone/generation metadata.
 /// Implementations must never persist candidate plaintext or key material.
 pub trait ProtectedMemoryStorage {
@@ -466,6 +563,52 @@ pub trait ProtectedMemoryStorage {
         reservation: &MemoryCapacityReservation,
         envelope: EncryptedMemoryEnvelope,
     ) -> Result<(), MemoryProtectionError>;
+
+    /// Atomically admit an envelope only if none of its opaque source bindings has a durable
+    /// deletion barrier. Implementations without this capability fail closed.
+    fn put_with_source_fences(
+        &mut self,
+        reservation: &MemoryCapacityReservation,
+        envelope: EncryptedMemoryEnvelope,
+        source_bindings: &[[u8; 32]],
+    ) -> Result<(), MemoryProtectionError> {
+        if source_bindings.is_empty() {
+            self.put(reservation, envelope)
+        } else {
+            Err(MemoryProtectionError::StaleGeneration)
+        }
+    }
+
+    /// Install or replay the exact content-free Room source-deletion intent.
+    fn begin_source_tombstone(
+        &mut self,
+        _owner_binding: [u8; 32],
+        _conversation_binding: [u8; 32],
+        _source_generation: u64,
+        _tombstone_generation: u64,
+        _operation_id: &str,
+    ) -> Result<MemorySourceTombstone, MemoryProtectionError> {
+        Err(MemoryProtectionError::StorageFailure)
+    }
+
+    /// Read durable source-deletion barriers for one authenticated Owner.
+    fn source_tombstones(
+        &self,
+        _owner_binding: [u8; 32],
+    ) -> Result<Vec<MemorySourceTombstone>, MemoryProtectionError> {
+        Err(MemoryProtectionError::StorageFailure)
+    }
+
+    /// Finish the exact pending source-deletion operation after all matching records are fenced.
+    fn complete_source_tombstone(
+        &mut self,
+        _owner_binding: [u8; 32],
+        _conversation_binding: [u8; 32],
+        _operation_id: &str,
+        _result_owner_generation: u64,
+    ) -> Result<MemorySourceTombstone, MemoryProtectionError> {
+        Err(MemoryProtectionError::StorageFailure)
+    }
 
     /// Return the current durable Owner generation, defaulting to the initial generation 1.
     fn current_generation(&self, owner_binding: [u8; 32]) -> Result<u64, MemoryProtectionError>;

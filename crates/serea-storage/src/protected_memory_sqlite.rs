@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     EncryptedMemoryEnvelope, MemoryCapacityReservation, MemoryProtectionError,
-    MemoryResourcePolicy, ProtectedMemoryStorage, StoredMemoryEnvelope, StoredMemoryRecord,
+    MemoryResourcePolicy, MemorySourceTombstone, MemorySourceTombstoneState,
+    ProtectedMemoryStorage, StoredMemoryEnvelope, StoredMemoryRecord,
 };
 
 /// File-backed, synthetic-only protected Memory contract adapter.
@@ -68,6 +69,19 @@ impl SyntheticSqliteMemoryStorage {
                    owner BLOB NOT NULL, memory_id TEXT NOT NULL,
                    deleted_from_generation INTEGER NOT NULL, generation INTEGER NOT NULL,
                    PRIMARY KEY(owner,memory_id,deleted_from_generation)
+                 );
+                 CREATE TABLE IF NOT EXISTS memory_source_tombstones (
+                   owner BLOB NOT NULL CHECK(length(owner)=32),
+                   conversation_binding BLOB NOT NULL CHECK(length(conversation_binding)=32),
+                   source_generation INTEGER NOT NULL CHECK(source_generation>=0),
+                   tombstone_generation INTEGER NOT NULL CHECK(tombstone_generation>source_generation),
+                   operation_id TEXT NOT NULL,
+                   state INTEGER NOT NULL CHECK(state IN (0,1)),
+                   result_owner_generation INTEGER,
+                   PRIMARY KEY(owner,conversation_binding),
+                   UNIQUE(owner,operation_id),
+                   CHECK((state=0 AND result_owner_generation IS NULL) OR
+                         (state=1 AND result_owner_generation>0))
                  );
                  CREATE TABLE IF NOT EXISTS memory_extraction_quota (
                    owner BLOB NOT NULL, utc_day INTEGER NOT NULL, starts INTEGER NOT NULL,
@@ -420,6 +434,15 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         reservation: &MemoryCapacityReservation,
         envelope: EncryptedMemoryEnvelope,
     ) -> Result<(), MemoryProtectionError> {
+        self.put_with_source_fences(reservation, envelope, &[])
+    }
+
+    fn put_with_source_fences(
+        &mut self,
+        reservation: &MemoryCapacityReservation,
+        envelope: EncryptedMemoryEnvelope,
+        source_bindings: &[[u8; 32]],
+    ) -> Result<(), MemoryProtectionError> {
         let mut c = self.connection()?;
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -443,6 +466,18 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         .map_err(|_| MemoryProtectionError::StorageFailure)?;
         if Self::owner_generation(&tx, owner)? != reservation.generation() {
             return Err(MemoryProtectionError::StaleGeneration);
+        }
+        for source_binding in source_bindings {
+            let tombstoned: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_source_tombstones WHERE owner=?1 AND conversation_binding=?2)",
+                    params![owner.as_slice(), source_binding.as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(|_| MemoryProtectionError::StorageFailure)?;
+            if tombstoned != 0 {
+                return Err(MemoryProtectionError::StaleGeneration);
+            }
         }
         let committed: Option<(String, i64, i64, i64, Vec<u8>)> = tx
             .query_row(
@@ -498,6 +533,174 @@ impl ProtectedMemoryStorage for SyntheticSqliteMemoryStorage {
         tx.commit()
             .map_err(|_| MemoryProtectionError::StorageFailure)?;
         Ok(())
+    }
+
+    fn begin_source_tombstone(
+        &mut self,
+        owner_binding: [u8; 32],
+        conversation_binding: [u8; 32],
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: &str,
+    ) -> Result<MemorySourceTombstone, MemoryProtectionError> {
+        MemorySourceTombstone::new(
+            owner_binding,
+            conversation_binding,
+            source_generation,
+            tombstone_generation,
+            operation_id.to_owned(),
+            MemorySourceTombstoneState::Pending,
+            None,
+        )?;
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO memory_source_tombstones(owner,conversation_binding,source_generation,tombstone_generation,operation_id,state,result_owner_generation) VALUES(?1,?2,?3,?4,?5,0,NULL)",
+            params![
+                owner_binding.as_slice(), conversation_binding.as_slice(),
+                Self::sql_u64(source_generation)?, Self::sql_u64(tombstone_generation)?, operation_id,
+            ],
+        )
+        .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        let stored: (i64, i64, String, i64, Option<i64>) = tx
+            .query_row(
+                "SELECT source_generation,tombstone_generation,operation_id,state,result_owner_generation FROM memory_source_tombstones WHERE owner=?1 AND conversation_binding=?2",
+                params![owner_binding.as_slice(), conversation_binding.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        if stored.0 < 0
+            || stored.1 < 0
+            || stored.0 as u64 != source_generation
+            || stored.1 as u64 != tombstone_generation
+            || stored.2 != operation_id
+        {
+            return Err(MemoryProtectionError::StaleGeneration);
+        }
+        let state = match stored.3 {
+            0 => MemorySourceTombstoneState::Pending,
+            1 => MemorySourceTombstoneState::Complete,
+            _ => return Err(MemoryProtectionError::StorageFailure),
+        };
+        let result_generation = stored
+            .4
+            .map(|value| u64::try_from(value).map_err(|_| MemoryProtectionError::StorageFailure))
+            .transpose()?;
+        let result = MemorySourceTombstone::new(
+            owner_binding,
+            conversation_binding,
+            source_generation,
+            tombstone_generation,
+            operation_id.to_owned(),
+            state,
+            result_generation,
+        )?;
+        tx.commit()
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        Ok(result)
+    }
+
+    fn source_tombstones(
+        &self,
+        owner_binding: [u8; 32],
+    ) -> Result<Vec<MemorySourceTombstone>, MemoryProtectionError> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT conversation_binding,source_generation,tombstone_generation,operation_id,state,result_owner_generation FROM memory_source_tombstones WHERE owner=?1 ORDER BY conversation_binding")
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        let rows = statement
+            .query_map([owner_binding.as_slice()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        let mut tombstones = Vec::new();
+        for row in rows {
+            let (binding, source, tombstone, operation_id, state, result) =
+                row.map_err(|_| MemoryProtectionError::StorageFailure)?;
+            let binding: [u8; 32] = binding
+                .try_into()
+                .map_err(|_| MemoryProtectionError::StorageFailure)?;
+            let source_generation =
+                u64::try_from(source).map_err(|_| MemoryProtectionError::StorageFailure)?;
+            let tombstone_generation =
+                u64::try_from(tombstone).map_err(|_| MemoryProtectionError::StorageFailure)?;
+            let state = match state {
+                0 => MemorySourceTombstoneState::Pending,
+                1 => MemorySourceTombstoneState::Complete,
+                _ => return Err(MemoryProtectionError::StorageFailure),
+            };
+            let result_generation = result
+                .map(|value| {
+                    u64::try_from(value).map_err(|_| MemoryProtectionError::StorageFailure)
+                })
+                .transpose()?;
+            tombstones.push(MemorySourceTombstone::new(
+                owner_binding,
+                binding,
+                source_generation,
+                tombstone_generation,
+                operation_id,
+                state,
+                result_generation,
+            )?);
+        }
+        Ok(tombstones)
+    }
+
+    fn complete_source_tombstone(
+        &mut self,
+        owner_binding: [u8; 32],
+        conversation_binding: [u8; 32],
+        operation_id: &str,
+        result_owner_generation: u64,
+    ) -> Result<MemorySourceTombstone, MemoryProtectionError> {
+        if result_owner_generation == 0 {
+            return Err(MemoryProtectionError::InvalidRequest);
+        }
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        tx.execute(
+                "UPDATE memory_source_tombstones SET state=1,result_owner_generation=?4 WHERE owner=?1 AND conversation_binding=?2 AND operation_id=?3 AND state=0",
+                params![owner_binding.as_slice(), conversation_binding.as_slice(), operation_id, Self::sql_u64(result_owner_generation)?],
+            )
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        let stored: (i64, i64, i64, Option<i64>) = tx
+            .query_row(
+                "SELECT source_generation,tombstone_generation,state,result_owner_generation FROM memory_source_tombstones WHERE owner=?1 AND conversation_binding=?2 AND operation_id=?3",
+                params![owner_binding.as_slice(), conversation_binding.as_slice(), operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| MemoryProtectionError::StaleGeneration)?;
+        if stored.0 < 0
+            || stored.1 < 0
+            || stored.2 != 1
+            || stored.3 != Some(Self::sql_u64(result_owner_generation)?)
+        {
+            return Err(MemoryProtectionError::StaleGeneration);
+        }
+        let result = MemorySourceTombstone::new(
+            owner_binding,
+            conversation_binding,
+            u64::try_from(stored.0).map_err(|_| MemoryProtectionError::StorageFailure)?,
+            u64::try_from(stored.1).map_err(|_| MemoryProtectionError::StorageFailure)?,
+            operation_id.to_owned(),
+            MemorySourceTombstoneState::Complete,
+            Some(result_owner_generation),
+        )?;
+        tx.commit()
+            .map_err(|_| MemoryProtectionError::StorageFailure)?;
+        Ok(result)
     }
 
     fn get(

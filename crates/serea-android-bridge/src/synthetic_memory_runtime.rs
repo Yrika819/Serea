@@ -492,6 +492,29 @@ fn delete_at(
         .map_err(map_api_error)
 }
 
+fn delete_source_at(
+    path: &Path,
+    now_ms: u64,
+    authorization_token: &str,
+    conversation_id: &str,
+    source_generation: u64,
+    tombstone_generation: u64,
+    operation_id: &str,
+) -> Result<u64, SyntheticMemoryRuntimeError> {
+    if authorization_token != "synthetic-memory-source-delete-v1" {
+        return Err(SyntheticMemoryRuntimeError::Unauthorized);
+    }
+    open_api(path, now_ms)?
+        .delete_source(
+            authorize(MemoryAuthorizationPurpose::MemorySourceDelete)?,
+            conversation_id,
+            source_generation,
+            tombstone_generation,
+            operation_id,
+        )
+        .map_err(map_api_error)
+}
+
 fn forget_at(
     path: &Path,
     now_ms: u64,
@@ -667,6 +690,28 @@ pub fn synthetic_memory_runtime_delete(
         &authorization_token,
         &memory_id,
         expected_generation,
+    )
+    .map_err(map_bridge_error)
+}
+
+#[uniffi::export]
+pub fn synthetic_memory_runtime_delete_conversation(
+    handle: u64,
+    authorization_token: String,
+    now_ms: u64,
+    conversation_id: String,
+    source_generation: u64,
+    tombstone_generation: u64,
+    operation_id: String,
+) -> Result<u64, BridgeError> {
+    delete_source_at(
+        &runtime_path_for_handle(handle)?,
+        now_ms,
+        &authorization_token,
+        &conversation_id,
+        source_generation,
+        tombstone_generation,
+        &operation_id,
     )
     .map_err(map_bridge_error)
 }
@@ -855,6 +900,48 @@ mod tests {
                 .records
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn formal_runtime_source_delete_persists_a_room_tombstone_and_denies_replay() {
+        let db = TempDb::new();
+        let request = apply_request(USER_TEXT);
+        let receipt = register_at(&db.0, 1_000, &request, "synthetic-memory-register-v1").unwrap();
+        assert_eq!(
+            delete_source_at(
+                &db.0,
+                1_000,
+                "synthetic-memory-source-delete-v1",
+                &request.conversation_id,
+                request.source_generation,
+                request.source_generation + 1,
+                "room-source-delete-1",
+            ),
+            Ok(2),
+        );
+        assert!(
+            list_current_at(&db.0, 1_000, "synthetic-memory-list-v1", None, 10)
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        assert_eq!(
+            register_at(&db.0, 1_000, &request, "synthetic-memory-register-v1"),
+            Err(SyntheticMemoryRuntimeError::StaleGeneration),
+        );
+        assert_eq!(
+            delete_source_at(
+                &db.0,
+                1_000,
+                "synthetic-memory-source-delete-v1",
+                &request.conversation_id,
+                request.source_generation,
+                request.source_generation + 1,
+                "room-source-delete-1",
+            ),
+            Ok(2),
+        );
+        assert_eq!(receipt.operation_id, identity().operation_id);
     }
 
     #[test]

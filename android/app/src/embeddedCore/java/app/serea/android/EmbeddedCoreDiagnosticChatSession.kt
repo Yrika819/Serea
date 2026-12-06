@@ -131,7 +131,7 @@ internal class EmbeddedCoreDiagnosticChatSessionProvider :
         applicationContext: Context,
     ): ChatSessionComposition {
         val session = session(owner, applicationContext)
-        return ChatSessionComposition(
+        val base = ChatSessionComposition(
             modelChatPort = session.modelChatPort,
             historyRepository = session.historyRepository,
             usageRepository = null,
@@ -139,6 +139,8 @@ internal class EmbeddedCoreDiagnosticChatSessionProvider :
             memoryManagementRepository = SyntheticMemoryManagementRepositoryFactoryLoader
                 .loadOrNull()?.create(session.modelChatPort),
         )
+        return SyntheticMemoryRuntimeChatSessionFactoryLoader.loadOrNull()
+            ?.connect(applicationContext, base) ?: base
     }
 
     override fun wrap(

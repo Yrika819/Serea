@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
             session.usageRepository,
             completedTurnObserver = session.completedTurnObserver,
             memoryRuntimeOutboxIdentityPort = session.memoryRuntimeOutboxIdentityPort,
+            memoryContextPort = session.memoryContextPort,
         )
     }
 
@@ -974,6 +975,7 @@ internal class ChatViewModel(
             usage: UsageRepository? = null,
             completedTurnObserver: CompletedTurnObserver? = null,
             memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
+            memoryContextPort: MemoryContextPort? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -983,6 +985,7 @@ internal class ChatViewModel(
                     usage,
                     completedTurnObserver = completedTurnObserver,
                     memoryRuntimeOutboxIdentityPort = memoryRuntimeOutboxIdentityPort,
+                    memoryContextPort = memoryContextPort ?: DisabledMemoryContextPort,
                 ) as T
         }
     }

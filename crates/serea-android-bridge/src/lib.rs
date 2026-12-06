@@ -574,6 +574,8 @@ const SYNTHETIC_MEMORY_API_SEARCH_TOKEN: &str = "gate-c-memory-api-search-v1";
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 const SYNTHETIC_MEMORY_API_DELETE_TOKEN: &str = "gate-c-memory-api-delete-v1";
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_SOURCE_DELETE_TOKEN: &str = "gate-c-memory-api-source-delete-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
 const SYNTHETIC_MEMORY_API_FORGET_TOKEN: &str = "gate-c-memory-api-forget-v1";
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
@@ -645,6 +647,7 @@ fn validate_synthetic_memory_api_token(
         Purpose::MemoryList => SYNTHETIC_MEMORY_API_LIST_TOKEN,
         Purpose::MemorySearch => SYNTHETIC_MEMORY_API_SEARCH_TOKEN,
         Purpose::MemoryDelete => SYNTHETIC_MEMORY_API_DELETE_TOKEN,
+        Purpose::MemorySourceDelete => SYNTHETIC_MEMORY_API_SOURCE_DELETE_TOKEN,
         Purpose::MemoryForget => SYNTHETIC_MEMORY_API_FORGET_TOKEN,
         Purpose::MemoryExtract => return Err(BridgeError::InvalidSyntheticInput),
     };

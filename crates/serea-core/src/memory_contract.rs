@@ -30,6 +30,8 @@ pub enum MemoryAuthorizationPurpose {
     MemoryList,
     /// Remove one Memory item.
     MemoryDelete,
+    /// Tombstone and remove Memory sourced from one authenticated conversation.
+    MemorySourceDelete,
     /// Remove all Memory in the authenticated owner scope.
     MemoryForget,
 }
@@ -448,6 +450,18 @@ pub trait MemoryBackend {
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError>;
 
+    /// Install a durable conversation-source tombstone and remove all matching rows.
+    fn delete_source(
+        &mut self,
+        _capability: &MemoryOwnerCapability,
+        _conversation_binding: [u8; 32],
+        _source_generation: u64,
+        _tombstone_generation: u64,
+        _operation_id: &str,
+    ) -> Result<u64, MemoryApiError> {
+        Err(MemoryApiError::Storage)
+    }
+
     /// Atomically tombstone all Owner rows and advance the Owner generation.
     fn forget_owner(
         &mut self,
@@ -600,6 +614,39 @@ impl<B: MemoryBackend> MemoryApi<B> {
             .backend
             .delete(&capability, memory_id, expected_generation)?;
         if generation != next_generation {
+            return Err(MemoryApiError::StaleGeneration);
+        }
+        Ok(generation)
+    }
+
+    /// Delete all Memory derived from one conversation after durably installing its Room
+    /// generation fence. The source binding is hashed before it crosses the backend boundary;
+    /// the raw conversation reference is never stored by protected storage.
+    pub fn delete_source(
+        &mut self,
+        capability: MemoryOwnerCapability,
+        conversation_id: &str,
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: &str,
+    ) -> Result<u64, MemoryApiError> {
+        capability.require(MemoryAuthorizationPurpose::MemorySourceDelete)?;
+        if !valid_identifier(conversation_id)
+            || !valid_identifier(operation_id)
+            || tombstone_generation <= source_generation
+        {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        let conversation_binding =
+            hash_conversation_binding(capability.owner_id(), conversation_id);
+        let generation = self.backend.delete_source(
+            &capability,
+            conversation_binding,
+            source_generation,
+            tombstone_generation,
+            operation_id,
+        )?;
+        if generation == 0 {
             return Err(MemoryApiError::StaleGeneration);
         }
         Ok(generation)

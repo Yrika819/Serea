@@ -2,6 +2,7 @@ package app.serea.android
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import android.content.Context
 import kotlinx.coroutines.withContext
 import uniffi.serea_android_bridge.BridgeException
 import uniffi.serea_android_bridge.MemoryRuntimeOperationIdentity
@@ -13,6 +14,7 @@ import uniffi.serea_android_bridge.SyntheticMemoryRuntimeSearch
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeApply
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeDelete
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeForget
+import uniffi.serea_android_bridge.syntheticMemoryRuntimeGeneration
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeIdentity
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeList
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeSearch
@@ -23,6 +25,61 @@ private const val SYNTHETIC_OWNER_AUTH_TTL_MS = 60_000L
 private const val SYNTHETIC_RETRY_DELAY_MS = 30_000L
 private const val MAX_MANAGEMENT_PAGE_SIZE = 32
 private const val MAX_MANAGEMENT_PAGES = 4
+
+internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryRuntimeChatSessionFactory {
+    override fun connect(
+        applicationContext: Context,
+        base: ChatSessionComposition,
+        databaseOverride: SereaHistoryDatabase?,
+        historyCipherOverride: KeystoreAesGcm?,
+    ): ChatSessionComposition {
+        val embeddedPort = base.modelChatPort as? EmbeddedCoreModelChatPort
+            ?: throw IllegalStateException("Synthetic Memory Core is unavailable.")
+        val database = databaseOverride ?: SereaHistoryDatabase.open(applicationContext)
+        val history = ConversationRepository(
+            database.historyDao(),
+            historyCipherOverride ?: KeystoreAesGcm("serea-history-v1"),
+        )
+        val usage = UsageRepository(database.usageDao())
+        val localDemoPort = DemoChatComposition.create(usage, demoPort = embeddedPort)
+        val clock = MemoryRuntimeClock { System.currentTimeMillis() }
+        val coreHandle: suspend () -> ULong = { embeddedPort.prepareSyntheticFixtureHandle() }
+        val coreGeneration = SyntheticMemoryRuntimeCoreGenerationPort {
+            val now = clock.nowMs()
+            syntheticMemoryRuntimeGeneration(
+                coreHandle(),
+                "synthetic-memory-list-v1",
+                now.toULong(),
+            ).toLong()
+        }
+        val managementRepository = base.memoryManagementRepository
+            ?: SyntheticMemoryManagementRepositoryFactoryLoader.loadOrNull()
+                ?.create(embeddedPort)
+                ?: throw IllegalStateException("Synthetic formal Memory management is unavailable.")
+        val worker = SyntheticFormalMemoryRuntimeOutboxWorker(
+            store = RoomMemoryRuntimeOutboxStore(database.historyDao()),
+            coreHandle = coreHandle,
+            history = history,
+            clock = clock,
+            coreGeneration = coreGeneration,
+        )
+        return base.copy(
+            modelChatPort = localDemoPort,
+            historyRepository = history,
+            usageRepository = usage,
+            completedTurnObserver = SyntheticFormalMemoryRuntimeCompletedTurnObserver(worker),
+            memoryRuntimeOutboxIdentityPort = SyntheticFormalMemoryRuntimeIdentityPort(history, coreGeneration),
+            memoryManagementRepository = managementRepository,
+            memoryContextPort = SyntheticFormalMemoryContextProvider(
+                database = database,
+                history = history,
+                memory = managementRepository,
+                coreGeneration = coreGeneration,
+                clock = clock,
+            ),
+        )
+    }
+}
 
 internal class SyntheticFormalMemoryManagementRepositoryFactory : SyntheticMemoryManagementRepositoryFactory {
     override fun create(modelChatPort: ModelChatPort): MemoryManagementRepository {

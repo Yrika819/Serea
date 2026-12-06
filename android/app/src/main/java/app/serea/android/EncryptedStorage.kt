@@ -301,6 +301,9 @@ interface HistoryDao {
     @Query("SELECT * FROM memory_runtime_outbox WHERE operationId = :operationId")
     suspend fun memoryRuntimeOperation(operationId: String): MemoryRuntimeOutboxRow?
 
+    @Query("SELECT * FROM memory_runtime_outbox WHERE conversationId = :conversationId ORDER BY sourceGeneration, operationId")
+    suspend fun memoryRuntimeOperationsForConversation(conversationId: String): List<MemoryRuntimeOutboxRow>
+
     @Query("SELECT * FROM memory_runtime_outbox WHERE identityDigest = :identityDigest AND state = 'ACKNOWLEDGED' LIMIT 1")
     suspend fun acknowledgedMemoryRuntimeOperationForIdentityDigest(identityDigest: String): MemoryRuntimeOutboxRow?
 

@@ -23,6 +23,7 @@ class ChatSessionCompositionTest {
         assertNull(composition.memoryRuntimeOutboxIdentityPort)
         assertNull(composition.completedTurnObserver)
         assertNull(composition.memoryManagementRepository)
+        assertNull(composition.memoryContextPort)
     }
 
     @Test fun diagnosticCompositionIsSelectedOnlyByExplicitOptIn() {

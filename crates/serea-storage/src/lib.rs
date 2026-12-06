@@ -105,8 +105,8 @@ pub use experimental_memory::{
 };
 pub use memory_protection::{
     EncryptedMemoryEnvelope, MemoryCapacityReservation, MemoryCipher, MemoryKeyProvider,
-    MemoryProtectionError, MemoryResourcePolicy, MemoryRetentionKind, ProtectedMemoryStorage,
-    StoredMemoryEnvelope, StoredMemoryRecord,
+    MemoryProtectionError, MemoryResourcePolicy, MemoryRetentionKind, MemorySourceTombstone,
+    MemorySourceTombstoneState, ProtectedMemoryStorage, StoredMemoryEnvelope, StoredMemoryRecord,
 };
 #[cfg(feature = "p7-gate-c")]
 pub use protected_memory_sqlite::SyntheticSqliteMemoryStorage;

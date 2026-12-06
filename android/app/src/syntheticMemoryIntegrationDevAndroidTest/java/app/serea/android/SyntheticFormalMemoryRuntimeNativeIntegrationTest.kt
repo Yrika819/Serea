@@ -3,7 +3,6 @@ package app.serea.android
 import android.content.Context
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
-import java.io.File
 import java.security.KeyStore
 import java.time.Instant
 import java.util.UUID
@@ -18,8 +17,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import uniffi.serea_android_bridge.close as closeCore
-import uniffi.serea_android_bridge.initialize as initializeCore
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeGeneration
 
 @RunWith(AndroidJUnit4::class)
@@ -32,91 +29,68 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             context,
             SereaHistoryDatabase::class.java,
         ).build()
-        val corePath = File(context.cacheDir, "formal-memory-runtime-${UUID.randomUUID()}.sqlite").absolutePath
-        val coreHandle = initializeCore(corePath)
         val nowMs = System.currentTimeMillis()
-        val coreGeneration = SyntheticMemoryRuntimeCoreGenerationPort {
-            syntheticMemoryRuntimeGeneration(coreHandle, "synthetic-memory-list-v1", nowMs.toULong()).toLong()
-        }
         val conversationId = "conversation-${UUID.randomUUID()}"
         val cipherAlias = "formal-runtime-${UUID.randomUUID()}"
-        val workerReports = Channel<MemoryRuntimeOutboxWorkerReport>(Channel.UNLIMITED)
-        try {
-            val dao = database.historyDao()
-            val history = ConversationRepository(
-                dao,
-                KeystoreAesGcm(cipherAlias),
-            )
-            history.create(conversationId, "Synthetic runtime conversation", now = nowMs)
-            val clock = MemoryRuntimeClock { nowMs }
-            val baseIdentity = SyntheticFormalMemoryRuntimeIdentityPort(history, coreGeneration = coreGeneration)
-            val outboxRows = mutableListOf<MemoryRuntimeOutboxRow>()
-            val identityFailures = mutableListOf<String>()
-            val identityPort = MemoryRuntimeOutboxIdentityPort { turn, sourceGeneration ->
-                try {
-                    baseIdentity.identityFor(turn, sourceGeneration).also(outboxRows::add)
-                } catch (failure: Exception) {
-                    identityFailures += "${failure::class.simpleName}: ${failure.message}"
-                    throw failure
-                }
+        val workerCompletions = Channel<Unit>(Channel.UNLIMITED)
+        val dispatchedRequests = mutableListOf<ModelChatRequest>()
+        val fixtureProvider = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                dispatchedRequests += request
+                return ModelChatResponse(
+                    "Demo response: synthetic fixture only.",
+                    usage = ProviderUsage(inputTokens = 8, outputTokens = 5),
+                )
             }
-            val store = RoomMemoryRuntimeOutboxStore(dao)
-            val processor = MemoryRuntimeOutboxProcessor(
-                store = store,
-                ownerAuthenticator = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
-                    history,
-                    clock,
-                    coreGeneration = coreGeneration,
-                ),
-                core = SyntheticFormalMemoryRuntimeCorePort({ coreHandle }, history, clock),
-                clock = clock,
+        }
+        var ownedEmbeddedPort: EmbeddedCoreModelChatPort? = null
+        try {
+            val diagnosticBase = ChatSessionComposition(
+                modelChatPort = EmbeddedCoreChatComposition.create(context, fixtureProvider),
+                historyRepository = null,
+                usageRepository = null,
+                embeddedCoreDiagnostic = true,
             )
-            val worker = MemoryRuntimeOutboxWorker(
-                store = store,
-                processor = processor,
-                clock = clock,
-                leaseDurationMs = 60_000,
-                maxBatchSize = 4,
-                leaseTokenFactory = { "formal-runtime-lease-$it" },
-            )
-            val dispatchedRequests = mutableListOf<ModelChatRequest>()
-            val managementRepository = SyntheticFormalMemoryManagementRepository(
-                coreHandle = { coreHandle },
-                clock = clock,
-            )
-            val memoryContextPort = SyntheticFormalMemoryContextProvider(
-                database = database,
-                history = history,
-                memory = managementRepository,
-                coreGeneration = coreGeneration,
-                clock = clock,
-            )
-            val localDemo = DemoChatComposition.create(
-                usage = UsageRepository(database.usageDao()) { nowMs },
-                demoPort = object : ModelChatPort {
-                    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
-                        dispatchedRequests += request
-                        return ModelChatResponse(
-                            "Demo response: synthetic fixture only.",
-                            usage = ProviderUsage(inputTokens = 8, outputTokens = 5),
-                        )
-                    }
-                },
-                clock = { Instant.ofEpochMilli(nowMs) },
-            )
+            val wiredSession = checkNotNull(SyntheticMemoryRuntimeChatSessionFactoryLoader.loadOrNull())
+                .connect(context, diagnosticBase, database, KeystoreAesGcm(cipherAlias))
+            assertNotNull(wiredSession.historyRepository)
+            assertNotNull(wiredSession.usageRepository)
+            assertNotNull(wiredSession.memoryRuntimeOutboxIdentityPort)
+            assertNotNull(wiredSession.completedTurnObserver)
+            assertNotNull(wiredSession.memoryManagementRepository)
+            assertNotNull(wiredSession.memoryContextPort)
+
+            val dao = database.historyDao()
+            val history = wiredSession.historyRepository as ConversationRepository
+            history.create(conversationId, "Synthetic runtime conversation", now = nowMs)
+            val clock = MemoryRuntimeClock { System.currentTimeMillis() }
+            val embeddedPort = diagnosticBase.modelChatPort as EmbeddedCoreModelChatPort
+            ownedEmbeddedPort = embeddedPort
+            val coreHandle: suspend () -> ULong = { embeddedPort.prepareSyntheticFixtureHandle() }
+            val coreGeneration = SyntheticMemoryRuntimeCoreGenerationPort {
+                syntheticMemoryRuntimeGeneration(
+                    coreHandle(),
+                    "synthetic-memory-list-v1",
+                    System.currentTimeMillis().toULong(),
+                ).toLong()
+            }
+            val managementRepository = checkNotNull(wiredSession.memoryManagementRepository)
+            val memoryContextPort = checkNotNull(wiredSession.memoryContextPort)
             val chat = ChatViewModel(
-                modelChat = localDemo,
+                modelChat = wiredSession.modelChatPort,
                 historyRepository = history,
+                usageRepository = wiredSession.usageRepository,
                 initialConversation = Conversation(
                     id = conversationId,
                     createdAt = Instant.ofEpochMilli(nowMs),
                 ),
                 completedTurnObserver = CompletedTurnObserver { completed ->
                     assertEquals(conversationId, completed.conversationId)
-                    workerReports.send(worker.processDue())
+                    checkNotNull(wiredSession.completedTurnObserver).onCompleted(completed)
+                    workerCompletions.send(Unit)
                 },
                 memoryContextPort = memoryContextPort,
-                memoryRuntimeOutboxIdentityPort = identityPort,
+                memoryRuntimeOutboxIdentityPort = checkNotNull(wiredSession.memoryRuntimeOutboxIdentityPort),
             )
             chat.updateInput(SYNTHETIC_FORMAL_MEMORY_PROMPT)
             chat.sendMessage()
@@ -128,12 +102,10 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, completed.errorMessage)
             assertEquals(2, completed.conversation.messages.size)
-            assertTrue("Memory outbox identity failed: $identityFailures", identityFailures.isEmpty())
-            val firstWorkerReport = withTimeout(30_000) { workerReports.receive() }
-            val firstRow = outboxRows.single()
+            withTimeout(30_000) { workerCompletions.receive() }
+            val firstRow = dao.memoryRuntimeOperationsForConversation(conversationId).single()
             assertEquals(1, firstRow.coreOwnerGeneration)
             assertEquals(1L, dao.memoryRuntimeGeneration(conversationId)?.sourceGeneration)
-            assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), firstWorkerReport.outcomes)
             assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(firstRow.operationId)?.state)
             assertEquals("MemoryRuntimeOutboxRow([REDACTED])", firstRow.toString())
             assertTrue(dao.message(firstRow.userMessageId)?.encryptedBody != SYNTHETIC_FORMAL_MEMORY_PROMPT)
@@ -186,9 +158,10 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, secondCompleted.errorMessage)
             assertEquals(4, secondCompleted.conversation.messages.size)
-            val secondWorkerReport = withTimeout(30_000) { workerReports.receive() }
+            withTimeout(30_000) { workerCompletions.receive() }
+            val outboxRows = dao.memoryRuntimeOperationsForConversation(conversationId)
             assertEquals(2, outboxRows.size)
-            assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), secondWorkerReport.outcomes)
+            assertTrue(outboxRows.all { it.state == "ACKNOWLEDGED" })
             assertEquals(2, dispatchedRequests.size)
             val dispatchedMemory = dispatchedRequests.last().context.single { it.carriesMemoryMetadata() }
             assertTrue(dispatchedMemory.isVerifiedMemoryFor(conversationId, nowMs))
@@ -236,9 +209,9 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertTrue(memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
             assertTrue(outboxRows.all { staleAuth.authorize(it) == null })
         } finally {
-            workerReports.close()
+            workerCompletions.close()
+            ownedEmbeddedPort?.close()
             database.close()
-            closeCore(coreHandle)
             runCatching {
                 KeyStore.getInstance("AndroidKeyStore").apply {
                     load(null)

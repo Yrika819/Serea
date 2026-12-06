@@ -11,7 +11,8 @@ use crate::memory_contract::{
 use serea_protocol::DataClass;
 use serea_storage::{
     MemoryCapacityReservation, MemoryCipher, MemoryKeyProvider, MemoryProtectionError,
-    MemoryRetentionKind, ProtectedMemoryStorage, StoredMemoryRecord,
+    MemoryRetentionKind, MemorySourceTombstone, MemorySourceTombstoneState, ProtectedMemoryStorage,
+    StoredMemoryRecord,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -51,6 +52,120 @@ where
         }
     }
 
+    fn recover_source_tombstone(
+        storage: &mut S,
+        keys: &K,
+        cipher: &C,
+        capability: &MemoryOwnerCapability,
+        tombstone: &MemorySourceTombstone,
+        now: u64,
+    ) -> Result<u64, MemoryApiError> {
+        let owner = capability.owner_binding();
+        let mut cursor: Option<String> = None;
+        let mut current_generation = storage
+            .current_generation(owner)
+            .map_err(map_storage_error)?;
+        loop {
+            let rows = match storage.list_active(
+                owner,
+                current_generation,
+                now,
+                cursor.as_deref(),
+                1000,
+            ) {
+                Ok(rows) => rows,
+                Err(MemoryProtectionError::StaleGeneration) => {
+                    current_generation = storage
+                        .current_generation(owner)
+                        .map_err(map_storage_error)?;
+                    cursor = None;
+                    continue;
+                }
+                Err(error) => return Err(map_storage_error(error)),
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            let mut restart_from_beginning = false;
+            for row in rows {
+                cursor = Some(row.memory_id().to_owned());
+                let (candidate, _) = Self::open_record(keys, cipher, capability, &row)?;
+                if !candidate
+                    .provenance()
+                    .iter()
+                    .any(|source| source.conversation_binding() == tombstone.conversation_binding())
+                {
+                    continue;
+                }
+                current_generation = storage
+                    .current_generation(owner)
+                    .map_err(map_storage_error)?;
+                match storage.tombstone(owner, row.memory_id(), current_generation) {
+                    Ok(_) => {}
+                    Err(MemoryProtectionError::StaleGeneration) => {
+                        let latest_generation = storage
+                            .current_generation(owner)
+                            .map_err(map_storage_error)?;
+                        if storage
+                            .get(owner, row.memory_id(), latest_generation, now)
+                            .map_err(map_storage_error)?
+                            .is_some()
+                        {
+                            cursor = None;
+                            restart_from_beginning = true;
+                            break;
+                        }
+                    }
+                    Err(error) => return Err(map_storage_error(error)),
+                }
+            }
+            if restart_from_beginning {
+                current_generation = storage
+                    .current_generation(owner)
+                    .map_err(map_storage_error)?;
+                continue;
+            }
+            if page_len < 1000 {
+                break;
+            }
+            current_generation = storage
+                .current_generation(owner)
+                .map_err(map_storage_error)?;
+        }
+        storage.current_generation(owner).map_err(map_storage_error)
+    }
+
+    fn recover_pending_source_tombstones(
+        storage: &mut S,
+        keys: &K,
+        cipher: &C,
+        capability: &MemoryOwnerCapability,
+        now: u64,
+    ) -> Result<(), MemoryApiError> {
+        storage.recover().map_err(map_storage_error)?;
+        storage.expire_due(now).map_err(map_storage_error)?;
+        for tombstone in storage
+            .source_tombstones(capability.owner_binding())
+            .map_err(map_storage_error)?
+        {
+            if tombstone.state() != MemorySourceTombstoneState::Pending {
+                continue;
+            }
+            let generation =
+                Self::recover_source_tombstone(storage, keys, cipher, capability, &tombstone, now)?;
+            storage
+                .complete_source_tombstone(
+                    *tombstone.owner_binding(),
+                    *tombstone.conversation_binding(),
+                    tombstone.operation_id(),
+                    generation,
+                )
+                .map_err(map_storage_error)?;
+        }
+        Ok(())
+    }
+
     fn load_page(
         &self,
         capability: &MemoryOwnerCapability,
@@ -68,8 +183,16 @@ where
         let owner = capability.owner_binding();
         let now = self.clock.now_ms();
         let mut storage = self.storage.lock().map_err(|_| MemoryApiError::Storage)?;
-        storage.recover().map_err(map_storage_error)?;
-        storage.expire_due(now).map_err(map_storage_error)?;
+        Self::recover_pending_source_tombstones(
+            &mut storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            now,
+        )?;
+        let source_tombstones = storage
+            .source_tombstones(owner)
+            .map_err(map_storage_error)?;
         let rows = storage
             .list_active(owner, generation, now, after_memory_id, limit)
             .map_err(map_storage_error)?;
@@ -77,6 +200,13 @@ where
             .map(|row| {
                 let (candidate, receipt) =
                     Self::open_record(&self.keys, &self.cipher, capability, row)?;
+                if candidate.provenance().iter().any(|source| {
+                    source_tombstones.iter().any(|tombstone| {
+                        source.conversation_binding() == tombstone.conversation_binding()
+                    })
+                }) {
+                    return Err(MemoryApiError::StaleGeneration);
+                }
                 let envelope = row.record().envelope();
                 let metadata = MemoryRecordMetadata::new(
                     row.memory_id().to_owned(),
@@ -165,8 +295,13 @@ where
             .storage
             .get_mut()
             .map_err(|_| MemoryApiError::Storage)?;
-        storage.recover().map_err(map_storage_error)?;
-        storage.expire_due(now).map_err(map_storage_error)?;
+        Self::recover_pending_source_tombstones(
+            storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            now,
+        )?;
         if storage
             .current_generation(owner)
             .map_err(map_storage_error)?
@@ -175,6 +310,19 @@ where
             return Err(MemoryApiError::StaleGeneration);
         }
 
+        let source_bindings = candidate
+            .provenance()
+            .iter()
+            .map(|source| *source.conversation_binding())
+            .collect::<Vec<_>>();
+        if storage
+            .source_tombstones(owner)
+            .map_err(map_storage_error)?
+            .iter()
+            .any(|tombstone| source_bindings.contains(tombstone.conversation_binding()))
+        {
+            return Err(MemoryApiError::StaleGeneration);
+        }
         if let Some(stored) = storage
             .get(owner, candidate.memory_id(), owner_generation, now)
             .map_err(map_storage_error)?
@@ -242,7 +390,12 @@ where
         storage
             .reserve_capacity(reservation.clone())
             .map_err(map_storage_error)?;
-        if let Err(write_error) = storage.put(&reservation, envelope) {
+        if let Err(write_error) =
+            storage.put_with_source_fences(&reservation, envelope, &source_bindings)
+        {
+            if write_error == MemoryProtectionError::StaleGeneration {
+                return Err(MemoryApiError::StaleGeneration);
+            }
             // A commit error can be outcome-unknown. Re-read and acknowledge only
             // the exact authenticated candidate and receipt that this operation owns.
             if let Some(stored) = storage
@@ -329,10 +482,13 @@ where
         capability: &MemoryOwnerCapability,
     ) -> Result<u64, MemoryApiError> {
         let mut storage = self.storage.lock().map_err(|_| MemoryApiError::Storage)?;
-        storage.recover().map_err(map_storage_error)?;
-        storage
-            .expire_due(self.clock.now_ms())
-            .map_err(map_storage_error)?;
+        Self::recover_pending_source_tombstones(
+            &mut storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            self.clock.now_ms(),
+        )?;
         storage
             .current_generation(capability.owner_binding())
             .map_err(map_storage_error)
@@ -348,13 +504,71 @@ where
             .storage
             .get_mut()
             .map_err(|_| MemoryApiError::Storage)?;
-        storage.recover().map_err(map_storage_error)?;
-        storage
-            .expire_due(self.clock.now_ms())
-            .map_err(map_storage_error)?;
+        Self::recover_pending_source_tombstones(
+            storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            self.clock.now_ms(),
+        )?;
         storage
             .tombstone(capability.owner_binding(), memory_id, expected_generation)
             .map_err(map_storage_error)
+    }
+
+    fn delete_source(
+        &mut self,
+        capability: &MemoryOwnerCapability,
+        conversation_binding: [u8; 32],
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: &str,
+    ) -> Result<u64, MemoryApiError> {
+        let owner = capability.owner_binding();
+        let now = self.clock.now_ms();
+        let storage = self
+            .storage
+            .get_mut()
+            .map_err(|_| MemoryApiError::Storage)?;
+        Self::recover_pending_source_tombstones(
+            storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            now,
+        )?;
+        let tombstone = storage
+            .begin_source_tombstone(
+                owner,
+                conversation_binding,
+                source_generation,
+                tombstone_generation,
+                operation_id,
+            )
+            .map_err(map_storage_error)?;
+        if tombstone.state() == MemorySourceTombstoneState::Complete {
+            return tombstone
+                .result_owner_generation()
+                .ok_or(MemoryApiError::Storage);
+        }
+        let generation = Self::recover_source_tombstone(
+            storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            &tombstone,
+            now,
+        )?;
+        storage
+            .complete_source_tombstone(
+                *tombstone.owner_binding(),
+                *tombstone.conversation_binding(),
+                tombstone.operation_id(),
+                generation,
+            )
+            .map_err(map_storage_error)?
+            .result_owner_generation()
+            .ok_or(MemoryApiError::Storage)
     }
 
     fn forget_owner(
@@ -366,10 +580,13 @@ where
             .storage
             .get_mut()
             .map_err(|_| MemoryApiError::Storage)?;
-        storage.recover().map_err(map_storage_error)?;
-        storage
-            .expire_due(self.clock.now_ms())
-            .map_err(map_storage_error)?;
+        Self::recover_pending_source_tombstones(
+            storage,
+            &self.keys,
+            &self.cipher,
+            capability,
+            self.clock.now_ms(),
+        )?;
         storage
             .forget_owner(capability.owner_binding(), expected_generation)
             .map_err(map_storage_error)
@@ -1200,6 +1417,115 @@ mod tests {
             .unwrap()
             .candidates
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn conversation_tombstone_survives_reopen_and_blocks_stale_re_registration() {
+        let database = TempDb::new();
+        let (candidate, preflight, receipt) = fixture();
+        let (other_candidate, other_preflight, other_receipt) = second_fixture();
+        let mut api = MemoryApi::new(backend(database.path()));
+        api.register(
+            capability(MemoryAuthorizationPurpose::MemoryRegister),
+            candidate.clone(),
+            &preflight,
+            receipt.clone(),
+        )
+        .unwrap();
+        api.register(
+            capability(MemoryAuthorizationPurpose::MemoryRegister),
+            other_candidate,
+            &other_preflight,
+            other_receipt,
+        )
+        .unwrap();
+
+        assert_eq!(
+            api.delete_source(
+                capability(MemoryAuthorizationPurpose::MemorySourceDelete),
+                "conversation-1",
+                1,
+                2,
+                "source-delete-1",
+            ),
+            Ok(2),
+        );
+        let listed = api
+            .list(
+                capability(MemoryAuthorizationPurpose::MemoryList),
+                &MemoryListRequest::new(2, None, 10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            listed
+                .candidates()
+                .iter()
+                .map(MemoryCandidate::memory_id)
+                .collect::<Vec<_>>(),
+            vec!["memory-z-park"],
+        );
+        let retry_candidate = MemoryCandidate::new(
+            "memory-after-delete".into(),
+            candidate.body().to_owned(),
+            candidate.kind(),
+            candidate.provenance().to_vec(),
+        )
+        .unwrap();
+        let retry_receipt = MemoryOperationReceipt::new(
+            "operation-after-delete".into(),
+            *preflight.identity().as_bytes(),
+            *preflight.lineage_identity().as_bytes(),
+            preflight.source_generation(),
+            2,
+            preflight.contract_version(),
+        )
+        .unwrap();
+        assert_eq!(
+            api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                retry_candidate,
+                &preflight,
+                retry_receipt,
+            ),
+            Err(crate::memory_contract::MemoryApiError::StaleGeneration),
+        );
+        drop(api);
+
+        let mut reopened = MemoryApi::new(backend(database.path()));
+        assert_eq!(
+            reopened.delete_source(
+                capability(MemoryAuthorizationPurpose::MemorySourceDelete),
+                "conversation-1",
+                1,
+                2,
+                "source-delete-1",
+            ),
+            Ok(2),
+        );
+        let reopened_list = reopened
+            .list(
+                capability(MemoryAuthorizationPurpose::MemoryList),
+                &MemoryListRequest::new(2, None, 10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened_list
+                .candidates()
+                .iter()
+                .map(MemoryCandidate::memory_id)
+                .collect::<Vec<_>>(),
+            vec!["memory-z-park"],
+        );
+        assert_eq!(
+            reopened.delete_source(
+                capability(MemoryAuthorizationPurpose::MemoryList),
+                "conversation-1",
+                1,
+                2,
+                "source-delete-1",
+            ),
+            Err(crate::memory_contract::MemoryApiError::Unauthorized),
         );
     }
 

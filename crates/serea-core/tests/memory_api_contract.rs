@@ -69,6 +69,7 @@ impl MemoryBackend for EmptyBackend {
     ) -> Result<MemorySearchResult, MemoryApiError> {
         Ok(MemorySearchResult {
             candidates: vec![],
+            metadata: Vec::new(),
             generation: request.generation(),
         })
     }
@@ -346,6 +347,7 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
     .unwrap();
     let backend = ForeignSearchBackend(MemorySearchResult {
         candidates: vec![foreign_candidate.clone()],
+        metadata: Vec::new(),
         generation: 8,
     });
     let api = MemoryApi::new(backend);
@@ -357,6 +359,7 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
     );
     let list_api = MemoryApi::new(ForeignSearchBackend(MemorySearchResult {
         candidates: vec![foreign_candidate],
+        metadata: Vec::new(),
         generation: 8,
     }));
     assert_eq!(
@@ -365,6 +368,54 @@ fn search_rejects_foreign_owner_results_even_if_backend_returns_them() {
             &MemoryListRequest::new(8, None, 10).unwrap(),
         ),
         Err(MemoryApiError::Unauthorized)
+    );
+}
+
+#[test]
+fn search_lifecycle_metadata_is_aligned_and_generation_fenced() {
+    let candidate = MemoryCandidate::new(
+        "memory-search-metadata-1".into(),
+        "synthetic lifecycle metadata".into(),
+        MemoryKind::Episodic,
+        vec![provenance(
+            DataClass::Public,
+            MemorySourceOrigin::UserAuthored,
+        )],
+    )
+    .unwrap();
+    let metadata =
+        MemoryRecordMetadata::new("memory-search-metadata-1".into(), 100, 10_000).unwrap();
+    let result =
+        MemorySearchResult::new_with_metadata(vec![candidate.clone()], vec![metadata.clone()], 8)
+            .unwrap();
+    let api = MemoryApi::new(ForeignSearchBackend(result));
+    let request = MemorySearchRequest::new("synthetic".into(), 8, 10).unwrap();
+    let searched = api
+        .search(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemorySearch),
+            &request,
+        )
+        .unwrap();
+    assert_eq!(searched.metadata, vec![metadata]);
+
+    let mismatched =
+        MemoryRecordMetadata::new("memory-search-metadata-other".into(), 100, 10_000).unwrap();
+    assert_eq!(
+        MemorySearchResult::new_with_metadata(vec![candidate.clone()], vec![mismatched.clone()], 8),
+        Err(MemoryApiError::InvalidRequest),
+    );
+    let malformed = MemorySearchResult {
+        candidates: vec![candidate],
+        metadata: vec![mismatched],
+        generation: 8,
+    };
+    let api = MemoryApi::new(ForeignSearchBackend(malformed));
+    assert_eq!(
+        api.search(
+            TestAuth.capability(MemoryAuthorizationPurpose::MemorySearch),
+            &request
+        ),
+        Err(MemoryApiError::InvalidRequest),
     );
 }
 

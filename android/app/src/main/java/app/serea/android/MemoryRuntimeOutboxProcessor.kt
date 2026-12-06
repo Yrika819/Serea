@@ -7,16 +7,28 @@ internal class MemoryRuntimeCapability private constructor(
     val operationId: String,
     private val ownerBinding: String,
     private val sourceGeneration: Long,
+    private val coreOwnerGeneration: Long,
     private val identityDigest: String,
     private val lineageDigest: String,
     private val expiresAtMs: Long,
     private val opaqueToken: String,
 ) {
+    private var consumed = false
+
+    @Synchronized
     internal fun isBoundTo(row: MemoryRuntimeOutboxRow, nowMs: Long): Boolean =
-        row.isValid() && expiresAtMs > nowMs && opaqueToken.isNotBlank() &&
+        !consumed && row.isValid() && expiresAtMs > nowMs && opaqueToken.isNotBlank() &&
             operationId == row.operationId && ownerBinding == row.ownerBinding &&
-            sourceGeneration == row.sourceGeneration && identityDigest == row.identityDigest &&
-            lineageDigest == row.lineageDigest
+            sourceGeneration == row.sourceGeneration && coreOwnerGeneration == row.coreOwnerGeneration &&
+            identityDigest == row.identityDigest && lineageDigest == row.lineageDigest
+
+    /** Transfer the opaque synthetic/host grant once, and only for this exact claimed row. */
+    @Synchronized
+    internal fun consumeForCore(row: MemoryRuntimeOutboxRow, nowMs: Long): String? {
+        if (!isBoundTo(row, nowMs)) return null
+        consumed = true
+        return opaqueToken
+    }
 
     override fun toString(): String = "MemoryRuntimeCapability([REDACTED])"
 
@@ -27,8 +39,8 @@ internal class MemoryRuntimeCapability private constructor(
             expiresAtMs: Long,
             opaqueToken: String,
         ): MemoryRuntimeCapability = MemoryRuntimeCapability(
-            row.operationId, row.ownerBinding, row.sourceGeneration, row.identityDigest,
-            row.lineageDigest, expiresAtMs, opaqueToken,
+            row.operationId, row.ownerBinding, row.sourceGeneration, row.coreOwnerGeneration,
+            row.identityDigest, row.lineageDigest, expiresAtMs, opaqueToken,
         )
     }
 }
@@ -48,19 +60,21 @@ internal data class MemoryRuntimeReceipt(
     val operationId: String,
     val ownerBinding: String,
     val sourceGeneration: Long,
+    val coreOwnerGeneration: Long,
     val identityDigest: String,
     val lineageDigest: String,
 ) {
     internal fun matches(row: MemoryRuntimeOutboxRow): Boolean =
         operationId == row.operationId && ownerBinding == row.ownerBinding &&
-            sourceGeneration == row.sourceGeneration && identityDigest == row.identityDigest &&
-            lineageDigest == row.lineageDigest
+            sourceGeneration == row.sourceGeneration && coreOwnerGeneration == row.coreOwnerGeneration &&
+            identityDigest == row.identityDigest && lineageDigest == row.lineageDigest
 
     override fun toString(): String = "MemoryRuntimeReceipt([REDACTED])"
 
     companion object {
         internal fun forRow(row: MemoryRuntimeOutboxRow) = MemoryRuntimeReceipt(
-            row.operationId, row.ownerBinding, row.sourceGeneration, row.identityDigest, row.lineageDigest,
+            row.operationId, row.ownerBinding, row.sourceGeneration, row.coreOwnerGeneration,
+            row.identityDigest, row.lineageDigest,
         )
     }
 }
@@ -71,7 +85,7 @@ internal sealed interface MemoryRuntimeCoreResult {
     data object Denied : MemoryRuntimeCoreResult
 }
 
-/** Embedded Core only; this port has no Cloud/network dispatch method. */
+/** Embedded Core only; implementations must consume the capability exactly once before FFI dispatch. */
 internal fun interface MemoryRuntimeCorePort {
     suspend fun apply(row: MemoryRuntimeOutboxRow, capability: MemoryRuntimeCapability): MemoryRuntimeCoreResult
 }
@@ -79,6 +93,7 @@ internal fun interface MemoryRuntimeCorePort {
 /** Minimal durable-operation storage seam, implemented by Room and deterministic fakes. */
 internal interface MemoryRuntimeOutboxStore {
     suspend fun get(operationId: String): MemoryRuntimeOutboxRow?
+    suspend fun pending(nowMs: Long, limit: Int): List<MemoryRuntimeOutboxRow> = emptyList()
     suspend fun claim(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): MemoryRuntimeOutboxRow?
     suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean
     suspend fun retry(row: MemoryRuntimeOutboxRow, leaseToken: String, nextAttemptAtMs: Long): Boolean
@@ -87,13 +102,15 @@ internal interface MemoryRuntimeOutboxStore {
 
 internal class RoomMemoryRuntimeOutboxStore(private val dao: HistoryDao) : MemoryRuntimeOutboxStore {
     override suspend fun get(operationId: String) = dao.memoryRuntimeOperation(operationId)
+    override suspend fun pending(nowMs: Long, limit: Int) =
+        dao.dueMemoryRuntimeOperations(nowMs, limit)
     override suspend fun claim(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long) =
         dao.claimMemoryRuntimeOperation(operationId, nowMs, leaseToken, leaseUntilMs)
 
     override suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String) =
         dao.acknowledgeMemoryRuntimeOperation(
             row.operationId, leaseToken, row.identityDigest, row.lineageDigest,
-            row.sourceGeneration, row.contractVersion,
+            row.sourceGeneration, row.coreOwnerGeneration, row.contractVersion,
         )
 
     override suspend fun retry(row: MemoryRuntimeOutboxRow, leaseToken: String, nextAttemptAtMs: Long) =
@@ -101,6 +118,74 @@ internal class RoomMemoryRuntimeOutboxStore(private val dao: HistoryDao) : Memor
 
     override suspend fun revoke(row: MemoryRuntimeOutboxRow, leaseToken: String) =
         dao.revokeMemoryRuntimeOperation(row.operationId, leaseToken)
+}
+
+internal data class MemoryRuntimeOutboxWorkerReport(
+    val enumerated: Int,
+    val outcomes: List<MemoryRuntimeProcessingOutcome>,
+    val discoveryFailed: Boolean = false,
+    val invalidClock: Boolean = false,
+)
+
+internal class MemoryRuntimeOutboxWorker(
+    private val store: MemoryRuntimeOutboxStore,
+    private val processor: MemoryRuntimeOutboxProcessor,
+    private val clock: MemoryRuntimeClock,
+    private val leaseDurationMs: Long,
+    private val maxBatchSize: Int,
+    private val leaseTokenFactory: (Int) -> String = { java.util.UUID.randomUUID().toString() },
+) {
+    init {
+        require(leaseDurationMs in 1..MAX_LEASE_DURATION_MS)
+        require(maxBatchSize in 1..MAX_BATCH_SIZE)
+    }
+
+    /** Content-free bounded scan; a missed wake can be replayed from the durable Room queue. */
+    suspend fun processDue(): MemoryRuntimeOutboxWorkerReport {
+        val nowMs = clock.nowMs()
+        val leaseUntilMs = runCatching { Math.addExact(nowMs, leaseDurationMs) }.getOrNull()
+        if (nowMs < 0 || leaseUntilMs == null) {
+            return MemoryRuntimeOutboxWorkerReport(0, emptyList(), invalidClock = true)
+        }
+        val due = try {
+            store.pending(nowMs, maxBatchSize)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return MemoryRuntimeOutboxWorkerReport(0, emptyList(), discoveryFailed = true)
+        }
+        if (due.size > maxBatchSize) {
+            return MemoryRuntimeOutboxWorkerReport(0, emptyList(), discoveryFailed = true)
+        }
+        val outcomes = due.mapIndexed { index, row ->
+            val leaseToken = try {
+                leaseTokenFactory(index)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@mapIndexed MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+            }
+            try {
+                processor.process(
+                    operationId = row.operationId,
+                    nowMs = nowMs,
+                    leaseToken = leaseToken,
+                    leaseUntilMs = leaseUntilMs,
+                    fallbackRetryAtMs = leaseUntilMs,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+            }
+        }
+        return MemoryRuntimeOutboxWorkerReport(due.size, outcomes)
+    }
+
+    private companion object {
+        const val MAX_BATCH_SIZE = 32
+        const val MAX_LEASE_DURATION_MS = 5 * 60 * 1000L
+    }
 }
 
 internal enum class MemoryRuntimeProcessingOutcome {

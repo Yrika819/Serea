@@ -30,7 +30,7 @@ class MemoryRuntimeOutboxTest {
 
     private fun open(name: String = "serea-memory-runtime-${UUID.randomUUID()}.db") =
         Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13)
             .build().also {
                 database = it
                 databaseName = name
@@ -64,15 +64,19 @@ class MemoryRuntimeOutboxTest {
         assertTrue(checkNotNull(claimed).isValid())
         assertFalse(dao.acknowledgeMemoryRuntimeOperation(
             row.operationId, "wrong-lease", row.identityDigest, row.lineageDigest,
-            row.sourceGeneration, row.contractVersion,
+            row.sourceGeneration, row.coreOwnerGeneration, row.contractVersion,
         ))
         assertFalse(dao.acknowledgeMemoryRuntimeOperation(
             row.operationId, "lease-A", "e".repeat(64), row.lineageDigest,
-            row.sourceGeneration, row.contractVersion,
+            row.sourceGeneration, row.coreOwnerGeneration, row.contractVersion,
+        ))
+        assertFalse(dao.acknowledgeMemoryRuntimeOperation(
+            row.operationId, "lease-A", row.identityDigest, row.lineageDigest,
+            row.sourceGeneration, row.coreOwnerGeneration + 1, row.contractVersion,
         ))
         assertTrue(dao.acknowledgeMemoryRuntimeOperation(
             row.operationId, "lease-A", row.identityDigest, row.lineageDigest,
-            row.sourceGeneration, row.contractVersion,
+            row.sourceGeneration, row.coreOwnerGeneration, row.contractVersion,
         ))
         assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(row.operationId)?.state)
     }
@@ -257,6 +261,56 @@ class MemoryRuntimeOutboxTest {
         val reclaimed = dao.claimMemoryRuntimeOperation(row.operationId, 200, "lease-B", 300)
         assertEquals("CLAIMED", reclaimed?.state)
         assertEquals(2, reclaimed?.attempts)
+    }
+
+    @Test fun workerDiscoversDueRowsWithLeaseAndGenerationFences() = runBlocking {
+        val dao = open().historyDao()
+        dao.putMemoryRuntimeGeneration(MemoryRuntimeGenerationRow("conversation-alpha", 2, 2))
+        val due = row("memory-op-${"a".repeat(32)}").copy(sourceGeneration = 2)
+        val expiredLease = row("memory-op-${"b".repeat(32)}").copy(sourceGeneration = 2)
+        val future = row("memory-op-${"c".repeat(32)}").copy(sourceGeneration = 2, nextAttemptAtMs = 11)
+        val revoked = row("memory-op-${"d".repeat(32)}").copy(sourceGeneration = 1)
+        assertTrue(dao.enqueueMemoryRuntimeOperation(due))
+        assertTrue(dao.enqueueMemoryRuntimeOperation(expiredLease))
+        assertTrue(dao.enqueueMemoryRuntimeOperation(future))
+        assertTrue(dao.enqueueMemoryRuntimeOperation(revoked))
+        assertNotNull(dao.claimMemoryRuntimeOperation(expiredLease.operationId, 0, "expired-worker-lease", 5))
+
+        val dueRows = dao.dueMemoryRuntimeOperations(nowMs = 10, limit = 2)
+        assertEquals(setOf(due.operationId, expiredLease.operationId), dueRows.map { it.operationId }.toSet())
+        assertFalse(dueRows.any { it.operationId == future.operationId || it.operationId == revoked.operationId })
+
+        var coreCalls = 0
+        val store = RoomMemoryRuntimeOutboxStore(dao)
+        val processor = MemoryRuntimeOutboxProcessor(
+            store = store,
+            ownerAuthenticator = MemoryRuntimeOwnerAuthenticator { claimed ->
+                MemoryRuntimeCapability.issue(claimed, expiresAtMs = 100, opaqueToken = "synthetic-worker-grant")
+            },
+            core = MemoryRuntimeCorePort { claimed, capability ->
+                assertEquals("synthetic-worker-grant", capability.consumeForCore(claimed, 10))
+                coreCalls++
+                MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
+            },
+            clock = MemoryRuntimeClock { 10 },
+        )
+        val worker = MemoryRuntimeOutboxWorker(
+            store = store,
+            processor = processor,
+            clock = MemoryRuntimeClock { 10 },
+            leaseDurationMs = 50,
+            maxBatchSize = 2,
+            leaseTokenFactory = { "due-worker-lease-$it" },
+        )
+
+        val report = worker.processDue()
+        assertEquals(2, report.enumerated)
+        assertEquals(2, coreCalls)
+        assertEquals(2, report.outcomes.count { it == MemoryRuntimeProcessingOutcome.ACKNOWLEDGED })
+        assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(due.operationId)?.state)
+        assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(expiredLease.operationId)?.state)
+        assertEquals("PENDING", dao.memoryRuntimeOperation(future.operationId)?.state)
+        assertEquals("PENDING", dao.memoryRuntimeOperation(revoked.operationId)?.state)
     }
 
     @Test fun contentFreeOutboxSurvivesRoomCloseAndFreshOpen() = runBlocking {

@@ -9,6 +9,12 @@ internal data class ChatSessionComposition(
     val historyRepository: ConversationHistoryPort?,
     val usageRepository: UsageRepository?,
     val embeddedCoreDiagnostic: Boolean,
+    /** Null in every normal composition; opt-in synthetic lane only. */
+    val memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
+    /** Null unless an explicitly constructed synthetic runtime worker is available. */
+    val completedTurnObserver: CompletedTurnObserver? = null,
+    /** Management surface is absent in normal composition and opt-in outside synthetic builds. */
+    val memoryManagementRepository: MemoryManagementRepository? = null,
 )
 
 /** Implemented only in the explicitly opted-in isolated Embedded Core source set. */
@@ -18,6 +24,23 @@ internal interface EmbeddedCoreDiagnosticChatSessionFactory {
 
 internal interface EmbeddedCoreCloudChatPortFactory {
     fun wrap(owner: ViewModelStoreOwner, applicationContext: Context, cloudPort: GatedCloudModelChatPort): ModelChatPort
+}
+
+internal interface SyntheticMemoryManagementRepositoryFactory {
+    fun create(modelChatPort: ModelChatPort): MemoryManagementRepository
+}
+
+internal object SyntheticMemoryManagementRepositoryFactoryLoader {
+    private const val PROVIDER_CLASS = "app.serea.android.SyntheticFormalMemoryManagementRepositoryFactory"
+
+    fun loadOrNull(): SyntheticMemoryManagementRepositoryFactory? = try {
+        Class.forName(PROVIDER_CLASS).getDeclaredConstructor().newInstance()
+            as SyntheticMemoryManagementRepositoryFactory
+    } catch (_: ReflectiveOperationException) {
+        null
+    } catch (_: LinkageError) {
+        null
+    }
 }
 
 internal object EmbeddedCoreCloudChatPortFactoryLoader {

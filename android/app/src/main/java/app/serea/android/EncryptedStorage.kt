@@ -210,6 +210,7 @@ data class MemoryRuntimeOutboxRow(
     val userMessageId: String,
     val assistantMessageId: String,
     val sourceGeneration: Long,
+    @ColumnInfo(defaultValue = "1") val coreOwnerGeneration: Long = 1,
     val contractVersion: Int,
     val identityDigest: String,
     val lineageDigest: String,
@@ -226,7 +227,7 @@ data class MemoryRuntimeOutboxRow(
             canonicalId.matches(conversationId) && canonicalId.matches(userMessageId) &&
             canonicalId.matches(assistantMessageId) && digest.matches(ownerBinding) &&
             digest.matches(identityDigest) && digest.matches(lineageDigest) &&
-            sourceGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
+            sourceGeneration > 0 && coreOwnerGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
             nextAttemptAtMs >= 0 && (leaseUntilMs == null || leaseUntilMs >= 0) &&
             state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED") &&
             ((state == "CLAIMED" && leaseToken != null && leaseUntilMs != null) ||
@@ -300,6 +301,20 @@ interface HistoryDao {
     @Query("SELECT * FROM memory_runtime_outbox WHERE operationId = :operationId")
     suspend fun memoryRuntimeOperation(operationId: String): MemoryRuntimeOutboxRow?
 
+    @Query("SELECT * FROM memory_runtime_outbox WHERE identityDigest = :identityDigest AND state = 'ACKNOWLEDGED' LIMIT 1")
+    suspend fun acknowledgedMemoryRuntimeOperationForIdentityDigest(identityDigest: String): MemoryRuntimeOutboxRow?
+
+    @Query("""
+        SELECT * FROM memory_runtime_outbox
+        WHERE sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations
+            WHERE conversationId = memory_runtime_outbox.conversationId), 0)
+          AND ((state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
+               (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs))
+        ORDER BY CASE WHEN state = 'CLAIMED' THEN leaseUntilMs ELSE nextAttemptAtMs END, operationId
+        LIMIT :limit
+    """)
+    suspend fun dueMemoryRuntimeOperations(nowMs: Long, limit: Int): List<MemoryRuntimeOutboxRow>
+
     @Transaction
     suspend fun enqueueMemoryRuntimeOperation(row: MemoryRuntimeOutboxRow): Boolean {
         if (!row.isValid() || row.state != "PENDING" || row.attempts != 0 || row.leaseToken != null) return false
@@ -346,9 +361,10 @@ interface HistoryDao {
         identityDigest: String,
         lineageDigest: String,
         sourceGeneration: Long,
+        coreOwnerGeneration: Long,
         contractVersion: Int,
     ): Boolean = acknowledgeMemoryRuntimeOperationRows(
-        operationId, leaseToken, identityDigest, lineageDigest, sourceGeneration, contractVersion,
+        operationId, leaseToken, identityDigest, lineageDigest, sourceGeneration, coreOwnerGeneration, contractVersion,
     ) == 1
 
     @Query("""
@@ -383,7 +399,8 @@ interface HistoryDao {
         UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL
         WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
           AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest
-          AND sourceGeneration = :sourceGeneration AND contractVersion = :contractVersion
+          AND sourceGeneration = :sourceGeneration AND coreOwnerGeneration = :coreOwnerGeneration
+          AND contractVersion = :contractVersion
           AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
     """)
     suspend fun acknowledgeMemoryRuntimeOperationRows(
@@ -392,6 +409,7 @@ interface HistoryDao {
         identityDigest: String,
         lineageDigest: String,
         sourceGeneration: Long,
+        coreOwnerGeneration: Long,
         contractVersion: Int,
     ): Int
 
@@ -759,7 +777,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 12, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 13, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -768,7 +786,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
                 .build().also { instance = it }
         }
 
@@ -863,6 +881,11 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         internal val MIGRATION_11_12 = object : Migration(11, 12) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_generations (conversationId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, revokedBeforeGeneration INTEGER NOT NULL, PRIMARY KEY(conversationId))")
+            }
+        }
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN coreOwnerGeneration INTEGER NOT NULL DEFAULT 1")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {

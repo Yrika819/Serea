@@ -1,6 +1,8 @@
 //! Experimental, synthetic-only Android Core bootstrap. Not a product API.
 use serea_core::Core;
 use serea_event_bus::EventBus;
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+use serea_protocol::DataClass;
 use serea_protocol::{
     Clock, EpochMillis, ProtocolError, TimestampMs, UlidSource, UlidValue, ValueField,
     ValueRejection,
@@ -16,6 +18,9 @@ uniffi::setup_scaffolding!();
 
 #[cfg(feature = "s1b-diagnostic")]
 mod diagnostic_gate;
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+mod synthetic_memory_runtime;
 
 #[cfg(feature = "s1b-diagnostic")]
 #[uniffi::export]
@@ -42,6 +47,7 @@ pub enum BridgeError {
     StorageUnavailable,
     InvalidSyntheticInput,
     SyntheticConversationDeleted,
+    MemoryStaleGeneration,
     RecoveryFailed,
     Internal,
 }
@@ -51,6 +57,108 @@ impl std::fmt::Display for BridgeError {
     }
 }
 impl std::error::Error for BridgeError {}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_RUNTIME_OWNER: &str = "own_0123456789abcdef0123456789abcdef";
+
+/// Classification accepted by the feature-gated synthetic runtime identity preflight.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum MemoryRuntimeSourceClassification {
+    Public,
+    Personal,
+}
+
+/// Content-free Core identity metadata; it is not proof of Room source authenticity.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
+pub struct MemoryRuntimeOperationIdentity {
+    pub operation_id: String,
+    pub owner_binding: String,
+    pub identity_digest: String,
+    pub lineage_digest: String,
+    pub source_generation: u64,
+    pub contract_version: u32,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+impl std::fmt::Debug for MemoryRuntimeOperationIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryRuntimeOperationIdentity")
+            .field("operation_id", &"REDACTED")
+            .field("owner_binding", &"REDACTED")
+            .field("identity_digest", &"REDACTED")
+            .field("lineage_digest", &"REDACTED")
+            .field("source_generation", &self.source_generation)
+            .field("contract_version", &self.contract_version)
+            .finish()
+    }
+}
+
+/// Pure Core preflight used only by the synthetic integration variant. The host must first
+/// authenticate the Owner and verify the source records against durable encrypted Chat rows.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_runtime_identity(
+    conversation: String,
+    user_message: String,
+    assistant_message: String,
+    source_generation: u64,
+    contract_version: u32,
+    classification: MemoryRuntimeSourceClassification,
+) -> Result<MemoryRuntimeOperationIdentity, BridgeError> {
+    use serea_core::memory_contract::{
+        MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
+    };
+
+    if source_generation == 0 || contract_version == 0 {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    let class = match classification {
+        MemoryRuntimeSourceClassification::Public => DataClass::Public,
+        MemoryRuntimeSourceClassification::Personal => DataClass::Personal,
+    };
+    let owner = SYNTHETIC_RUNTIME_OWNER;
+    let source = MemorySourceMetadata::new(
+        owner,
+        &conversation,
+        &user_message,
+        class,
+        MemorySourceOrigin::UserAuthored,
+    )
+    .map_err(|_| BridgeError::InvalidSyntheticInput)?;
+    let preflight = preflight_memory_operation(
+        owner,
+        &conversation,
+        &user_message,
+        &assistant_message,
+        source_generation,
+        contract_version,
+        &[source],
+    )
+    .map_err(|_| BridgeError::InvalidSyntheticInput)?;
+    let identity_digest = hex_digest(preflight.identity().as_bytes());
+    Ok(MemoryRuntimeOperationIdentity {
+        operation_id: format!("memory-op-{identity_digest}"),
+        owner_binding: hex_digest(&preflight.owner_binding_digest()),
+        identity_digest,
+        lineage_digest: hex_digest(preflight.lineage_identity().as_bytes()),
+        source_generation,
+        contract_version,
+    })
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
 
 struct WallClock;
 impl Clock for WallClock {
@@ -725,6 +833,65 @@ pub fn synthetic_memory_forget_fixture(
 #[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
 #[path = "../tests/support/synthetic_memory_lifecycle.rs"]
 mod synthetic_memory_lifecycle_tests;
+
+#[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
+mod memory_runtime_identity_tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_core_derived_deterministic_and_binds_source_classification() {
+        let identity = || {
+            synthetic_memory_runtime_identity(
+                "synthetic-chat-a".into(),
+                "user-a".into(),
+                "assistant-a".into(),
+                7,
+                2,
+                MemoryRuntimeSourceClassification::Public,
+            )
+            .unwrap()
+        };
+        let first = identity();
+        let second = identity();
+        assert_eq!(first, second);
+        assert!(first.operation_id.starts_with("memory-op-"));
+        assert_eq!(first.identity_digest.len(), 64);
+        assert_eq!(first.lineage_digest.len(), 64);
+        let debug = format!("{first:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains(&first.identity_digest));
+        assert_eq!(first.owner_binding.len(), 64);
+
+        let personal = synthetic_memory_runtime_identity(
+            "synthetic-chat-a".into(),
+            "user-a".into(),
+            "assistant-a".into(),
+            7,
+            2,
+            MemoryRuntimeSourceClassification::Personal,
+        )
+        .unwrap();
+        assert_eq!(first.identity_digest, personal.identity_digest);
+        assert_ne!(first.lineage_digest, personal.lineage_digest);
+    }
+
+    #[test]
+    fn identity_rejects_non_synthetic_or_zero_generation_inputs() {
+        for (conversation, generation) in [("", 1), ("synthetic-chat-a", 0)] {
+            assert_eq!(
+                synthetic_memory_runtime_identity(
+                    conversation.into(),
+                    "user-a".into(),
+                    "assistant-a".into(),
+                    generation,
+                    2,
+                    MemoryRuntimeSourceClassification::Public,
+                ),
+                Err(BridgeError::InvalidSyntheticInput),
+            );
+        }
+    }
+}
 
 #[uniffi::export]
 pub fn close(handle: u64) -> Result<(), BridgeError> {

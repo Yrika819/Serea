@@ -207,6 +207,9 @@ jobs:
           - case_name: memory-management-api
             test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
             mode: instrumentation
+          - case_name: formal-memory-runtime-outbox
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: instrumentation
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

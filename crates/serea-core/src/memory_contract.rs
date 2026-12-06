@@ -340,8 +340,47 @@ impl fmt::Debug for MemoryListResult {
 pub struct MemorySearchResult {
     /// Results in backend-defined stable order.
     pub candidates: Vec<MemoryCandidate>,
+    /// Protected lifecycle metadata aligned with `candidates`, when available.
+    pub metadata: Vec<MemoryRecordMetadata>,
     /// Generation used by the backend's read fence.
     pub generation: u64,
+}
+
+impl MemorySearchResult {
+    /// Synthetic/test result without lifecycle metadata.
+    pub fn new(candidates: Vec<MemoryCandidate>, generation: u64) -> Result<Self, MemoryApiError> {
+        Self::build(candidates, Vec::new(), generation)
+    }
+
+    /// Protected result with lifecycle metadata aligned to each candidate.
+    pub fn new_with_metadata(
+        candidates: Vec<MemoryCandidate>,
+        metadata: Vec<MemoryRecordMetadata>,
+        generation: u64,
+    ) -> Result<Self, MemoryApiError> {
+        Self::build(candidates, metadata, generation)
+    }
+
+    fn build(
+        candidates: Vec<MemoryCandidate>,
+        metadata: Vec<MemoryRecordMetadata>,
+        generation: u64,
+    ) -> Result<Self, MemoryApiError> {
+        if generation == 0
+            || (!metadata.is_empty() && metadata.len() != candidates.len())
+            || metadata
+                .iter()
+                .zip(&candidates)
+                .any(|(metadata, candidate)| metadata.memory_id() != candidate.memory_id())
+        {
+            return Err(MemoryApiError::InvalidRequest);
+        }
+        Ok(Self {
+            candidates,
+            metadata,
+            generation,
+        })
+    }
 }
 
 /// Content-free Memory API failure. Backend errors must not include data.
@@ -475,6 +514,15 @@ impl<B: MemoryBackend> MemoryApi<B> {
             .any(|candidate| !candidate.is_bound_to(capability.owner_id()))
         {
             return Err(MemoryApiError::Unauthorized);
+        }
+        if (!result.metadata.is_empty() && result.metadata.len() != result.candidates.len())
+            || result
+                .metadata
+                .iter()
+                .zip(&result.candidates)
+                .any(|(metadata, candidate)| metadata.memory_id() != candidate.memory_id())
+        {
+            return Err(MemoryApiError::InvalidRequest);
         }
         Ok(result)
     }
@@ -1186,6 +1234,12 @@ impl MemoryOperationPreflight {
     /// Stable digest of the canonical, owner-bound source-reference set.
     pub fn lineage_identity(&self) -> MemoryLineageIdentity {
         self.lineage_identity
+    }
+
+    /// Digest binding the entire preflight to its canonical Owner identity.
+    /// Treat it as correlatable metadata; never log it by default.
+    pub fn owner_binding_digest(&self) -> [u8; 32] {
+        *self.source_metadata[0].owner_binding()
     }
 
     /// Conservative maximum sensitivity of the supplied eligible lineage.

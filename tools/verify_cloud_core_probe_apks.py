@@ -20,6 +20,8 @@ REQUIRED_METHODS = (
      "completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"),
     ("Lapp/serea/android/SyntheticMemoryManagementNativeIntegrationTest;",
      "genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration"),
+    ("Lapp/serea/android/SyntheticFormalMemoryRuntimeNativeIntegrationTest;",
+     "formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement"),
 )
 METHODS = tuple(
     descriptor.replace("/", ".").removesuffix(";").removeprefix("L") + "#" + name

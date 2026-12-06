@@ -346,6 +346,7 @@ impl MemoryBackend for SqliteTestBackend {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(MemorySearchResult {
             candidates,
+            metadata: Vec::new(),
             generation: request.generation(),
         })
     }

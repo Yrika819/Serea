@@ -1,0 +1,155 @@
+package app.serea.android
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.serea_android_bridge.MemoryRuntimeOperationIdentity
+
+class SyntheticFormalMemoryRuntimeTest {
+    @Test
+    fun identityPortAcceptsOnlyPersistedSyntheticSourceAndCreatesContentFreeRow() = runBlocking {
+        val history = FakeHistory(conversation("PENDING", SYNTHETIC_FORMAL_MEMORY_PROMPT))
+        var identityCalls = 0
+        val port = SyntheticFormalMemoryRuntimeIdentityPort(
+            history,
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+        ) { turn, generation ->
+            identityCalls++
+            identity(turn, generation)
+        }
+        val turn = CompletedTurnIdentity("conversation-fixture", "user-fixture", "assistant-fixture")
+
+        val row = port.identityFor(turn, 7)
+
+        assertEquals(1, identityCalls)
+        assertEquals("memory-op-${"d".repeat(64)}", row.operationId)
+        assertEquals("a".repeat(64), row.ownerBinding)
+        assertEquals(7, row.sourceGeneration)
+        assertEquals("b".repeat(64), row.identityDigest)
+        assertEquals("c".repeat(64), row.lineageDigest)
+        assertTrue(row.isValid())
+        assertTrue(row.toString().contains("REDACTED"))
+    }
+
+    @Test
+    fun ownerAuthorizationIsBoundAndSingleUseAfterPersistedTurnVerification() = runBlocking {
+        val history = FakeHistory(conversation("PENDING", SYNTHETIC_FORMAL_MEMORY_PROMPT))
+        val completedTurn = conversation("COMPLETED", SYNTHETIC_FORMAL_MEMORY_PROMPT).copy(
+            messages = conversation("COMPLETED", SYNTHETIC_FORMAL_MEMORY_PROMPT).messages + StoredMessage(
+                id = "assistant-fixture",
+                conversationId = "conversation-fixture",
+                role = MessageRole.ASSISTANT,
+                text = "Demo response",
+                classification = DataClassification.UNKNOWN,
+                createdAt = 2,
+                status = "COMPLETED",
+                origin = DataOrigin.MODEL_OUTPUT,
+                sourceLineage = setOf(DataOrigin.MODEL_OUTPUT, DataOrigin.USER_AUTHORED),
+            ),
+        )
+        val turn = CompletedTurnIdentity("conversation-fixture", "user-fixture", "assistant-fixture")
+        val row = SyntheticFormalMemoryRuntimeIdentityPort(
+            history,
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+        ) { t, g -> identity(t, g) }.identityFor(turn, 7)
+        history.value = completedTurn
+        val auth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
+            history,
+            MemoryRuntimeClock { 1_000 },
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+            SyntheticMemoryRuntimeIdentityNativePort { t, g -> identity(t, g) },
+        )
+
+        val capability = auth.authorize(row)
+
+        assertNotNull(capability)
+        val staleGenerationAuth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
+            history,
+            MemoryRuntimeClock { 1_000 },
+            SyntheticMemoryRuntimeCoreGenerationPort { row.coreOwnerGeneration + 1 },
+            SyntheticMemoryRuntimeIdentityNativePort { t, g -> identity(t, g) },
+        )
+        assertNull(staleGenerationAuth.authorize(row))
+        assertTrue(checkNotNull(capability).isBoundTo(row, 1_000))
+        assertEquals("synthetic-memory-register-v1", capability.consumeForCore(row, 1_000))
+        assertNull(capability.consumeForCore(row, 1_000))
+        assertFalse(capability.isBoundTo(row, 1_000))
+    }
+
+    @Test
+    fun wrongSourceAndStaleAssistantFailClosedBeforeNativeApply() = runBlocking {
+        var identityCalls = 0
+        val invalidHistory = FakeHistory(conversation("PENDING", "not the synthetic fixture"))
+        val port = SyntheticFormalMemoryRuntimeIdentityPort(
+            invalidHistory,
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+        ) { turn, generation ->
+            identityCalls++
+            identity(turn, generation)
+        }
+        val turn = CompletedTurnIdentity("conversation-fixture", "user-fixture", "assistant-fixture")
+        assertTrue(runCatching { port.identityFor(turn, 1) }.isFailure)
+        assertEquals(0, identityCalls)
+
+        val history = FakeHistory(conversation("PENDING", SYNTHETIC_FORMAL_MEMORY_PROMPT))
+        val row = SyntheticFormalMemoryRuntimeIdentityPort(
+            history,
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+        ) { t, g -> identity(t, g) }.identityFor(turn, 1)
+        history.value = conversation("COMPLETED", SYNTHETIC_FORMAL_MEMORY_PROMPT)
+        val auth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
+            history,
+            MemoryRuntimeClock { 1_000 },
+            SyntheticMemoryRuntimeCoreGenerationPort { 1L },
+            SyntheticMemoryRuntimeIdentityNativePort { t, g -> identity(t, g) },
+        )
+        assertNull(auth.authorize(row))
+    }
+
+    private fun identity(turn: CompletedTurnIdentity, generation: Long) = MemoryRuntimeOperationIdentity(
+        operationId = "memory-op-${"d".repeat(64)}",
+        ownerBinding = "a".repeat(64),
+        identityDigest = "b".repeat(64),
+        lineageDigest = "c".repeat(64),
+        sourceGeneration = generation.toULong(),
+        contractVersion = 1u,
+    ).also {
+        assertEquals("conversation-fixture", turn.conversationId)
+    }
+
+    private fun conversation(status: String, body: String) = StoredConversation(
+        id = "conversation-fixture",
+        title = "Synthetic conversation",
+        createdAt = 1,
+        updatedAt = 2,
+        modelId = "demo-local",
+        messages = listOf(
+            StoredMessage(
+                id = "user-fixture",
+                conversationId = "conversation-fixture",
+                role = MessageRole.USER,
+                text = body,
+                classification = DataClassification.UNKNOWN,
+                createdAt = 1,
+                status = status,
+                origin = DataOrigin.USER_AUTHORED,
+                sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            ),
+        ),
+    )
+
+    private class FakeHistory(var value: StoredConversation?) : ConversationHistoryPort {
+        override suspend fun list() = listOfNotNull(value)
+        override suspend fun get(id: String) = value?.takeIf { it.id == id }
+        override suspend fun addMessage(message: StoredMessage) = Unit
+        override suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String) = Unit
+        override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) = Unit
+        override suspend fun updateStatus(messageId: String, conversationId: String, status: String) = true
+        override suspend fun delete(id: String, now: Long) = Unit
+        override suspend fun deleteAll() = Unit
+    }
+}

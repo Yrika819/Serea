@@ -283,13 +283,13 @@ where
             .take(usize::from(request.limit()))
             .collect::<Vec<_>>();
         rows.sort_by(|left, right| left.0.memory_id().cmp(right.0.memory_id()));
-        Ok(MemorySearchResult {
-            candidates: rows
-                .iter()
+        MemorySearchResult::new_with_metadata(
+            rows.iter()
                 .map(|(candidate, _)| candidate.clone())
                 .collect(),
-            generation: request.generation(),
-        })
+            rows.iter().map(|(_, metadata)| metadata.clone()).collect(),
+            request.generation(),
+        )
     }
 
     fn list(
@@ -1048,6 +1048,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(results.candidates, vec![fixture().0]);
+        assert_eq!(results.metadata.len(), 1);
+        assert_eq!(results.metadata[0].memory_id(), "memory-coastal-walks");
+        assert_eq!(results.metadata[0].created_at_ms(), 1_000);
+        assert_eq!(
+            results.metadata[0].expires_at_ms(),
+            MemoryRetentionKind::Episodic
+                .expiry_from_creation_ms(1_000)
+                .unwrap(),
+        );
 
         let database_bytes = std::fs::read(database.path()).unwrap();
         assert!(

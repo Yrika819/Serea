@@ -139,7 +139,13 @@ class MainActivity : ComponentActivity() {
     }
     internal val chatViewModel: ChatViewModel by viewModels {
         val session = chatSession
-        ChatViewModel.factory(session.modelChatPort, session.historyRepository, session.usageRepository, completedTurnObserver = null)
+        ChatViewModel.factory(
+            session.modelChatPort,
+            session.historyRepository,
+            session.usageRepository,
+            completedTurnObserver = session.completedTurnObserver,
+            memoryRuntimeOutboxIdentityPort = session.memoryRuntimeOutboxIdentityPort,
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -161,6 +167,8 @@ class MainActivity : ComponentActivity() {
                         usage = usage,
                         diagnosticOnly = true,
                         cloudProbeChatWrapper = coreCloudWrapper,
+                        memoryManagementRepository = session.memoryManagementRepository
+                            ?: DisabledMemoryManagementRepository,
                     )
                 } else {
                     SereaAppShell(
@@ -961,10 +969,17 @@ internal class ChatViewModel(
             history: ConversationHistoryPort? = null,
             usage: UsageRepository? = null,
             completedTurnObserver: CompletedTurnObserver? = null,
+            memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                ChatViewModel(port, history, usage, completedTurnObserver = completedTurnObserver) as T
+                ChatViewModel(
+                    port,
+                    history,
+                    usage,
+                    completedTurnObserver = completedTurnObserver,
+                    memoryRuntimeOutboxIdentityPort = memoryRuntimeOutboxIdentityPort,
+                ) as T
         }
     }
 }

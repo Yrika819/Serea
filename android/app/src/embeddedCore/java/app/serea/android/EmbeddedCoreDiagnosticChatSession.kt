@@ -136,6 +136,8 @@ internal class EmbeddedCoreDiagnosticChatSessionProvider :
             historyRepository = session.historyRepository,
             usageRepository = null,
             embeddedCoreDiagnostic = true,
+            memoryManagementRepository = SyntheticMemoryManagementRepositoryFactoryLoader
+                .loadOrNull()?.create(session.modelChatPort),
         )
     }
 

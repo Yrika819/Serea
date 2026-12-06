@@ -198,6 +198,57 @@ data class SyntheticMemoryItemDeletionRow(
     val completedAtMs: Long?,
 )
 
+// Formal-runtime durable operation identity only. No Chat/Memory body or raw owner ID is persisted.
+@Entity(
+    tableName = "memory_runtime_outbox",
+    indices = [Index(value = ["state", "nextAttemptAtMs"]), Index(value = ["ownerBinding", "sourceGeneration"])],
+)
+data class MemoryRuntimeOutboxRow(
+    @PrimaryKey val operationId: String,
+    val ownerBinding: String,
+    val conversationId: String,
+    val userMessageId: String,
+    val assistantMessageId: String,
+    val sourceGeneration: Long,
+    @ColumnInfo(defaultValue = "1") val coreOwnerGeneration: Long = 1,
+    val contractVersion: Int,
+    val identityDigest: String,
+    val lineageDigest: String,
+    val state: String = "PENDING",
+    val attempts: Int = 0,
+    val nextAttemptAtMs: Long = 0,
+    val leaseToken: String? = null,
+    val leaseUntilMs: Long? = null,
+) {
+    internal fun isValid(): Boolean {
+        val canonicalId = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+        val digest = Regex("[0-9a-f]{64}")
+        return canonicalId.matches(operationId) && !operationId.startsWith("core-p7-dev-") &&
+            canonicalId.matches(conversationId) && canonicalId.matches(userMessageId) &&
+            canonicalId.matches(assistantMessageId) && digest.matches(ownerBinding) &&
+            digest.matches(identityDigest) && digest.matches(lineageDigest) &&
+            sourceGeneration > 0 && coreOwnerGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
+            nextAttemptAtMs >= 0 && (leaseUntilMs == null || leaseUntilMs >= 0) &&
+            state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED") &&
+            ((state == "CLAIMED" && leaseToken != null && leaseUntilMs != null) ||
+                (state != "CLAIMED" && leaseToken == null && leaseUntilMs == null))
+    }
+
+    override fun toString(): String = "MemoryRuntimeOutboxRow([REDACTED])"
+}
+
+/** Per-conversation source sequence plus a durable deletion replay fence. */
+@Entity(tableName = "memory_runtime_generations")
+data class MemoryRuntimeGenerationRow(
+    @PrimaryKey val conversationId: String,
+    val sourceGeneration: Long,
+    val revokedBeforeGeneration: Long,
+) {
+    init {
+        require(sourceGeneration >= 0 && revokedBeforeGeneration in 0..sourceGeneration)
+    }
+}
+
 enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
@@ -226,6 +277,151 @@ internal fun syntheticDeletionOperationId(
 
 @Dao
 interface HistoryDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMemoryRuntimeOutbox(row: MemoryRuntimeOutboxRow): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putMemoryRuntimeGeneration(row: MemoryRuntimeGenerationRow)
+
+    @Query("SELECT * FROM memory_runtime_generations WHERE conversationId = :conversationId")
+    suspend fun memoryRuntimeGeneration(conversationId: String): MemoryRuntimeGenerationRow?
+
+    @Transaction
+    suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String): Long? {
+        val current = memoryRuntimeGeneration(conversationId)?.sourceGeneration ?: 0L
+        return if (current == Long.MAX_VALUE) null else current + 1L
+    }
+
+    @Query("SELECT conversationId FROM memory_runtime_outbox UNION SELECT conversationId FROM memory_runtime_generations UNION SELECT id FROM conversations")
+    suspend fun memoryRuntimeConversationIds(): List<String>
+
+    @Query("UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL WHERE conversationId = :conversationId AND sourceGeneration < :revokedBeforeGeneration AND state IN ('PENDING','RETRY','CLAIMED')")
+    suspend fun revokeMemoryRuntimeOperationsForConversation(conversationId: String, revokedBeforeGeneration: Long): Int
+
+    @Query("SELECT * FROM memory_runtime_outbox WHERE operationId = :operationId")
+    suspend fun memoryRuntimeOperation(operationId: String): MemoryRuntimeOutboxRow?
+
+    @Query("SELECT * FROM memory_runtime_outbox WHERE conversationId = :conversationId ORDER BY sourceGeneration, operationId")
+    suspend fun memoryRuntimeOperationsForConversation(conversationId: String): List<MemoryRuntimeOutboxRow>
+
+    @Query("SELECT * FROM memory_runtime_outbox WHERE identityDigest = :identityDigest AND state = 'ACKNOWLEDGED' LIMIT 1")
+    suspend fun acknowledgedMemoryRuntimeOperationForIdentityDigest(identityDigest: String): MemoryRuntimeOutboxRow?
+
+    @Query("""
+        SELECT * FROM memory_runtime_outbox
+        WHERE sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations
+            WHERE conversationId = memory_runtime_outbox.conversationId), 0)
+          AND ((state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
+               (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs))
+        ORDER BY CASE WHEN state = 'CLAIMED' THEN leaseUntilMs ELSE nextAttemptAtMs END, operationId
+        LIMIT :limit
+    """)
+    suspend fun dueMemoryRuntimeOperations(nowMs: Long, limit: Int): List<MemoryRuntimeOutboxRow>
+
+    @Transaction
+    suspend fun enqueueMemoryRuntimeOperation(row: MemoryRuntimeOutboxRow): Boolean {
+        if (!row.isValid() || row.state != "PENDING" || row.attempts != 0 || row.leaseToken != null) return false
+        val inserted = insertMemoryRuntimeOutbox(row)
+        if (inserted != -1L) return true
+        return memoryRuntimeOperation(row.operationId) == row
+    }
+
+    @Query("""
+        UPDATE memory_runtime_outbox
+        SET state = 'CLAIMED', attempts = attempts + 1, leaseToken = :leaseToken, leaseUntilMs = :leaseUntilMs
+        WHERE operationId = :operationId AND (
+          (state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
+          (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs)
+        )
+          AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
+    """)
+    suspend fun claimMemoryRuntimeOperationRow(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): Int
+
+    @Transaction
+    suspend fun claimMemoryRuntimeOperation(
+        operationId: String,
+        nowMs: Long,
+        leaseToken: String,
+        leaseUntilMs: Long,
+    ): MemoryRuntimeOutboxRow? {
+        if (!Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(operationId) ||
+            !Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(leaseToken) ||
+            nowMs < 0 || leaseUntilMs <= nowMs) return null
+        val pending = memoryRuntimeOperation(operationId) ?: return null
+        val revokedBefore = memoryRuntimeGeneration(pending.conversationId)?.revokedBeforeGeneration ?: 0L
+        if (pending.sourceGeneration < revokedBefore) {
+            revokeMemoryRuntimeOperationsForConversation(pending.conversationId, revokedBefore)
+            return null
+        }
+        if (claimMemoryRuntimeOperationRow(operationId, nowMs, leaseToken, leaseUntilMs) != 1) return null
+        return memoryRuntimeOperation(operationId)
+    }
+
+    @Transaction
+    suspend fun acknowledgeMemoryRuntimeOperation(
+        operationId: String,
+        leaseToken: String,
+        identityDigest: String,
+        lineageDigest: String,
+        sourceGeneration: Long,
+        coreOwnerGeneration: Long,
+        contractVersion: Int,
+    ): Boolean = acknowledgeMemoryRuntimeOperationRows(
+        operationId, leaseToken, identityDigest, lineageDigest, sourceGeneration, coreOwnerGeneration, contractVersion,
+    ) == 1
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'RETRY', nextAttemptAtMs = :nextAttemptAtMs,
+          leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+          AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
+    """)
+    suspend fun retryMemoryRuntimeOperationRow(
+        operationId: String,
+        leaseToken: String,
+        nextAttemptAtMs: Long,
+    ): Int
+
+    suspend fun retryMemoryRuntimeOperation(
+        operationId: String,
+        leaseToken: String,
+        nextAttemptAtMs: Long,
+    ): Boolean = nextAttemptAtMs >= 0 &&
+        retryMemoryRuntimeOperationRow(operationId, leaseToken, nextAttemptAtMs) == 1
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+    """)
+    suspend fun revokeMemoryRuntimeOperationRow(operationId: String, leaseToken: String): Int
+
+    suspend fun revokeMemoryRuntimeOperation(operationId: String, leaseToken: String): Boolean =
+        revokeMemoryRuntimeOperationRow(operationId, leaseToken) == 1
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
+          AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest
+          AND sourceGeneration = :sourceGeneration AND coreOwnerGeneration = :coreOwnerGeneration
+          AND contractVersion = :contractVersion
+          AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
+    """)
+    suspend fun acknowledgeMemoryRuntimeOperationRows(
+        operationId: String,
+        leaseToken: String,
+        identityDigest: String,
+        lineageDigest: String,
+        sourceGeneration: Long,
+        coreOwnerGeneration: Long,
+        contractVersion: Int,
+    ): Int
+
+    @Query("""
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        WHERE ownerBinding = :ownerBinding AND sourceGeneration < :revokedBeforeGeneration
+          AND state IN ('PENDING','RETRY','CLAIMED')
+    """)
+    suspend fun revokeMemoryRuntimeOperations(ownerBinding: String, revokedBeforeGeneration: Long): Int
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
@@ -484,7 +680,12 @@ interface HistoryDao {
     @Query("DELETE FROM completed_turn_outbox")
     suspend fun deleteAllCompletedTurns()
     @Transaction
-    suspend fun completePendingTurn(userMessageId: String, assistant: MessageRow, recordCompletion: Boolean = false) {
+    suspend fun completePendingTurn(
+        userMessageId: String,
+        assistant: MessageRow,
+        recordCompletion: Boolean = false,
+        memoryRuntimeOperation: MemoryRuntimeOutboxRow? = null,
+    ) {
         val conversation = conversation(assistant.conversationId)
             ?: throw IllegalArgumentException("Conversation does not exist")
         val userMessage = messages(assistant.conversationId).firstOrNull { it.id == userMessageId }
@@ -515,17 +716,50 @@ interface HistoryDao {
             }
             refillSyntheticOutbox()
         }
+        memoryRuntimeOperation?.let { row ->
+            check(row.matchesCompletedTurn(
+                CompletedTurnIdentity(assistant.conversationId, userMessageId, assistant.id),
+                row.sourceGeneration,
+            )) { "Memory runtime identity does not match the completed Chat turn" }
+            val previous = memoryRuntimeGeneration(assistant.conversationId)
+            val nextGeneration = previous?.sourceGeneration?.let { current ->
+                check(current < Long.MAX_VALUE) { "Memory runtime source generation exhausted" }
+                current + 1L
+            } ?: 1L
+            check(row.sourceGeneration == nextGeneration) { "Memory runtime source generation changed" }
+            putMemoryRuntimeGeneration(
+                MemoryRuntimeGenerationRow(
+                    assistant.conversationId,
+                    nextGeneration,
+                    previous?.revokedBeforeGeneration ?: 0L,
+                ),
+            )
+            val inserted = insertMemoryRuntimeOutbox(row)
+            check(inserted != -1L || memoryRuntimeOperation(row.operationId) == row) {
+                "Memory runtime operation identity conflict"
+            }
+        }
     }
     @Query("UPDATE conversations SET deletedAt = :at, updatedAt = :at WHERE id = :id") suspend fun deleteConversation(id: String, at: Long)
     @Query("DELETE FROM conversations") suspend fun deleteAllConversations()
     @Query("DELETE FROM messages WHERE conversationId = :id") suspend fun deleteMessages(id: String)
     @Query("DELETE FROM messages") suspend fun deleteAllMessages()
+    suspend fun advanceMemoryRuntimeDeletionFence(conversationId: String) {
+        val previous = memoryRuntimeGeneration(conversationId)
+        val current = previous?.sourceGeneration ?: 0L
+        check(current < Long.MAX_VALUE) { "Memory runtime source generation exhausted" }
+        val tombstone = current + 1L
+        putMemoryRuntimeGeneration(MemoryRuntimeGenerationRow(conversationId, tombstone, tombstone))
+        revokeMemoryRuntimeOperationsForConversation(conversationId, tombstone)
+    }
     @Transaction suspend fun deleteConversationAndMessages(id: String, at: Long) {
+        advanceMemoryRuntimeDeletionFence(id)
         deleteCompletedTurns(id)
         deleteConversation(id, at)
         deleteMessages(id)
     }
     @Transaction suspend fun deleteAllHistory() {
+        memoryRuntimeConversationIds().forEach { advanceMemoryRuntimeDeletionFence(it) }
         deleteAllCompletedTurns()
         deleteAllMessages()
         deleteAllConversations()
@@ -546,7 +780,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 10, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 13, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -555,7 +789,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
                 .build().also { instance = it }
         }
 
@@ -640,6 +874,23 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
                 db.execSQL("CREATE TABLE IF NOT EXISTS synthetic_memory_item_deletions (memoryId TEXT NOT NULL, sourceConversationId TEXT NOT NULL, operationId TEXT NOT NULL, requestedAtMs INTEGER NOT NULL, state TEXT NOT NULL, completedAtMs INTEGER, PRIMARY KEY(memoryId))")
             }
         }
+        internal val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_outbox (operationId TEXT NOT NULL, ownerBinding TEXT NOT NULL, conversationId TEXT NOT NULL, userMessageId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, contractVersion INTEGER NOT NULL, identityDigest TEXT NOT NULL, lineageDigest TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(operationId))")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_outbox_state_nextAttemptAtMs ON memory_runtime_outbox(state, nextAttemptAtMs)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_outbox_ownerBinding_sourceGeneration ON memory_runtime_outbox(ownerBinding, sourceGeneration)")
+            }
+        }
+        internal val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_generations (conversationId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, revokedBeforeGeneration INTEGER NOT NULL, PRIMARY KEY(conversationId))")
+            }
+        }
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN coreOwnerGeneration INTEGER NOT NULL DEFAULT 1")
+            }
+        }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(database: SupportSQLiteDatabase) {
                 // Legacy rows have no authenticated lineage. The sentinel is interpreted through
@@ -664,6 +915,13 @@ internal interface ConversationHistoryPort {
     suspend fun addMessage(message: StoredMessage)
     suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String = "demo-local")
     suspend fun completeTurn(userMessageId: String, assistant: StoredMessage)
+    suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String): Long? = null
+    /** Returns true only when Chat completion and outbox admission commit atomically. */
+    suspend fun completeTurnWithMemoryRuntimeOperation(
+        userMessageId: String,
+        assistant: StoredMessage,
+        operation: MemoryRuntimeOutboxRow,
+    ): Boolean = false
     suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean
     suspend fun delete(id: String, now: Long = System.currentTimeMillis())
     suspend fun deleteAll()
@@ -695,15 +953,37 @@ internal class ConversationRepository(
                 encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage")),
         )
     }
+    override suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String): Long? =
+        dao.nextMemoryRuntimeSourceGeneration(conversationId)
+
     override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) {
         require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
-        dao.completePendingTurn(userMessageId, MessageRow(
-            assistant.id, assistant.conversationId, assistant.role.name,
-            encrypt(assistant.text, historyMessageBodyAad(assistant.id)), assistant.classification.name,
-            assistant.createdAt, assistant.status, origin = assistant.origin.name,
-            encryptedSourceLineage = encrypt(encodeSourceLineage(assistant.sourceLineage), "message:${assistant.id}:lineage"),
-        ), recordCompletion = recordSyntheticCompletions)
+        dao.completePendingTurn(
+            userMessageId,
+            encryptedMessageRow(assistant),
+            recordCompletion = recordSyntheticCompletions,
+        )
     }
+    override suspend fun completeTurnWithMemoryRuntimeOperation(
+        userMessageId: String,
+        assistant: StoredMessage,
+        operation: MemoryRuntimeOutboxRow,
+    ): Boolean {
+        require(assistant.role == MessageRole.ASSISTANT && assistant.status == "COMPLETED")
+        dao.completePendingTurn(
+            userMessageId,
+            encryptedMessageRow(assistant),
+            recordCompletion = recordSyntheticCompletions,
+            memoryRuntimeOperation = operation,
+        )
+        return true
+    }
+    private fun encryptedMessageRow(message: StoredMessage): MessageRow = MessageRow(
+        message.id, message.conversationId, message.role.name,
+        encrypt(message.text, historyMessageBodyAad(message.id)), message.classification.name,
+        message.createdAt, message.status, origin = message.origin.name,
+        encryptedSourceLineage = encrypt(encodeSourceLineage(message.sourceLineage), "message:${message.id}:lineage"),
+    )
     override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
         require(status in setOf("COMPLETED", "FAILED", "OUTCOME_UNKNOWN"))
         val updated = dao.transitionPendingMessage(messageId, conversationId, status)

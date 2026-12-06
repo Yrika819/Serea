@@ -33,6 +33,7 @@ class ChatViewModelTest {
         sourceConversation: String = "source-conversation-a",
         text: String = "Synthetic remembered preference",
         classification: DataClassification = DataClassification.PERSONAL,
+        family: MemoryContextContractFamily = MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE,
     ): ContextMessage {
         val sourceMessageId = "memory-source-message"
         return ContextMessage(
@@ -43,11 +44,15 @@ class ChatViewModelTest {
             origin = DataOrigin.MEMORY,
             conversationId = sourceConversation,
             sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
-            memoryId = "mem-${"d".repeat(64)}",
+            memoryId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                "mem-${"d".repeat(64)}"
+            } else "memory-${"d".repeat(64)}-0",
             sourceConversationId = sourceConversation,
             memoryProvenance = MemoryContextProvenance(
                 ownerId = "own_${"0".repeat(31)}1",
-                operationId = "core-p7-dev-${"a".repeat(64)}",
+                operationId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                    "core-p7-dev-${"a".repeat(64)}"
+                } else "memory-op-${"a".repeat(32)}",
                 identityDigest = "b".repeat(64),
                 lineageDigest = "c".repeat(64),
                 sourceConversationId = sourceConversation,
@@ -59,6 +64,7 @@ class ChatViewModelTest {
                 sourceOrigin = DataOrigin.USER_AUTHORED,
                 expiresAtMillis = Long.MAX_VALUE,
                 contentSha256 = sha256Utf8(text),
+                contractFamily = family,
             ),
         )
     }
@@ -68,9 +74,11 @@ class ChatViewModelTest {
         val releaseComplete = kotlinx.coroutines.CompletableDeferred<Unit>()
         var persistedUser: StoredMessage? = null
         var persistedAssistant: StoredMessage? = null
+        var persistedMemoryRuntimeOperation: MemoryRuntimeOutboxRow? = null
         var getCalls = 0
 
         override suspend fun list() = emptyList<StoredConversation>()
+        override suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String) = 1L
         override suspend fun get(id: String): StoredConversation? {
             getCalls += 1
             return null
@@ -85,6 +93,19 @@ class ChatViewModelTest {
             releaseComplete.await()
             persistedUser = persistedUser?.copy(status = "COMPLETED")
             persistedAssistant = assistant
+        }
+        override suspend fun completeTurnWithMemoryRuntimeOperation(
+            userMessageId: String,
+            assistant: StoredMessage,
+            operation: MemoryRuntimeOutboxRow,
+        ): Boolean {
+            if (failCompleteTurn) error("simulated atomic completion failure")
+            completeStarted.complete(Unit)
+            releaseComplete.await()
+            persistedUser = persistedUser?.copy(status = "COMPLETED")
+            persistedAssistant = assistant
+            persistedMemoryRuntimeOperation = operation
+            return true
         }
         override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
             persistedUser = persistedUser?.copy(status = status)
@@ -157,6 +178,22 @@ class ChatViewModelTest {
             },
             historyRepository = history,
             completedTurnObserver = CompletedTurnObserver { observed += it },
+            memoryRuntimeOutboxIdentityPort = MemoryRuntimeOutboxIdentityPort { turn, sourceGeneration ->
+                MemoryRuntimeOutboxRow(
+                    operationId = turn.assistantMessageId,
+                    ownerBinding = "a".repeat(64),
+                    conversationId = turn.conversationId,
+                    userMessageId = turn.userMessageId,
+                    assistantMessageId = turn.assistantMessageId,
+                    sourceGeneration = sourceGeneration,
+                    contractVersion = 1,
+                    identityDigest = "b".repeat(64),
+                    lineageDigest = "c".repeat(64),
+                    nextAttemptAtMs = 0,
+                    attempts = 0,
+                    state = "PENDING",
+                )
+            },
             initialConversation = Conversation(id = "observer-conversation"),
         )
         vm.updateInput("hello")
@@ -166,11 +203,14 @@ class ChatViewModelTest {
 
         assertTrue(observed.isEmpty())
         assertEquals(null, history.persistedAssistant)
+        assertEquals(null, history.persistedMemoryRuntimeOperation)
 
         history.releaseComplete.complete(Unit)
         advanceUntilIdle()
 
         assertEquals(1, observed.size)
+        assertEquals(observed.single().assistantMessageId, history.persistedMemoryRuntimeOperation?.assistantMessageId)
+        assertEquals(observed.single().conversationId, history.persistedMemoryRuntimeOperation?.conversationId)
         assertEquals(
             CompletedTurnIdentity(
                 conversationId = vm.state.value.conversation.id,
@@ -263,7 +303,10 @@ class ChatViewModelTest {
 
     @Test fun suppliedMemoryContextIsSentOnlyThroughTheBoundedChatRequest() = runTest(dispatcher) {
         val requests = mutableListOf<ModelChatRequest>()
-        val memory = trustedMemoryContext(targetConversation = "memory-follow-up")
+        val memory = trustedMemoryContext(
+            targetConversation = "memory-follow-up",
+            family = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+        )
         val vm = ChatViewModel(
             modelChat = object : ModelChatPort {
                 override suspend fun send(request: ModelChatRequest): ModelChatResponse {

@@ -491,7 +491,7 @@ if [[ "$sdk_ok" == true ]]; then
           run_diagnostic_stage calendar-class app.serea.android.SereaAppShellTest 900 19 '' || diagnostics_result=1
         fi
         if [[ "$diagnostics_result" -eq 0 ]]; then
-          run_diagnostic_stage chat-screen-class app.serea.android.ChatScreenTest 900 16 '' || diagnostics_result=1
+          run_diagnostic_stage chat-screen-class app.serea.android.ChatScreenTest 900 17 '' || diagnostics_result=1
         fi
       else
         consent_recreation_test='app.serea.android.googleauth.PrivateGoogleConsentRelayInstrumentationTest#relayRecreationDoesNotRelaunchOrLoseTheInFlightIdentity'
@@ -523,7 +523,7 @@ TESTS
           run_diagnostic_stage calendar-class app.serea.android.SereaAppShellTest 900 19 '' || diagnostics_result=1
         fi
         if [[ "$diagnostics_result" -eq 0 ]]; then
-          run_diagnostic_stage chat-screen-class app.serea.android.ChatScreenTest 900 16 '' || diagnostics_result=1
+          run_diagnostic_stage chat-screen-class app.serea.android.ChatScreenTest 900 17 '' || diagnostics_result=1
         fi
       fi
       if [[ "$diagnostics_result" -eq 0 ]]; then
@@ -577,7 +577,7 @@ TESTS
       else
         gradle_result=1
         if [[ "$diagnostics_result" -ne 0 ]]; then
-          echo "Full 114-test instrumentation was NOT_RUN because a bounded diagnostic stage failed; see stages/ evidence." \
+          echo "Full 126-test instrumentation was NOT_RUN because a bounded diagnostic stage failed; see stages/ evidence." \
             > "$evidence/junit-verification.log"
           printf 'NOT_RUN\n' > "$evidence/instrumentation-status.txt"
         else
@@ -660,14 +660,14 @@ TESTS
 
   if [[ -d "$evidence/junit" ]]; then
     python3 "$tool_dir/verify_android_instrumentation.py" "$evidence/junit" \
-      --source-root app/src/androidTest/java --minimum 114 --exact-count 114 \
+      --source-root app/src/androidTest/java --minimum 126 --exact-count 126 \
       --required-test-manifest "$tool_dir/android-instrumentation-required-tests.txt" \
       --additional-test-manifest "$tool_dir/android-instrumentation-additional-tests.txt" \
       --non-required-test-manifest app/src/androidTest/assets/serea-non-required-test-identities.txt \
-      --required-count 103 --additional-count 11 \
+      --required-count 104 --additional-count 22 \
       --api-level "$api_level" --profile-verifier-log "$evidence/logcat-live.txt" \
       --require-class app.serea.android.EncryptedHistoryTest=17 \
-      --require-class app.serea.android.ChatScreenTest=16 \
+      --require-class app.serea.android.ChatScreenTest=17 \
       --require-class app.serea.android.ChatHttpE2ETest=4 \
       --require-class app.serea.android.UsageLedgerDatabaseTest=12 \
       --require-class app.serea.android.tasks.TasksDatabaseTest=6 \

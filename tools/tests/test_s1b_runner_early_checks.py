@@ -41,12 +41,13 @@ class EarlyRunnerChecksTest(unittest.TestCase):
             self.assertIn(guard, start)
         self.assertLess(start.index("check(marker.renameTo(claimedMarker))"), start.index("super.onStart()"))
 
-    def test_campaign_allowlist_contains_only_approved_ownership_and_chat_candidates(self):
+    def test_campaign_allowlist_contains_only_approved_synthetic_candidates(self):
         approved_methods = (
             '"app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement"',
             '"app.serea.android.EmbeddedCoreDiagnosticChatUiTest#diagnosticChatUsesCoreMockAcrossRecreationAndCleansUp"',
             '"app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"',
             '"app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"',
+            '"app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration"',
         )
         for method in approved_methods:
             self.assertIn(method, SOURCE)

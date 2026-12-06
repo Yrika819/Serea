@@ -334,6 +334,11 @@ android {
                 else -> "src/isolated/AndroidManifest.xml"
             })
         }
+        if (syntheticMemoryIntegrationDev) {
+            getByName("androidTest") {
+                java.srcDir("src/syntheticMemoryIntegrationDevAndroidTest/java")
+            }
+        }
         if (embeddedCoreOptIn) {
             getByName("isolated") {
                 java.srcDir("src/embeddedCore/java")

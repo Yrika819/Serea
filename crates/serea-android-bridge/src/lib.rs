@@ -1,6 +1,8 @@
 //! Experimental, synthetic-only Android Core bootstrap. Not a product API.
 use serea_core::Core;
 use serea_event_bus::EventBus;
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+use serea_protocol::DataClass;
 use serea_protocol::{
     Clock, EpochMillis, ProtocolError, TimestampMs, UlidSource, UlidValue, ValueField,
     ValueRejection,
@@ -16,6 +18,9 @@ uniffi::setup_scaffolding!();
 
 #[cfg(feature = "s1b-diagnostic")]
 mod diagnostic_gate;
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+mod synthetic_memory_runtime;
 
 #[cfg(feature = "s1b-diagnostic")]
 #[uniffi::export]
@@ -42,6 +47,7 @@ pub enum BridgeError {
     StorageUnavailable,
     InvalidSyntheticInput,
     SyntheticConversationDeleted,
+    MemoryStaleGeneration,
     RecoveryFailed,
     Internal,
 }
@@ -51,6 +57,108 @@ impl std::fmt::Display for BridgeError {
     }
 }
 impl std::error::Error for BridgeError {}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_RUNTIME_OWNER: &str = "own_0123456789abcdef0123456789abcdef";
+
+/// Classification accepted by the feature-gated synthetic runtime identity preflight.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum MemoryRuntimeSourceClassification {
+    Public,
+    Personal,
+}
+
+/// Content-free Core identity metadata; it is not proof of Room source authenticity.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
+pub struct MemoryRuntimeOperationIdentity {
+    pub operation_id: String,
+    pub owner_binding: String,
+    pub identity_digest: String,
+    pub lineage_digest: String,
+    pub source_generation: u64,
+    pub contract_version: u32,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+impl std::fmt::Debug for MemoryRuntimeOperationIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryRuntimeOperationIdentity")
+            .field("operation_id", &"REDACTED")
+            .field("owner_binding", &"REDACTED")
+            .field("identity_digest", &"REDACTED")
+            .field("lineage_digest", &"REDACTED")
+            .field("source_generation", &self.source_generation)
+            .field("contract_version", &self.contract_version)
+            .finish()
+    }
+}
+
+/// Pure Core preflight used only by the synthetic integration variant. The host must first
+/// authenticate the Owner and verify the source records against durable encrypted Chat rows.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_runtime_identity(
+    conversation: String,
+    user_message: String,
+    assistant_message: String,
+    source_generation: u64,
+    contract_version: u32,
+    classification: MemoryRuntimeSourceClassification,
+) -> Result<MemoryRuntimeOperationIdentity, BridgeError> {
+    use serea_core::memory_contract::{
+        MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
+    };
+
+    if source_generation == 0 || contract_version == 0 {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    let class = match classification {
+        MemoryRuntimeSourceClassification::Public => DataClass::Public,
+        MemoryRuntimeSourceClassification::Personal => DataClass::Personal,
+    };
+    let owner = SYNTHETIC_RUNTIME_OWNER;
+    let source = MemorySourceMetadata::new(
+        owner,
+        &conversation,
+        &user_message,
+        class,
+        MemorySourceOrigin::UserAuthored,
+    )
+    .map_err(|_| BridgeError::InvalidSyntheticInput)?;
+    let preflight = preflight_memory_operation(
+        owner,
+        &conversation,
+        &user_message,
+        &assistant_message,
+        source_generation,
+        contract_version,
+        &[source],
+    )
+    .map_err(|_| BridgeError::InvalidSyntheticInput)?;
+    let identity_digest = hex_digest(preflight.identity().as_bytes());
+    Ok(MemoryRuntimeOperationIdentity {
+        operation_id: format!("memory-op-{identity_digest}"),
+        owner_binding: hex_digest(&preflight.owner_binding_digest()),
+        identity_digest,
+        lineage_digest: hex_digest(preflight.lineage_identity().as_bytes()),
+        source_generation,
+        contract_version,
+    })
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
 
 struct WallClock;
 impl Clock for WallClock {
@@ -458,6 +566,261 @@ pub fn synthetic_memory_delete_conversation(
 }
 
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_SEED_TOKEN: &str = "gate-c-memory-api-seed-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_LIST_TOKEN: &str = "gate-c-memory-api-list-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_SEARCH_TOKEN: &str = "gate-c-memory-api-search-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_DELETE_TOKEN: &str = "gate-c-memory-api-delete-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_SOURCE_DELETE_TOKEN: &str = "gate-c-memory-api-source-delete-v1";
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+const SYNTHETIC_MEMORY_API_FORGET_TOKEN: &str = "gate-c-memory-api-forget-v1";
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryApiRecord {
+    pub memory_id: String,
+    pub summary: String,
+    pub kind: String,
+    pub classification: String,
+    pub created_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryApiSnapshot {
+    pub generation: u64,
+    pub records: Vec<SyntheticMemoryApiRecord>,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyntheticMemoryApiMutationKind {
+    Applied,
+    Stale,
+    Unauthorized,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyntheticMemoryApiMutation {
+    pub kind: SyntheticMemoryApiMutationKind,
+    pub generation: Option<u64>,
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn synthetic_memory_api_mutation(
+    result: Result<u64, serea_core::memory_contract::MemoryApiError>,
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
+    use serea_core::memory_contract::MemoryApiError;
+    match result {
+        Ok(generation) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Applied,
+            generation: Some(generation),
+        }),
+        Err(MemoryApiError::StaleGeneration) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Stale,
+            generation: None,
+        }),
+        Err(MemoryApiError::Unauthorized) => Ok(SyntheticMemoryApiMutation {
+            kind: SyntheticMemoryApiMutationKind::Unauthorized,
+            generation: None,
+        }),
+        Err(MemoryApiError::Storage) => Err(BridgeError::StorageUnavailable),
+        Err(MemoryApiError::InvalidRequest | MemoryApiError::ReceiptMismatch) => {
+            Err(BridgeError::InvalidSyntheticInput)
+        }
+    }
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn validate_synthetic_memory_api_token(
+    token: &str,
+    purpose: serea_core::memory_contract::MemoryAuthorizationPurpose,
+) -> Result<(), BridgeError> {
+    use serea_core::memory_contract::MemoryAuthorizationPurpose as Purpose;
+    let expected = match purpose {
+        Purpose::MemoryRegister => SYNTHETIC_MEMORY_API_SEED_TOKEN,
+        Purpose::MemoryList => SYNTHETIC_MEMORY_API_LIST_TOKEN,
+        Purpose::MemorySearch => SYNTHETIC_MEMORY_API_SEARCH_TOKEN,
+        Purpose::MemoryDelete => SYNTHETIC_MEMORY_API_DELETE_TOKEN,
+        Purpose::MemorySourceDelete => SYNTHETIC_MEMORY_API_SOURCE_DELETE_TOKEN,
+        Purpose::MemoryForget => SYNTHETIC_MEMORY_API_FORGET_TOKEN,
+        Purpose::MemoryExtract => return Err(BridgeError::InvalidSyntheticInput),
+    };
+    if token == expected {
+        Ok(())
+    } else {
+        Err(BridgeError::InvalidSyntheticInput)
+    }
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn with_protected_memory_api<T>(
+    handle: u64,
+    operation: impl FnOnce(
+        &mut serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev,
+    ) -> Result<T, BridgeError>,
+) -> Result<T, BridgeError> {
+    let state = STATE.lock().map_err(|_| BridgeError::Internal)?;
+    let (_, _, _, path) = state
+        .current
+        .as_ref()
+        .filter(|(current, _, _, _)| *current == handle)
+        .ok_or(BridgeError::InvalidHandle)?;
+    let database = format!("{path}.protected-memory-api.sqlite");
+    let mut api = serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev::open(
+        std::path::Path::new(&database),
+    )
+    .map_err(|_| BridgeError::StorageUnavailable)?;
+    operation(&mut api)
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+fn synthetic_memory_api_snapshot(
+    api: &mut serea_core::synthetic_memory_api_dev::SyntheticMemoryApiDev,
+    capability_token: &str,
+    query: Option<&str>,
+) -> Result<SyntheticMemoryApiSnapshot, BridgeError> {
+    use serea_core::memory_contract::MemoryAuthorizationPurpose;
+    validate_synthetic_memory_api_token(
+        capability_token,
+        if query.is_some() {
+            MemoryAuthorizationPurpose::MemorySearch
+        } else {
+            MemoryAuthorizationPurpose::MemoryList
+        },
+    )?;
+    let generation = api
+        .current_generation()
+        .map_err(|_| BridgeError::StorageUnavailable)?;
+    let listed = api
+        .list(generation, 100)
+        .map_err(|_| BridgeError::StorageUnavailable)?;
+    let candidates = if let Some(query) = query {
+        api.search(query, generation, 100)
+            .map_err(|_| BridgeError::StorageUnavailable)?
+            .candidates
+    } else {
+        listed.candidates().to_vec()
+    };
+    let records = candidates
+        .into_iter()
+        .map(|candidate| {
+            let metadata = listed
+                .metadata()
+                .iter()
+                .find(|metadata| metadata.memory_id() == candidate.memory_id())
+                .ok_or(BridgeError::StorageUnavailable)?;
+            Ok(SyntheticMemoryApiRecord {
+                memory_id: candidate.memory_id().to_owned(),
+                summary: candidate.body().to_owned(),
+                kind: format!("{:?}", candidate.kind()).to_uppercase(),
+                classification: format!("{:?}", candidate.classification()).to_uppercase(),
+                created_at_ms: Some(metadata.created_at_ms()),
+                expires_at_ms: Some(metadata.expires_at_ms()),
+            })
+        })
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    Ok(SyntheticMemoryApiSnapshot {
+        generation,
+        records,
+    })
+}
+
+/// Insert two fixed synthetic candidates through the generic formal Memory API.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_api_seed_fixture(
+    handle: u64,
+    capability_token: String,
+) -> Result<u64, BridgeError> {
+    validate_synthetic_memory_api_token(
+        &capability_token,
+        serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryRegister,
+    )?;
+    with_protected_memory_api(handle, |api| {
+        api.seed_fixture()
+            .map_err(|_| BridgeError::StorageUnavailable)
+    })
+}
+
+/// List only the fixed synthetic Owner fixture through `MemoryApi`.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_api_list_fixture(
+    handle: u64,
+    capability_token: String,
+) -> Result<SyntheticMemoryApiSnapshot, BridgeError> {
+    with_protected_memory_api(handle, |api| {
+        synthetic_memory_api_snapshot(api, &capability_token, None)
+    })
+}
+
+/// Search the fixed synthetic Owner fixture through `MemoryApi`.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_api_search_fixture(
+    handle: u64,
+    capability_token: String,
+    query: String,
+) -> Result<SyntheticMemoryApiSnapshot, BridgeError> {
+    if !["Kyoto", "synthetic"]
+        .iter()
+        .any(|allowed| query.eq_ignore_ascii_case(allowed))
+    {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    with_protected_memory_api(handle, |api| {
+        synthetic_memory_api_snapshot(api, &capability_token, Some(&query))
+    })
+}
+
+/// Delete one fixture item with the caller's expected Owner generation.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_api_delete_fixture(
+    handle: u64,
+    capability_token: String,
+    memory_id: String,
+    expected_generation: u64,
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
+    if !matches!(
+        memory_id.as_str(),
+        "memory-synthetic-kyoto" | "memory-synthetic-quiet"
+    ) {
+        return Err(BridgeError::InvalidSyntheticInput);
+    }
+    validate_synthetic_memory_api_token(
+        &capability_token,
+        serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryDelete,
+    )?;
+    with_protected_memory_api(handle, |api| {
+        synthetic_memory_api_mutation(api.delete(&memory_id, expected_generation))
+    })
+}
+
+/// Forget all items for the fixed synthetic Owner with a generation fence.
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
+#[uniffi::export]
+pub fn synthetic_memory_api_forget_fixture(
+    handle: u64,
+    capability_token: String,
+    expected_generation: u64,
+) -> Result<SyntheticMemoryApiMutation, BridgeError> {
+    validate_synthetic_memory_api_token(
+        &capability_token,
+        serea_core::memory_contract::MemoryAuthorizationPurpose::MemoryForget,
+    )?;
+    with_protected_memory_api(handle, |api| {
+        synthetic_memory_api_mutation(api.forget(expected_generation))
+    })
+}
+
+#[cfg(feature = "chat-memory-synthetic-integration-dev")]
 #[uniffi::export]
 pub fn synthetic_memory_forget_fixture(
     handle: u64,
@@ -473,6 +836,65 @@ pub fn synthetic_memory_forget_fixture(
 #[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
 #[path = "../tests/support/synthetic_memory_lifecycle.rs"]
 mod synthetic_memory_lifecycle_tests;
+
+#[cfg(all(test, feature = "chat-memory-synthetic-integration-dev"))]
+mod memory_runtime_identity_tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_core_derived_deterministic_and_binds_source_classification() {
+        let identity = || {
+            synthetic_memory_runtime_identity(
+                "synthetic-chat-a".into(),
+                "user-a".into(),
+                "assistant-a".into(),
+                7,
+                2,
+                MemoryRuntimeSourceClassification::Public,
+            )
+            .unwrap()
+        };
+        let first = identity();
+        let second = identity();
+        assert_eq!(first, second);
+        assert!(first.operation_id.starts_with("memory-op-"));
+        assert_eq!(first.identity_digest.len(), 64);
+        assert_eq!(first.lineage_digest.len(), 64);
+        let debug = format!("{first:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains(&first.identity_digest));
+        assert_eq!(first.owner_binding.len(), 64);
+
+        let personal = synthetic_memory_runtime_identity(
+            "synthetic-chat-a".into(),
+            "user-a".into(),
+            "assistant-a".into(),
+            7,
+            2,
+            MemoryRuntimeSourceClassification::Personal,
+        )
+        .unwrap();
+        assert_eq!(first.identity_digest, personal.identity_digest);
+        assert_ne!(first.lineage_digest, personal.lineage_digest);
+    }
+
+    #[test]
+    fn identity_rejects_non_synthetic_or_zero_generation_inputs() {
+        for (conversation, generation) in [("", 1), ("synthetic-chat-a", 0)] {
+            assert_eq!(
+                synthetic_memory_runtime_identity(
+                    conversation.into(),
+                    "user-a".into(),
+                    "assistant-a".into(),
+                    generation,
+                    2,
+                    MemoryRuntimeSourceClassification::Public,
+                ),
+                Err(BridgeError::InvalidSyntheticInput),
+            );
+        }
+    }
+}
 
 #[uniffi::export]
 pub fn close(handle: u64) -> Result<(), BridgeError> {

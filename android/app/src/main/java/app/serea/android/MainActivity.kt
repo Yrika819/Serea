@@ -115,7 +115,11 @@ class MainActivity : ComponentActivity() {
     private val chatSession by lazy {
         val demo = {
             val demoUsage = usage
-            ChatSessionComposition(DemoChatComposition.create(demoUsage), history, demoUsage, embeddedCoreDiagnostic = false)
+            ChatSessionCompositionFactory.normalDemo(
+                modelChatPort = DemoChatComposition.create(demoUsage),
+                historyRepository = history,
+                usageRepository = demoUsage,
+            )
         }
         if (BuildConfig.BUILD_TYPE != "isolated") {
             demo()
@@ -139,7 +143,14 @@ class MainActivity : ComponentActivity() {
     }
     internal val chatViewModel: ChatViewModel by viewModels {
         val session = chatSession
-        ChatViewModel.factory(session.modelChatPort, session.historyRepository, session.usageRepository, completedTurnObserver = null)
+        ChatViewModel.factory(
+            session.modelChatPort,
+            session.historyRepository,
+            session.usageRepository,
+            completedTurnObserver = session.completedTurnObserver,
+            memoryRuntimeOutboxIdentityPort = session.memoryRuntimeOutboxIdentityPort,
+            memoryContextPort = session.memoryContextPort,
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -161,6 +172,8 @@ class MainActivity : ComponentActivity() {
                         usage = usage,
                         diagnosticOnly = true,
                         cloudProbeChatWrapper = coreCloudWrapper,
+                        memoryManagementRepository = session.memoryManagementRepository
+                            ?: DisabledMemoryManagementRepository,
                     )
                 } else {
                     SereaAppShell(
@@ -293,6 +306,7 @@ internal class ChatViewModel(
     initialConversation: Conversation? = null,
     private val completedTurnObserver: CompletedTurnObserver? = null,
     private val memoryContextPort: MemoryContextPort = DisabledMemoryContextPort,
+    private val memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ChatUiState(
         conversation = initialConversation ?: Conversation(id = UUID.randomUUID().toString()),
@@ -584,7 +598,42 @@ internal class ChatViewModel(
                 }
                 finalizingMessageIds += userMessage.id
                 withContext(NonCancellable) {
-                    historyRepository?.completeTurn(userMessage.id, assistant.toStoredMessage(conversationId))
+                    val assistantRecord = assistant.toStoredMessage(conversationId)
+                    val completedIdentity = CompletedTurnIdentity(conversationId, userMessage.id, assistant.id)
+                    val operation = if (historyRepository != null) {
+                        val nextSourceGeneration = try {
+                            historyRepository.nextMemoryRuntimeSourceGeneration(conversationId)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (nextSourceGeneration == null || nextSourceGeneration <= 0L) {
+                            null
+                        } else {
+                            try {
+                                memoryRuntimeOutboxIdentityPort
+                                    ?.identityFor(completedIdentity, nextSourceGeneration)
+                                    ?.takeIf { it.matchesCompletedTurn(completedIdentity, nextSourceGeneration) }
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    val atomicallyEnqueued = if (operation != null && historyRepository != null) {
+                        try {
+                            historyRepository.completeTurnWithMemoryRuntimeOperation(
+                                userMessage.id,
+                                assistantRecord,
+                                operation,
+                            )
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if (!atomicallyEnqueued) historyRepository?.completeTurn(userMessage.id, assistantRecord)
                     turnFinalized = true
                     mutableState.update { current ->
                         if (current.conversation.id != conversationId) current
@@ -602,9 +651,7 @@ internal class ChatViewModel(
                     if (historyRepository != null && turnFinalized && activeMessageId == userMessage.id &&
                         mutableState.value.conversation.id == conversationId) {
                         try {
-                            completedTurnObserver?.onCompleted(
-                                CompletedTurnIdentity(conversationId, userMessage.id, assistant.id),
-                            )
+                            completedTurnObserver?.onCompleted(completedIdentity)
                         } catch (_: Exception) {
                             // Observer failures must not change the completed Chat result.
                         }
@@ -927,10 +974,19 @@ internal class ChatViewModel(
             history: ConversationHistoryPort? = null,
             usage: UsageRepository? = null,
             completedTurnObserver: CompletedTurnObserver? = null,
+            memoryRuntimeOutboxIdentityPort: MemoryRuntimeOutboxIdentityPort? = null,
+            memoryContextPort: MemoryContextPort? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                ChatViewModel(port, history, usage, completedTurnObserver = completedTurnObserver) as T
+                ChatViewModel(
+                    port,
+                    history,
+                    usage,
+                    completedTurnObserver = completedTurnObserver,
+                    memoryRuntimeOutboxIdentityPort = memoryRuntimeOutboxIdentityPort,
+                    memoryContextPort = memoryContextPort ?: DisabledMemoryContextPort,
+                ) as T
         }
     }
 }
@@ -1001,6 +1057,7 @@ internal fun ChatScreen(
     focusClearRequest: Int = 0,
     diagnosticOnly: Boolean = false,
     cloudProbeChatWrapper: ((GatedCloudModelChatPort) -> ModelChatPort)? = null,
+    memoryManagementRepository: MemoryManagementRepository = DisabledMemoryManagementRepository,
 ) {
     val state by chatViewModel.state.collectAsState()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1013,6 +1070,9 @@ internal fun ChatScreen(
     }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val memoryManagementController = remember(memoryManagementRepository) {
+        MemoryManagementController(memoryManagementRepository)
+    }
     var settingsVisible by rememberSaveable(settingsDestination) { mutableStateOf(settingsDestination) }
     var previewVisible by remember { mutableStateOf(false) }
     var secretText by remember { mutableStateOf("") }
@@ -1470,6 +1530,8 @@ internal fun ChatScreen(
                 if (settingsMessage.isNotEmpty()) Text(settingsMessage, style = MaterialTheme.typography.bodySmall)
                 Text("Freeプランの利用枠とモデル数には上限があります。固定probe以外の通常会話のCloud送信は無効です。",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                HorizontalDivider()
+                MemoryManagementPanel(memoryManagementController)
                 if (!diagnosticOnly) {
                     HorizontalDivider()
                     if (privateGoogleAuthorizationViewModel != null) {

@@ -4,7 +4,9 @@ set -euo pipefail
 method="${SEREA_CLOUD_CORE_METHOD:?SEREA_CLOUD_CORE_METHOD must name one exact allowlisted test method}"
 case "$method" in
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
-  'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply') ;;
+  'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
+  'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\
+  'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement') ;;
   *) echo 'Refusing a method outside the exact CI allowlist.' >&2; exit 2 ;;
 esac
 mode="${SEREA_CLOUD_PROBE_MODE:-instrumentation}"
@@ -113,9 +115,11 @@ for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
 expected = {
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
+    "app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration",
+    "app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement",
 }
 if set(record["methods"]) != expected:
-    raise SystemExit("Provenance methods differ from the exact Cloud/Core integration allowlist")
+    raise SystemExit("Provenance methods differ from the exact Cloud/Core/Memory integration allowlist")
 PY
 cleanup_needed=1
 adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-target.txt"

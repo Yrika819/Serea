@@ -20,6 +20,15 @@ pub mod dev_memory;
 
 /// Content-free identity primitives; this does not activate Memory or grant authority.
 pub mod memory_contract;
+/// Model-agnostic, source-bound candidate extraction contract; no provider is activated.
+pub mod memory_extraction;
+/// Generic Memory API adapter over injected protected key, cipher, and storage ports.
+pub mod protected_memory_backend;
+#[cfg(feature = "p7-memory-integration-dev")]
+pub mod synthetic_memory_api_dev;
+/// Test-only protected Memory runtime support for the disabled-gate Android integration lane.
+#[cfg(all(feature = "chat-memory-synthetic-integration-dev", debug_assertions))]
+pub mod synthetic_memory_runtime;
 
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");

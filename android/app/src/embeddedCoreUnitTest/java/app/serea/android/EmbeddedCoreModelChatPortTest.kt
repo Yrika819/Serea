@@ -254,6 +254,9 @@ class EmbeddedCoreModelChatPortTest {
             awaitLatch(native.closed, "failed Core cleanup not observed")
             runCurrent()
             advanceUntilIdle()
+            awaitUntil("Embedded Core health failure was not surfaced") {
+                chat.state.value.errorMessage?.contains("Embedded Core is unavailable") == true
+            }
 
             assertEquals(0, mockCalls)
             assertTrue(chat.state.value.errorMessage?.contains("Embedded Core is unavailable") == true)

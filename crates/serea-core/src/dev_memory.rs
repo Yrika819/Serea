@@ -1241,6 +1241,7 @@ fn stable_extraction_receipt(
         identity_digest,
         lineage_digest,
         conversation.source_generation,
+        1,
         conversation.contract_version,
     )
     .map_err(|_| P7DevExtractionError::InvalidRequestId)

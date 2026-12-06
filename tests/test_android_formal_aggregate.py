@@ -53,8 +53,8 @@ class FormalAggregateFailureInjectionTests(unittest.TestCase):
             "api=35 status=COMPLETED resultCode=2 embedded=true marker=valid\n"
         )
         (evidence / "logcat-live.txt").write_text(f"I SereaProfileVerifier: {profile}")
-        cases = "".join(f'<testcase classname="C{i}" name="t{i}"/>' for i in range(114))
-        (evidence / "junit/results.xml").write_text(f"<testsuite tests=\"114\">{cases}</testsuite>")
+        cases = "".join(f'<testcase classname="C{i}" name="t{i}"/>' for i in range(126))
+        (evidence / "junit/results.xml").write_text(f"<testsuite tests=\"126\">{cases}</testsuite>")
 
     def invoke(self, api26="success", api35="success", verify_api="", build="success"):
         env = dict(os.environ, VERIFY_FAIL_API=verify_api)
@@ -158,10 +158,10 @@ class FormalAggregateFailureInjectionTests(unittest.TestCase):
 
     def test_junit_under_count_and_skipped_are_rejected(self):
         xml = self.root / "api35/junit/results.xml"
-        xml.write_text('<testsuite tests="113">' + ''.join(f'<testcase classname="C{i}" name="t{i}"/>' for i in range(113)) + '</testsuite>')
+        xml.write_text('<testsuite tests="124">' + ''.join(f'<testcase classname="C{i}" name="t{i}"/>' for i in range(124)) + '</testsuite>')
         self.assert_fail_closed()
-        skipped = ''.join(f'<testcase classname="C{i}" name="t{i}">{"<skipped/>" if i == 0 else ""}</testcase>' for i in range(114))
-        xml.write_text(f'<testsuite tests="114">{skipped}</testsuite>')
+        skipped = ''.join(f'<testcase classname="C{i}" name="t{i}">{"<skipped/>" if i == 0 else ""}</testcase>' for i in range(126))
+        xml.write_text(f'<testsuite tests="126">{skipped}</testsuite>')
         self.assert_fail_closed()
 
     def test_each_single_api_job_failure_is_rejected(self):

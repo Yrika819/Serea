@@ -31,6 +31,8 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
         ).build()
         val nowMs = System.currentTimeMillis()
         val conversationId = "conversation-${UUID.randomUUID()}"
+        val independentConversationId = "conversation-${UUID.randomUUID()}"
+        val conversationIds = setOf(conversationId, independentConversationId)
         val cipherAlias = "formal-runtime-${UUID.randomUUID()}"
         val workerCompletions = Channel<Unit>(Channel.UNLIMITED)
         val dispatchedRequests = mutableListOf<ModelChatRequest>()
@@ -63,6 +65,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             val dao = database.historyDao()
             val history = wiredSession.historyRepository as ConversationRepository
             history.create(conversationId, "Synthetic runtime conversation", now = nowMs)
+            history.create(independentConversationId, "Independent synthetic conversation", now = nowMs)
             val clock = MemoryRuntimeClock { System.currentTimeMillis() }
             val embeddedPort = diagnosticBase.modelChatPort as EmbeddedCoreModelChatPort
             ownedEmbeddedPort = embeddedPort
@@ -76,6 +79,11 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             val managementRepository = checkNotNull(wiredSession.memoryManagementRepository)
             val memoryContextPort = checkNotNull(wiredSession.memoryContextPort)
+            val completedTurnObserver = CompletedTurnObserver { completed ->
+                assertTrue(completed.conversationId in conversationIds)
+                checkNotNull(wiredSession.completedTurnObserver).onCompleted(completed)
+                workerCompletions.send(Unit)
+            }
             val chat = ChatViewModel(
                 modelChat = wiredSession.modelChatPort,
                 historyRepository = history,
@@ -84,11 +92,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                     id = conversationId,
                     createdAt = Instant.ofEpochMilli(nowMs),
                 ),
-                completedTurnObserver = CompletedTurnObserver { completed ->
-                    assertEquals(conversationId, completed.conversationId)
-                    checkNotNull(wiredSession.completedTurnObserver).onCompleted(completed)
-                    workerCompletions.send(Unit)
-                },
+                completedTurnObserver = completedTurnObserver,
                 memoryContextPort = memoryContextPort,
                 memoryRuntimeOutboxIdentityPort = checkNotNull(wiredSession.memoryRuntimeOutboxIdentityPort),
             )
@@ -162,21 +166,61 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             val outboxRows = dao.memoryRuntimeOperationsForConversation(conversationId)
             assertEquals(2, outboxRows.size)
             assertTrue(outboxRows.all { it.state == "ACKNOWLEDGED" })
-            assertEquals(2, dispatchedRequests.size)
-            val dispatchedMemory = dispatchedRequests.last().context.single { it.carriesMemoryMetadata() }
+
+            val independentChat = ChatViewModel(
+                modelChat = wiredSession.modelChatPort,
+                historyRepository = history,
+                usageRepository = wiredSession.usageRepository,
+                initialConversation = Conversation(
+                    id = independentConversationId,
+                    createdAt = Instant.ofEpochMilli(nowMs),
+                ),
+                completedTurnObserver = completedTurnObserver,
+                memoryContextPort = memoryContextPort,
+                memoryRuntimeOutboxIdentityPort = checkNotNull(wiredSession.memoryRuntimeOutboxIdentityPort),
+            )
+            independentChat.updateInput(SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            independentChat.sendMessage()
+            val independentCompleted = withTimeout(30_000) {
+                independentChat.state.first { state ->
+                    state.conversation.messages.any { it.role == MessageRole.ASSISTANT } &&
+                        !state.isLoading && !state.isFinalizing
+                }
+            }
+            assertEquals(null, independentCompleted.errorMessage)
+            assertEquals(2, independentCompleted.conversation.messages.size)
+            withTimeout(30_000) { workerCompletions.receive() }
+            val independentOutboxRows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
+            assertEquals(1, independentOutboxRows.size)
+            assertTrue(independentOutboxRows.single().state == "ACKNOWLEDGED")
+            val allOutboxRows = outboxRows + independentOutboxRows
+
+            assertEquals(3, dispatchedRequests.size)
+            val dispatchedMemory = dispatchedRequests[1].context.single { it.carriesMemoryMetadata() }
             assertTrue(dispatchedMemory.isVerifiedMemoryFor(conversationId, nowMs))
-            assertEquals(EgressTarget.LOCAL_DEMO, dispatchedRequests.last().egressContract?.target)
-            assertTrue(dispatchedRequests.last().memoryDispatchAuthorization?.crossedBoundary() == true)
+            assertEquals(EgressTarget.LOCAL_DEMO, dispatchedRequests[1].egressContract?.target)
+            assertTrue(dispatchedRequests[1].memoryDispatchAuthorization?.crossedBoundary() == true)
+            val independentDispatchedMemory = dispatchedRequests[2].context.single { it.carriesMemoryMetadata() }
+            assertTrue(independentDispatchedMemory.isVerifiedMemoryFor(independentConversationId, nowMs))
+            assertEquals(EgressTarget.LOCAL_DEMO, dispatchedRequests[2].egressContract?.target)
+            assertTrue(dispatchedRequests[2].memoryDispatchAuthorization?.crossedBoundary() == true)
             val usageRows = database.usageDao().allLedgerRows()
-            assertEquals(2, usageRows.size)
+            assertEquals(3, usageRows.size)
             assertTrue(usageRows.all {
                 it.usageStatus == UsageLedgerState.SETTLED.name &&
                     it.providerInputTokens == 8L && it.providerOutputTokens == 5L &&
                     it.costStatus == CostEstimationStatus.UNKNOWN.name
             })
 
+            val conversationMemory = memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            val independentMemory = memoryContextPort.contextFor(independentConversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            assertEquals(1, conversationMemory.size)
+            assertTrue(conversationMemory.single().isVerifiedMemoryFor(conversationId, nowMs))
+            assertEquals(1, independentMemory.size)
+            assertTrue(independentMemory.single().isVerifiedMemoryFor(independentConversationId, nowMs))
+
             val listed = managementRepository.list() as MemoryManagementReadResult.Ready
-            assertEquals(2, listed.snapshot.records.size)
+            assertEquals(3, listed.snapshot.records.size)
             val records = listed.snapshot.records
             assertTrue(records.all { it.summary == "Synthetic runtime memory: S1-02 synthetic runtime check" })
             assertTrue(records.all { it.classification == "PUBLIC" })
@@ -184,30 +228,34 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
 
             val searched = managementRepository.search("runtime") as MemoryManagementReadResult.Ready
             assertEquals(records.map { it.memoryId }.toSet(), searched.snapshot.records.map { it.memoryId }.toSet())
-            val record = records.first()
+            val record = records.first { it.memoryId == checkNotNull(conversationMemory.first().memoryId) }
             val deleted = managementRepository.delete(record.memoryId, listed.snapshot.generation)
             assertEquals(MemoryManagementMutationResult.Applied(listed.snapshot.generation + 1), deleted)
             assertEquals(
                 MemoryManagementMutationResult.StaleGeneration,
                 managementRepository.delete(records.last().memoryId, listed.snapshot.generation),
             )
-            assertEquals(1, (managementRepository.list() as MemoryManagementReadResult.Ready).snapshot.records.size)
+            assertEquals(2, (managementRepository.list() as MemoryManagementReadResult.Ready).snapshot.records.size)
             val staleAuth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
                 history,
                 clock,
                 coreGeneration = coreGeneration,
             )
-            assertTrue(outboxRows.all { staleAuth.authorize(it) == null })
+            assertTrue(allOutboxRows.all { staleAuth.authorize(it) == null })
             val remainingContext = memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
             assertEquals(1, remainingContext.size)
             assertTrue(remainingContext.single().isVerifiedMemoryFor(conversationId, nowMs))
+            val remainingIndependentContext = memoryContextPort.contextFor(independentConversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            assertEquals(1, remainingIndependentContext.size)
+            assertTrue(remainingIndependentContext.single().isVerifiedMemoryFor(independentConversationId, nowMs))
             val forgotten = managementRepository.forget(listed.snapshot.generation + 1)
             assertEquals(MemoryManagementMutationResult.Applied(listed.snapshot.generation + 2), forgotten)
             val afterForget = managementRepository.list() as MemoryManagementReadResult.Ready
             assertTrue(afterForget.snapshot.records.isEmpty())
             assertTrue((managementRepository.search(SYNTHETIC_FORMAL_MEMORY_PROMPT) as MemoryManagementReadResult.Ready).snapshot.records.isEmpty())
             assertTrue(memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-            assertTrue(outboxRows.all { staleAuth.authorize(it) == null })
+            assertTrue(memoryContextPort.contextFor(independentConversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+            assertTrue(allOutboxRows.all { staleAuth.authorize(it) == null })
         } finally {
             workerCompletions.close()
             ownedEmbeddedPort?.close()

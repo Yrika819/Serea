@@ -51,15 +51,6 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             val createdAtMs = checkNotNull(kyotoRecord.createdAtMs)
             val expiresAtMs = checkNotNull(kyotoRecord.expiresAtMs)
             assertTrue(expiresAtMs > createdAtMs)
-            assertEquals(
-                MemoryManagementMutationResult.StaleGeneration,
-                runBlocking {
-                    repository.delete(
-                        "memory-synthetic-kyoto",
-                        generationBeforeDelete - 1,
-                    )
-                },
-            )
             compose.onNodeWithText("有効期限 $expiresAtMs", substring = true).assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-kyoto").assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()
@@ -80,6 +71,13 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             }
             val generationAfterDelete =
                 (controller.state.value as MemoryManagementUiState.Ready).snapshot.generation
+            assertTrue(generationAfterDelete > generationBeforeDelete)
+            assertEquals(
+                MemoryManagementMutationResult.StaleGeneration,
+                runBlocking {
+                    repository.delete("memory-synthetic-quiet", generationBeforeDelete)
+                },
+            )
 
             compose.onNodeWithTag("memory-management-search").performTextClearance()
             compose.onNodeWithTag("memory-management-search-submit").performClick()

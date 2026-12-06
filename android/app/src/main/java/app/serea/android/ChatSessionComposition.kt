@@ -63,6 +63,17 @@ internal object EmbeddedCoreDiagnosticChatSessionFactoryLoader {
 }
 
 internal object ChatSessionCompositionFactory {
+    fun normalDemo(
+        modelChatPort: ModelChatPort,
+        historyRepository: ConversationHistoryPort?,
+        usageRepository: UsageRepository?,
+    ) = ChatSessionComposition(
+        modelChatPort = modelChatPort,
+        historyRepository = historyRepository,
+        usageRepository = usageRepository,
+        embeddedCoreDiagnostic = false,
+    )
+
     fun create(
         embeddedCoreDiagnosticEnabled: Boolean,
         demo: () -> ChatSessionComposition,

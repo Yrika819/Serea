@@ -57,8 +57,8 @@
 - Owner authorization must be a distinct host port per exact operation; the synthetic implementation may authorize only the fixture Owner and must not be reusable as OS/human authentication.
 - No direct P7 development-fixture shortcut may be relabeled as formal Memory or added to normal app dependencies.
 
-- [ ] **Step 1: Add tests proving normal composition remains disabled and opt-in synthetic operations use formal API/authentication and generation fences.**
-- [ ] **Step 2: Run the exact host/bridge tests to confirm those integration assertions fail before implementation.**
-- [ ] **Step 3: Implement the smallest feature-source-set-only bridge/repository wiring and preserve fail-closed error behavior.**
+- [x] **Step 1: Add tests proving normal composition remains disabled and opt-in synthetic operations use formal API/authentication and generation fences.** `ChatSessionCompositionTest` asserts the production `normalDemo` path has no Memory ports and that diagnostic composition is selected only with explicit opt-in. The exact synthetic integration method exercises Room/outbox, Core owner authentication, the formal protected API, management, and generation fences.
+- [x] **Step 2: Run the exact host/bridge tests to confirm those integration assertions fail before implementation.** The new normal-composition test first failed compilation with `Unresolved reference 'normalDemo'`; after adding the builder and wiring it into `MainActivity`, both composition tests pass. The already-existing opt-in bridge integration remains covered by its exact runtime method.
+- [x] **Step 3: Implement the smallest feature-source-set-only bridge/repository wiring and preserve fail-closed error behavior.** The isolated source set routes outbox work through `SyntheticMemoryRuntimeOwnerAuthenticator` and `SyntheticFormalMemoryRuntimeCorePort` into `ProtectedMemoryBackend` backed by synthetic SQLite and synthetic-only key/cipher ports; ordinary `MainActivity` composition now uses an explicit null-Memory builder.
 - [ ] **Step 4: Run bridge, Rust integration, Android unit, and isolated instrumentation compile tests; do not launch a local AVD.**
 - [ ] **Step 5: Update the contract/report with exact CI evidence and remaining authorization boundaries.**

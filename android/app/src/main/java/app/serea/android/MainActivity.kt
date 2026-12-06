@@ -115,7 +115,11 @@ class MainActivity : ComponentActivity() {
     private val chatSession by lazy {
         val demo = {
             val demoUsage = usage
-            ChatSessionComposition(DemoChatComposition.create(demoUsage), history, demoUsage, embeddedCoreDiagnostic = false)
+            ChatSessionCompositionFactory.normalDemo(
+                modelChatPort = DemoChatComposition.create(demoUsage),
+                historyRepository = history,
+                usageRepository = demoUsage,
+            )
         }
         if (BuildConfig.BUILD_TYPE != "isolated") {
             demo()

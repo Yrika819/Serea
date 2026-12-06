@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,6 +26,7 @@ import uniffi.serea_android_bridge.syntheticMemoryRuntimeGeneration
 class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
     @Test
     fun formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement() = runBlocking {
+        assertNotNull(SyntheticMemoryManagementRepositoryFactoryLoader.loadOrNull())
         val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = Room.inMemoryDatabaseBuilder(
             context,

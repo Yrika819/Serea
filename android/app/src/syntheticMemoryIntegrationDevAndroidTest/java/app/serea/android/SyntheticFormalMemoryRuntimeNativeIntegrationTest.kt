@@ -118,7 +118,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertEquals(2, completed.conversation.messages.size)
             val firstRow = outboxRows.single()
             assertEquals(1, firstRow.coreOwnerGeneration)
-            assertEquals(1, dao.memoryRuntimeGeneration(conversationId)?.sourceGeneration)
+            assertEquals(1L, dao.memoryRuntimeGeneration(conversationId)?.sourceGeneration)
             assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), workerReports.single().outcomes)
             assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(firstRow.operationId)?.state)
             assertEquals("MemoryRuntimeOutboxRow([REDACTED])", firstRow.toString())

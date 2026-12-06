@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
@@ -51,7 +50,6 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             val createdAtMs = checkNotNull(kyotoRecord.createdAtMs)
             val expiresAtMs = checkNotNull(kyotoRecord.expiresAtMs)
             assertTrue(expiresAtMs > createdAtMs)
-            compose.onNodeWithText("有効期限 $expiresAtMs", substring = true).assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-kyoto").assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()
 

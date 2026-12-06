@@ -94,7 +94,10 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 demoPort = object : ModelChatPort {
                     override suspend fun send(request: ModelChatRequest): ModelChatResponse {
                         dispatchedRequests += request
-                        return ModelChatResponse("Demo response: synthetic fixture only.")
+                        return ModelChatResponse(
+                            "Demo response: synthetic fixture only.",
+                            usage = ProviderUsage(inputTokens = 8, outputTokens = 5),
+                        )
                     }
                 },
                 clock = { Instant.ofEpochMilli(nowMs) },
@@ -191,7 +194,11 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertTrue(dispatchedRequests.last().memoryDispatchAuthorization?.crossedBoundary() == true)
             val usageRows = database.usageDao().allLedgerRows()
             assertEquals(2, usageRows.size)
-            assertTrue(usageRows.all { it.usageStatus == UsageLedgerState.SETTLED.name })
+            assertTrue(usageRows.all {
+                it.usageStatus == UsageLedgerState.SETTLED.name &&
+                    it.providerInputTokens == 8L && it.providerOutputTokens == 5L &&
+                    it.costStatus == CostEstimationStatus.UNKNOWN.name
+            })
 
             val listed = managementRepository.list() as MemoryManagementReadResult.Ready
             assertEquals(2, listed.snapshot.records.size)

@@ -8,6 +8,7 @@ import java.security.KeyStore
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -37,6 +38,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
         }
         val conversationId = "conversation-${UUID.randomUUID()}"
         val cipherAlias = "formal-runtime-${UUID.randomUUID()}"
+        val workerReports = Channel<MemoryRuntimeOutboxWorkerReport>(Channel.UNLIMITED)
         try {
             val dao = database.historyDao()
             val history = ConversationRepository(
@@ -75,7 +77,6 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 maxBatchSize = 4,
                 leaseTokenFactory = { "formal-runtime-lease-$it" },
             )
-            val workerReports = mutableListOf<MemoryRuntimeOutboxWorkerReport>()
             val dispatchedRequests = mutableListOf<ModelChatRequest>()
             val managementRepository = SyntheticFormalMemoryManagementRepository(
                 coreHandle = { coreHandle },
@@ -107,7 +108,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 ),
                 completedTurnObserver = CompletedTurnObserver { completed ->
                     assertEquals(conversationId, completed.conversationId)
-                    workerReports += worker.processDue()
+                    workerReports.send(worker.processDue())
                 },
                 memoryContextPort = memoryContextPort,
                 memoryRuntimeOutboxIdentityPort = identityPort,
@@ -123,10 +124,11 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertEquals(null, completed.errorMessage)
             assertEquals(2, completed.conversation.messages.size)
             assertTrue("Memory outbox identity failed: $identityFailures", identityFailures.isEmpty())
+            val firstWorkerReport = withTimeout(30_000) { workerReports.receive() }
             val firstRow = outboxRows.single()
             assertEquals(1, firstRow.coreOwnerGeneration)
             assertEquals(1L, dao.memoryRuntimeGeneration(conversationId)?.sourceGeneration)
-            assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), workerReports.single().outcomes)
+            assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), firstWorkerReport.outcomes)
             assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(firstRow.operationId)?.state)
             assertEquals("MemoryRuntimeOutboxRow([REDACTED])", firstRow.toString())
             assertTrue(dao.message(firstRow.userMessageId)?.encryptedBody != SYNTHETIC_FORMAL_MEMORY_PROMPT)
@@ -179,9 +181,9 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, secondCompleted.errorMessage)
             assertEquals(4, secondCompleted.conversation.messages.size)
+            val secondWorkerReport = withTimeout(30_000) { workerReports.receive() }
             assertEquals(2, outboxRows.size)
-            assertEquals(2, workerReports.size)
-            assertTrue(workerReports.all { it.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED) })
+            assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), secondWorkerReport.outcomes)
             assertEquals(2, dispatchedRequests.size)
             val dispatchedMemory = dispatchedRequests.last().context.single { it.carriesMemoryMetadata() }
             assertTrue(dispatchedMemory.isVerifiedMemoryFor(conversationId, nowMs))
@@ -225,6 +227,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertTrue(memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
             assertTrue(outboxRows.all { staleAuth.authorize(it) == null })
         } finally {
+            workerReports.close()
             database.close()
             closeCore(coreHandle)
             runCatching {

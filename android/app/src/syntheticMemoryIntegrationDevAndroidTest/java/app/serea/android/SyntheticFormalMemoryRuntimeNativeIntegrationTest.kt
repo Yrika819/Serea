@@ -47,8 +47,14 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             val clock = MemoryRuntimeClock { nowMs }
             val baseIdentity = SyntheticFormalMemoryRuntimeIdentityPort(history, coreGeneration = coreGeneration)
             val outboxRows = mutableListOf<MemoryRuntimeOutboxRow>()
+            val identityFailures = mutableListOf<String>()
             val identityPort = MemoryRuntimeOutboxIdentityPort { turn, sourceGeneration ->
-                baseIdentity.identityFor(turn, sourceGeneration).also(outboxRows::add)
+                try {
+                    baseIdentity.identityFor(turn, sourceGeneration).also(outboxRows::add)
+                } catch (failure: Exception) {
+                    identityFailures += "${failure::class.simpleName}: ${failure.message}"
+                    throw failure
+                }
             }
             val store = RoomMemoryRuntimeOutboxStore(dao)
             val processor = MemoryRuntimeOutboxProcessor(
@@ -116,6 +122,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, completed.errorMessage)
             assertEquals(2, completed.conversation.messages.size)
+            assertTrue("Memory outbox identity failed: $identityFailures", identityFailures.isEmpty())
             val firstRow = outboxRows.single()
             assertEquals(1, firstRow.coreOwnerGeneration)
             assertEquals(1L, dao.memoryRuntimeGeneration(conversationId)?.sourceGeneration)

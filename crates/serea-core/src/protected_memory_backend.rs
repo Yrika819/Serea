@@ -878,10 +878,14 @@ fn map_storage_error(error: MemoryProtectionError) -> MemoryApiError {
 mod tests {
     use super::{MemoryClock, ProtectedMemoryBackend, decode_record, encode_record};
     use crate::memory_contract::{
-        MemoryApi, MemoryAuthorizationError, MemoryAuthorizationPurpose, MemoryCandidate,
-        MemoryKind, MemoryListRequest, MemoryOperationPreflight, MemoryOperationReceipt,
-        MemoryOwnerAuthenticator, MemoryOwnerCapability, MemorySearchRequest, MemorySourceMetadata,
-        MemorySourceOrigin, preflight_memory_operation,
+        MemoryApi, MemoryApiError, MemoryAuthorizationError, MemoryAuthorizationPurpose,
+        MemoryCandidate, MemoryKind, MemoryListRequest, MemoryOperationPreflight,
+        MemoryOperationReceipt, MemoryOwnerAuthenticator, MemoryOwnerCapability,
+        MemorySearchRequest, MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
+    };
+    use crate::memory_extraction::{
+        MemoryExtractionSource, MemoryModelError, MemoryProposal, MemoryProposalModel,
+        extract_candidates_for_owner,
     };
     use rusqlite::{Connection, params};
     use serea_protocol::DataClass;
@@ -891,11 +895,14 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     const OWNER: &str = "owner-synthetic-backend-test";
     const BODY: &str = "Synthetic owner prefers coastal walks.";
+    const PROTECTED_WRITER_ENV: &str = "SEREA_PROTECTED_MEMORY_PROCESS_TEST_DB";
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDb(PathBuf);
@@ -1186,6 +1193,293 @@ mod tests {
             SyntheticTestCipher,
             clock,
         )
+    }
+
+    #[derive(Clone)]
+    struct PreparedSyntheticCandidate {
+        candidate: MemoryCandidate,
+        preflight: MemoryOperationPreflight,
+        receipt: MemoryOperationReceipt,
+    }
+
+    struct GenericSyntheticProposalModel;
+
+    impl MemoryProposalModel for GenericSyntheticProposalModel {
+        fn propose(
+            &self,
+            sources: &[MemoryExtractionSource],
+        ) -> Result<Vec<MemoryProposal>, MemoryModelError> {
+            Ok(sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    MemoryProposal::new(
+                        source
+                            .text()
+                            .split_whitespace()
+                            .take(16)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        MemoryKind::Semantic,
+                        vec![index],
+                    )
+                })
+                .collect())
+        }
+    }
+
+    fn extracted_synthetic_candidates() -> Vec<PreparedSyntheticCandidate> {
+        let sources = [
+            (
+                "conversation-rainy-day",
+                "message-tea-preference",
+                "assistant-tea-summary",
+                "I prefer cedar tea while reading after rain.",
+            ),
+            (
+                "conversation-river-workshop",
+                "message-workshop-location",
+                "assistant-workshop-summary",
+                "My workshop occupies a small shed beside the eastern river.",
+            ),
+        ];
+        let extraction_sources = sources
+            .iter()
+            .map(|(conversation, message, _, text)| {
+                MemoryExtractionSource::new(
+                    OWNER,
+                    conversation,
+                    message,
+                    DataClass::Personal,
+                    MemorySourceOrigin::UserAuthored,
+                    (*text).into(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let candidates = extract_candidates_for_owner(
+            &SyntheticOwnerAuth,
+            OWNER,
+            &GenericSyntheticProposalModel,
+            &extraction_sources,
+            1,
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), sources.len());
+        sources
+            .iter()
+            .zip(candidates)
+            .map(
+                |((conversation, user_message, assistant_message, _), candidate)| {
+                    let preflight = preflight_memory_operation(
+                        OWNER,
+                        conversation,
+                        user_message,
+                        assistant_message,
+                        1,
+                        1,
+                        candidate.provenance(),
+                    )
+                    .unwrap();
+                    let receipt = MemoryOperationReceipt::new(
+                        format!("operation-{conversation}"),
+                        *preflight.identity().as_bytes(),
+                        *preflight.lineage_identity().as_bytes(),
+                        preflight.source_generation(),
+                        1,
+                        preflight.contract_version(),
+                    )
+                    .unwrap();
+                    PreparedSyntheticCandidate {
+                        candidate,
+                        preflight,
+                        receipt,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn protected_writer_child() {
+        let Ok(path) = std::env::var(PROTECTED_WRITER_ENV) else {
+            return;
+        };
+        let mut api = MemoryApi::new(backend(&PathBuf::from(path)));
+        for prepared in extracted_synthetic_candidates() {
+            api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                prepared.candidate,
+                &prepared.preflight,
+                prepared.receipt,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn generic_extraction_survives_protected_writer_exit_and_fences_delete_and_forget() {
+        let database = TempDb::new();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "protected_memory_backend::tests::protected_writer_child",
+                "--nocapture",
+            ])
+            .env(PROTECTED_WRITER_ENV, database.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "protected synthetic writer subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let prepared = extracted_synthetic_candidates();
+        let first = prepared[0].clone();
+        let second = prepared[1].clone();
+        let api = MemoryApi::new(backend(database.path()));
+        assert_eq!(
+            api.search(
+                capability(MemoryAuthorizationPurpose::MemorySearch),
+                &MemorySearchRequest::new("cedar".into(), 1, 8).unwrap(),
+            )
+            .unwrap()
+            .candidates,
+            vec![first.candidate.clone()],
+        );
+        assert_eq!(
+            api.search(
+                capability(MemoryAuthorizationPurpose::MemorySearch),
+                &MemorySearchRequest::new("workshop".into(), 1, 8).unwrap(),
+            )
+            .unwrap()
+            .candidates,
+            vec![second.candidate.clone()],
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{}", database.path().display(), suffix));
+            if let Ok(bytes) = std::fs::read(path) {
+                for private_text in [
+                    "I prefer cedar tea while reading after rain.",
+                    "My workshop occupies a small shed beside the eastern river.",
+                ] {
+                    assert!(
+                        !bytes
+                            .windows(private_text.len())
+                            .any(|window| window == private_text.as_bytes())
+                    );
+                }
+            }
+        }
+
+        let delete_path = database.path().clone();
+        let register_path = database.path().clone();
+        let barrier = Arc::new(Barrier::new(3));
+        let delete_barrier = barrier.clone();
+        let delete_id = first.candidate.memory_id().to_owned();
+        let deletion = thread::spawn(move || {
+            let mut api = MemoryApi::new(backend(&delete_path));
+            delete_barrier.wait();
+            api.delete(
+                capability(MemoryAuthorizationPurpose::MemoryDelete),
+                &delete_id,
+                1,
+            )
+        });
+        let register_barrier = barrier.clone();
+        let registration = thread::spawn(move || {
+            let mut api = MemoryApi::new(backend(&register_path));
+            register_barrier.wait();
+            api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                first.candidate,
+                &first.preflight,
+                first.receipt,
+            )
+        });
+        barrier.wait();
+        assert_eq!(deletion.join().unwrap(), Ok(2));
+        match registration.join().unwrap() {
+            Ok(receipt) => assert_eq!(receipt, prepared[0].receipt),
+            Err(MemoryApiError::StaleGeneration) => {}
+            Err(other) => panic!("unexpected generation-race result: {other:?}"),
+        }
+
+        let mut reopened = MemoryApi::new(backend(database.path()));
+        assert_eq!(
+            reopened.current_generation(capability(MemoryAuthorizationPurpose::MemoryList)),
+            Ok(2),
+        );
+        assert!(
+            reopened
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("cedar".into(), 2, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        assert_eq!(
+            reopened
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("workshop".into(), 2, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates,
+            vec![second.candidate.clone()],
+        );
+        assert_eq!(
+            reopened.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                prepared[0].candidate.clone(),
+                &prepared[0].preflight,
+                prepared[0].receipt.clone(),
+            ),
+            Err(MemoryApiError::StaleGeneration),
+        );
+        assert_eq!(
+            reopened.forget(capability(MemoryAuthorizationPurpose::MemoryForget), 2,),
+            Ok(3),
+        );
+        drop(reopened);
+
+        let mut final_api = MemoryApi::new(backend(database.path()));
+        assert_eq!(
+            final_api.current_generation(capability(MemoryAuthorizationPurpose::MemoryList)),
+            Ok(3),
+        );
+        assert!(
+            final_api
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("workshop".into(), 3, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        assert_eq!(
+            final_api
+                .list(
+                    capability(MemoryAuthorizationPurpose::MemoryList),
+                    &MemoryListRequest::new(3, None, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates(),
+            &[],
+        );
+        assert_eq!(
+            final_api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                prepared[1].candidate.clone(),
+                &prepared[1].preflight,
+                prepared[1].receipt.clone(),
+            ),
+            Err(MemoryApiError::StaleGeneration),
+        );
     }
 
     #[test]

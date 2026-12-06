@@ -214,7 +214,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertEquals(MemoryManagementMutationResult.Applied(listed.snapshot.generation + 1), deleted)
             assertEquals(
                 MemoryManagementMutationResult.StaleGeneration,
-                managementRepository.delete(record.memoryId, listed.snapshot.generation),
+                managementRepository.delete(records.last().memoryId, listed.snapshot.generation),
             )
             assertEquals(1, (managementRepository.list() as MemoryManagementReadResult.Ready).snapshot.records.size)
             val staleAuth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(

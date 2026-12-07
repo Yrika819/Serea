@@ -59,6 +59,11 @@ class SyntheticMemoryManagementNativeIntegrationTest {
                 val ready = controller.state.value as? MemoryManagementUiState.Ready
                 ready?.snapshot?.records?.map { it.memoryId } == listOf("memory-synthetic-kyoto")
             }
+            compose.waitUntil(10_000) {
+                runCatching {
+                    compose.onNodeWithTag("memory-delete-memory-synthetic-kyoto").assertIsDisplayed()
+                }.isSuccess
+            }
 
             compose.onNodeWithTag("memory-delete-memory-synthetic-kyoto").performClick()
             compose.onNodeWithTag("memory-delete-confirm").performClick()

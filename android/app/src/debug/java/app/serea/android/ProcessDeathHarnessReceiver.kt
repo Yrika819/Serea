@@ -16,6 +16,7 @@ import app.serea.android.tasks.TasksDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.lang.reflect.InvocationTargetException
 
 /** Debug-only ADB harness endpoint. It is absent from release builds. */
 class ProcessDeathHarnessReceiver : BroadcastReceiver() {
@@ -132,7 +133,8 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 Log.i(TAG, "PASS:$token:$phase:$requestId")
             } catch (error: Throwable) {
                 // Keep logs useful without printing fixture values or exception messages.
-                Log.e(TAG, "FAIL:$token:$phase:$requestId:${error.javaClass.simpleName}:$operation")
+                val reportedError = (error as? InvocationTargetException)?.targetException ?: error
+                Log.e(TAG, "FAIL:$token:$phase:$requestId:${reportedError.javaClass.simpleName}:$operation")
             } finally {
                 pending.finish()
             }

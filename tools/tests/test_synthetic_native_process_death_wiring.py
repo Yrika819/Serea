@@ -26,6 +26,7 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('validateFormalMemoryProcessDeathDevice()', source)
         self.assertIn('Build.VERSION.SDK_INT == 35', source)
         self.assertIn('Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L', source)
+        self.assertIn('(error as? InvocationTargetException)?.targetException ?: error', source)
 
     def test_ci_mode_is_guarded_and_preserves_result_evidence(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()

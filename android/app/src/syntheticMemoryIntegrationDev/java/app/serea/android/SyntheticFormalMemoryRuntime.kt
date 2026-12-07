@@ -340,14 +340,9 @@ internal class SyntheticFormalMemoryRuntimeCompletedTurnObserver(
     private val worker: MemoryRuntimeOutboxWorkPort,
     private val wakeScheduler: MemoryRuntimeWakeScheduler,
 ) : CompletedTurnObserver {
-    @Volatile
-    var lastReport: MemoryRuntimeOutboxWorkerReport? = null
-        private set
-
     override suspend fun onCompleted(turn: CompletedTurnIdentity) {
         wakeScheduler.onRecoveryNeeded(minimumLatencyMs = RECOVERY_WAKE_DELAY_MS)
         val report = worker.processDue()
-        lastReport = report
         if (report.discoveryFailed || report.invalidClock || report.outcomes.any {
                 it == MemoryRuntimeProcessingOutcome.RETRY_SCHEDULED ||
                     it == MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN

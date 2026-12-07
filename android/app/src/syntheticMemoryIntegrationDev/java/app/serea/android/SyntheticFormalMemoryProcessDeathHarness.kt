@@ -91,9 +91,10 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             check(memoryRecords(runtime.session).size == 1)
             Log.i(TAG, "STAGE:ROOM_DELETE_SOURCE_VERIFIED")
 
-            val intent = checkNotNull(runtime.database.historyDao()
-                .beginMemoryRuntimeConversationDeletion(conversationId, System.currentTimeMillis()))
+            val history = checkNotNull(runtime.session.historyRepository)
+            history.delete(conversationId)
             Log.i(TAG, "STAGE:ROOM_DELETE_ROOM_OPERATION_RETURNED")
+            val intent = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
             check(intent.isValid() && intent.state == "PENDING")
             check(runtime.database.historyDao().conversation(conversationId) == null)
             check(preferences.edit()
@@ -278,8 +279,9 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         try {
             block(runtime)
         } finally {
+            // SereaHistoryDatabase.open() is an app-process singleton. Keep it alive across
+            // harness broadcasts; an actual process kill is the only close/reopen boundary.
             runCatching { runtime.embeddedPort.close() }
-            database.close()
         }
     }
 

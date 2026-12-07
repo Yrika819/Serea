@@ -30,7 +30,7 @@ class MemoryRuntimeOutboxTest {
 
     private fun open(name: String = "serea-memory-runtime-${UUID.randomUUID()}.db") =
         Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13, SereaHistoryDatabase.MIGRATION_13_14)
             .build().also {
                 database = it
                 databaseName = name
@@ -122,6 +122,159 @@ class MemoryRuntimeOutboxTest {
         assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
         assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
         assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
+    }
+
+    @Test fun formalSourceDeletionIsDurableIdempotentAndRevokesBeforeCompletion() = runBlocking {
+        val name = "serea-memory-runtime-delete-${UUID.randomUUID()}.db"
+        var dao = open(name).historyDao()
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-user-message",
+                classification = "PERSONAL",
+                createdAt = 1,
+                status = "PENDING",
+            ),
+        )
+        val operation = row().copy(sourceGeneration = 1)
+        dao.completePendingTurn(
+            "user-message-alpha",
+            MessageRow(
+                id = "assistant-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "ASSISTANT",
+                encryptedBody = "encrypted-assistant-message",
+                classification = "PERSONAL",
+                createdAt = 2,
+                status = "COMPLETED",
+            ),
+            memoryRuntimeOperation = operation,
+        )
+
+        val pending = checkNotNull(dao.beginMemoryRuntimeConversationDeletion("conversation-alpha", requestedAtMs = 3))
+        assertTrue(pending.isValid())
+        assertEquals("PENDING", pending.state)
+        assertEquals(1, pending.sourceGeneration)
+        assertEquals(2, pending.tombstoneGeneration)
+        assertFalse(pending.operationId.contains("conversation-alpha"))
+        assertEquals(pending, dao.beginMemoryRuntimeDeletion("conversation-alpha", requestedAtMs = 4))
+        assertEquals(listOf(pending), dao.pendingMemoryRuntimeDeletions())
+        assertEquals(
+            MemoryRuntimeGenerationRow("conversation-alpha", sourceGeneration = 2, revokedBeforeGeneration = 2),
+            dao.memoryRuntimeGeneration("conversation-alpha"),
+        )
+        assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertEquals(3L, dao.conversation("conversation-alpha")?.deletedAt)
+        assertTrue(dao.messages("conversation-alpha").isEmpty())
+        assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
+
+        database?.close()
+        database = null
+        dao = open(name).historyDao()
+        val reopenedPending = checkNotNull(dao.pendingMemoryRuntimeDeletion("conversation-alpha"))
+        assertEquals(pending, reopenedPending)
+        assertFalse(dao.completeMemoryRuntimeDeletion(reopenedPending, nativeOwnerGeneration = 0, completedAtMs = 5))
+        assertTrue(dao.completeMemoryRuntimeDeletion(reopenedPending, nativeOwnerGeneration = 2, completedAtMs = 5))
+        assertTrue(dao.completeMemoryRuntimeDeletion(reopenedPending, nativeOwnerGeneration = 2, completedAtMs = 6))
+        assertTrue(dao.pendingMemoryRuntimeDeletions().isEmpty())
+        assertEquals("COMPLETE", dao.memoryRuntimeDeletion(pending.operationId)?.state)
+        assertEquals(2L, dao.memoryRuntimeDeletion(pending.operationId)?.nativeOwnerGeneration)
+        assertEquals(pending, dao.beginMemoryRuntimeConversationDeletion("conversation-alpha", requestedAtMs = 7))
+        assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
+    }
+
+    @Test fun formalConversationRepositoryDeleteAllPersistsAllSourceTombstones() = runBlocking {
+        val dao = open().historyDao()
+        listOf("conversation-alpha", "conversation-beta").forEach { id ->
+            dao.createConversation(ConversationRow(id, "encrypted-title", 1, 1, "demo-local"))
+        }
+        val coordinator = MemoryRuntimeDeletionCoordinator(
+            dao = dao,
+            authorizer = MemoryRuntimeSourceDeletionAuthorizer { true },
+            core = MemoryRuntimeSourceDeletionCorePort { error("Recovery is not expected in this test") },
+            clock = { 20L },
+        )
+        val repository = ConversationRepository(
+            dao,
+            KeystoreAesGcm("formal-delete-all-${UUID.randomUUID()}"),
+            memoryRuntimeDeletionCoordinator = coordinator,
+        )
+
+        repository.deleteAll()
+
+        assertEquals(2, dao.pendingMemoryRuntimeDeletions().size)
+        assertTrue(dao.pendingMemoryRuntimeDeletions().all { it.isValid() && it.state == "PENDING" })
+        assertTrue(dao.conversations().isEmpty())
+    }
+
+    @Test fun deleteAllPreauthorizesEveryConversationBeforeAnyRoomMutation() = runBlocking {
+        val dao = open().historyDao()
+        listOf("conversation-alpha", "conversation-beta").forEach { id ->
+            dao.createConversation(ConversationRow(id, "encrypted-title", 1, 1, "demo-local"))
+        }
+        val coordinator = MemoryRuntimeDeletionCoordinator(
+            dao = dao,
+            authorizer = MemoryRuntimeSourceDeletionAuthorizer { it != "conversation-beta" },
+            core = MemoryRuntimeSourceDeletionCorePort { error("Recovery is not expected in this test") },
+            clock = { 20L },
+        )
+
+        assertNull(coordinator.beginAll(listOf("conversation-alpha", "conversation-beta")))
+        assertTrue(dao.pendingMemoryRuntimeDeletions().isEmpty())
+        assertNull(dao.memoryRuntimeGeneration("conversation-alpha"))
+        assertNull(dao.memoryRuntimeGeneration("conversation-beta"))
+        assertNull(dao.conversation("conversation-alpha")?.deletedAt)
+        assertNull(dao.conversation("conversation-beta")?.deletedAt)
+    }
+
+    @Test fun unauthorizedFormalSourceDeletionDoesNotMutateRoom() = runBlocking {
+        val dao = open().historyDao()
+        dao.createConversation(ConversationRow("conversation-denied", "encrypted-title", 1, 1, "demo-local"))
+        val coordinator = MemoryRuntimeDeletionCoordinator(
+            dao = dao,
+            authorizer = MemoryRuntimeSourceDeletionAuthorizer { false },
+            core = MemoryRuntimeSourceDeletionCorePort { error("Core must not be called for denied deletion") },
+            clock = { 20L },
+        )
+
+        assertNull(coordinator.begin("conversation-denied"))
+        assertNull(dao.memoryRuntimeGeneration("conversation-denied"))
+        assertTrue(dao.pendingMemoryRuntimeDeletions().isEmpty())
+        assertNull(dao.conversation("conversation-denied")?.deletedAt)
+    }
+
+    @Test fun formalDeletionRecoveryRetriesIdempotentCoreIntentBeforeAck() = runBlocking {
+        val dao = open().historyDao()
+        val row = checkNotNull(dao.beginMemoryRuntimeDeletion("conversation-retry", requestedAtMs = 10))
+        var failFirst = true
+        val seen = mutableListOf<MemoryRuntimeDeletionRow>()
+        val coordinator = MemoryRuntimeDeletionCoordinator(
+            dao = dao,
+            authorizer = MemoryRuntimeSourceDeletionAuthorizer { true },
+            core = MemoryRuntimeSourceDeletionCorePort { intent ->
+                seen += intent
+                if (failFirst) {
+                    failFirst = false
+                    throw IllegalStateException("synthetic Core interruption")
+                }
+                2L
+            },
+            clock = { 20L },
+        )
+
+        assertFalse(coordinator.recoverPending())
+        assertTrue(coordinator.hasPending())
+        assertEquals("PENDING", dao.memoryRuntimeDeletion(row.operationId)?.state)
+        assertTrue(coordinator.recoverPending())
+        assertFalse(coordinator.hasPending())
+        assertEquals(2, seen.size)
+        assertEquals(seen.first(), seen.last())
+        assertEquals(2L, dao.memoryRuntimeDeletion(row.operationId)?.nativeOwnerGeneration)
+        assertTrue(coordinator.recoverPending())
+        assertEquals(2, seen.size)
     }
 
     @Test fun completePendingTurnEnqueuesMemoryOperationAtomically() = runBlocking {

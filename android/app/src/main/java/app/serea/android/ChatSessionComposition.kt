@@ -17,6 +17,11 @@ internal data class ChatSessionComposition(
     val memoryManagementRepository: MemoryManagementRepository? = null,
     /** Context retrieval is disabled unless an explicitly opted-in synthetic factory supplies it. */
     val memoryContextPort: MemoryContextPort? = null,
+    /** Source-deletion recovery is absent in normal composition. */
+    val memoryRuntimeDeletionCoordinator: MemoryRuntimeDeletionCoordinator? = null,
+    /** Durable wake and worker ports are absent in normal composition. */
+    val memoryRuntimeWakeScheduler: MemoryRuntimeWakeScheduler? = null,
+    val memoryRuntimeOutboxWorkPort: MemoryRuntimeOutboxWorkPort? = null,
 )
 
 /** Implemented only in the explicitly opted-in isolated Embedded Core source set. */
@@ -39,6 +44,7 @@ internal interface SyntheticMemoryRuntimeChatSessionFactory {
         base: ChatSessionComposition,
         databaseOverride: SereaHistoryDatabase? = null,
         historyCipherOverride: KeystoreAesGcm? = null,
+        memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler? = null,
     ): ChatSessionComposition
 }
 

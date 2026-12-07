@@ -249,11 +249,56 @@ data class MemoryRuntimeGenerationRow(
     }
 }
 
+/** Durable formal-runtime tombstone request. Contains identifiers and generations, never Chat text. */
+@Entity(
+    tableName = "memory_runtime_deletions",
+    indices = [Index(value = ["conversationId", "tombstoneGeneration"], unique = true), Index(value = ["state", "requestedAtMs"])],
+)
+data class MemoryRuntimeDeletionRow(
+    @PrimaryKey val operationId: String,
+    val conversationId: String,
+    val sourceGeneration: Long,
+    val tombstoneGeneration: Long,
+    val requestedAtMs: Long,
+    @ColumnInfo(defaultValue = "'PENDING'") val state: String = "PENDING",
+    @ColumnInfo(defaultValue = "NULL") val nativeOwnerGeneration: Long? = null,
+    @ColumnInfo(defaultValue = "NULL") val completedAtMs: Long? = null,
+) {
+    fun isValid(): Boolean =
+        operationId == memoryRuntimeDeletionOperationId(conversationId, sourceGeneration, tombstoneGeneration) &&
+            requestedAtMs >= 0 && sourceGeneration >= 0 && tombstoneGeneration > sourceGeneration &&
+            when (state) {
+                "PENDING" -> nativeOwnerGeneration == null && completedAtMs == null
+                "COMPLETE" -> nativeOwnerGeneration != null && nativeOwnerGeneration > 0 &&
+                    completedAtMs != null && completedAtMs >= requestedAtMs
+                else -> false
+            }
+
+    override fun toString(): String = "MemoryRuntimeDeletionRow([REDACTED])"
+}
+
 enum class CompletedTurnOutcome { SUCCESS, RETRY, REJECT }
 
 private const val LEGACY_SOURCE_LINEAGE = "UNKNOWN"
 internal const val SYNTHETIC_MEMORY_EXTRACTION_CONTRACT_VERSION = 1
 internal fun historyMessageBodyAad(messageId: String): String = "message:$messageId:body"
+
+internal fun memoryRuntimeDeletionOperationId(
+    conversationId: String,
+    sourceGeneration: Long,
+    tombstoneGeneration: Long,
+): String {
+    require(conversationId.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+    require(sourceGeneration >= 0 && tombstoneGeneration > sourceGeneration)
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update("serea.memory.runtime.source-deletion.v1\u0000".toByteArray(Charsets.UTF_8))
+    digest.update(conversationId.toByteArray(Charsets.UTF_8))
+    digest.update(ByteBuffer.allocate(Long.SIZE_BYTES * 2).order(ByteOrder.BIG_ENDIAN)
+        .putLong(sourceGeneration).putLong(tombstoneGeneration).array())
+    return "memory-runtime-delete-" + digest.digest().joinToString("") {
+        (it.toInt() and 0xff).toString(16).padStart(2, '0')
+    }
+}
 
 internal fun syntheticDeletionOperationId(
     conversationId: String,
@@ -285,6 +330,121 @@ interface HistoryDao {
 
     @Query("SELECT * FROM memory_runtime_generations WHERE conversationId = :conversationId")
     suspend fun memoryRuntimeGeneration(conversationId: String): MemoryRuntimeGenerationRow?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMemoryRuntimeDeletion(row: MemoryRuntimeDeletionRow): Long
+
+    @Query("SELECT * FROM memory_runtime_deletions WHERE operationId = :operationId")
+    suspend fun memoryRuntimeDeletion(operationId: String): MemoryRuntimeDeletionRow?
+
+    @Query("SELECT * FROM memory_runtime_deletions WHERE conversationId = :conversationId ORDER BY tombstoneGeneration DESC LIMIT 1")
+    suspend fun latestMemoryRuntimeDeletion(conversationId: String): MemoryRuntimeDeletionRow?
+
+    @Query("SELECT * FROM memory_runtime_deletions WHERE conversationId = :conversationId AND state = 'PENDING' ORDER BY requestedAtMs LIMIT 1")
+    suspend fun pendingMemoryRuntimeDeletion(conversationId: String): MemoryRuntimeDeletionRow?
+
+    @Query("SELECT * FROM memory_runtime_deletions WHERE state = 'PENDING' ORDER BY requestedAtMs, operationId")
+    suspend fun pendingMemoryRuntimeDeletions(): List<MemoryRuntimeDeletionRow>
+
+    @Query("UPDATE memory_runtime_deletions SET state = 'COMPLETE', nativeOwnerGeneration = :nativeOwnerGeneration, completedAtMs = :completedAtMs WHERE operationId = :operationId AND conversationId = :conversationId AND sourceGeneration = :sourceGeneration AND tombstoneGeneration = :tombstoneGeneration AND state = 'PENDING'")
+    suspend fun markMemoryRuntimeDeletionComplete(
+        operationId: String,
+        conversationId: String,
+        sourceGeneration: Long,
+        tombstoneGeneration: Long,
+        nativeOwnerGeneration: Long,
+        completedAtMs: Long,
+    ): Int
+
+    @Transaction
+    suspend fun beginMemoryRuntimeDeletion(
+        conversationId: String,
+        requestedAtMs: Long,
+    ): MemoryRuntimeDeletionRow? {
+        if (!conversationId.matches(Regex("[A-Za-z0-9_-]{1,128}")) || requestedAtMs < 0) return null
+        val generation = memoryRuntimeGeneration(conversationId)
+            ?: MemoryRuntimeGenerationRow(conversationId, sourceGeneration = 0, revokedBeforeGeneration = 0)
+        val latest = latestMemoryRuntimeDeletion(conversationId)
+        if (latest != null && !latest.isValid()) return null
+        if (latest?.state == "PENDING") return latest
+        if (generation.sourceGeneration == Long.MAX_VALUE) return null
+        val tombstoneGeneration = generation.sourceGeneration + 1
+        val row = MemoryRuntimeDeletionRow(
+            operationId = memoryRuntimeDeletionOperationId(conversationId, generation.sourceGeneration, tombstoneGeneration),
+            conversationId = conversationId,
+            sourceGeneration = generation.sourceGeneration,
+            tombstoneGeneration = tombstoneGeneration,
+            requestedAtMs = requestedAtMs,
+        )
+        if (!row.isValid()) return null
+        if (insertMemoryRuntimeDeletion(row) == -1L) {
+            return latestMemoryRuntimeDeletion(conversationId)?.takeIf(MemoryRuntimeDeletionRow::isValid)
+        }
+        putMemoryRuntimeGeneration(
+            MemoryRuntimeGenerationRow(conversationId, tombstoneGeneration, tombstoneGeneration),
+        )
+        revokeMemoryRuntimeOperationsForConversation(conversationId, tombstoneGeneration)
+        return row
+    }
+
+    @Transaction
+    suspend fun completeMemoryRuntimeDeletion(
+        row: MemoryRuntimeDeletionRow,
+        nativeOwnerGeneration: Long,
+        completedAtMs: Long,
+    ): Boolean {
+        if (!row.isValid() || row.state != "PENDING" || nativeOwnerGeneration <= 0 || completedAtMs < row.requestedAtMs) return false
+        val existing = memoryRuntimeDeletion(row.operationId) ?: return false
+        if (existing.conversationId != row.conversationId ||
+            existing.sourceGeneration != row.sourceGeneration ||
+            existing.tombstoneGeneration != row.tombstoneGeneration) return false
+        if (existing.state == "COMPLETE") {
+            return existing.isValid() && existing.nativeOwnerGeneration == nativeOwnerGeneration
+        }
+        return markMemoryRuntimeDeletionComplete(
+            row.operationId,
+            row.conversationId,
+            row.sourceGeneration,
+            row.tombstoneGeneration,
+            nativeOwnerGeneration,
+            completedAtMs,
+        ) == 1
+    }
+
+    @Transaction
+    suspend fun beginMemoryRuntimeConversationDeletion(
+        conversationId: String,
+        requestedAtMs: Long,
+    ): MemoryRuntimeDeletionRow? {
+        if (!conversationId.matches(Regex("[A-Za-z0-9_-]{1,128}")) || requestedAtMs < 0) return null
+        val conversation = conversation(conversationId)
+        if (conversation == null || conversation.deletedAt != null) {
+            return latestMemoryRuntimeDeletion(conversationId)?.takeIf(MemoryRuntimeDeletionRow::isValid)
+        }
+        val row = beginMemoryRuntimeDeletion(conversationId, requestedAtMs) ?: return null
+        if (row.state == "PENDING") {
+            deleteCompletedTurns(conversationId)
+            deleteConversation(conversationId, requestedAtMs)
+            deleteMessages(conversationId)
+        }
+        return row
+    }
+
+    @Transaction
+    suspend fun beginMemoryRuntimeConversationDeletions(
+        conversationIds: List<String>,
+        requestedAtMs: Long,
+    ): List<MemoryRuntimeDeletionRow>? {
+        if (conversationIds.size > 128 || conversationIds.distinct().size != conversationIds.size || requestedAtMs < 0) {
+            return null
+        }
+        val rows = ArrayList<MemoryRuntimeDeletionRow>(conversationIds.size)
+        for (conversationId in conversationIds) {
+            rows += beginMemoryRuntimeConversationDeletion(conversationId, requestedAtMs)
+                ?: throw IllegalStateException("Formal Memory source deletion could not be journaled.")
+        }
+        return rows
+    }
 
     @Transaction
     suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String): Long? {
@@ -780,7 +940,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 13, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, MemoryRuntimeDeletionRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 14, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -789,7 +949,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
                 .build().also { instance = it }
         }
 
@@ -891,6 +1051,13 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN coreOwnerGeneration INTEGER NOT NULL DEFAULT 1")
             }
         }
+        internal val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_deletions (operationId TEXT NOT NULL, conversationId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, tombstoneGeneration INTEGER NOT NULL, requestedAtMs INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', nativeOwnerGeneration INTEGER DEFAULT NULL, completedAtMs INTEGER DEFAULT NULL, PRIMARY KEY(operationId))")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_memory_runtime_deletions_conversationId_tombstoneGeneration ON memory_runtime_deletions(conversationId, tombstoneGeneration)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_deletions_state_requestedAtMs ON memory_runtime_deletions(state, requestedAtMs)")
+            }
+        }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(database: SupportSQLiteDatabase) {
                 // Legacy rows have no authenticated lineage. The sentinel is interpreted through
@@ -931,6 +1098,7 @@ internal class ConversationRepository(
     private val dao: HistoryDao,
     private val cipher: KeystoreAesGcm,
     private val recordSyntheticCompletions: Boolean = false,
+    private val memoryRuntimeDeletionCoordinator: MemoryRuntimeDeletionCoordinator? = null,
 ) : ConversationHistoryPort {
     suspend fun create(id: String, title: String, modelId: String = "demo-local", now: Long = System.currentTimeMillis()) {
         dao.createConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
@@ -990,10 +1158,23 @@ internal class ConversationRepository(
         return updated == 1 || dao.messageStatus(messageId, conversationId) == status
     }
     override suspend fun delete(id: String, now: Long) {
-        dao.deleteHistoryWithSyntheticFence(id, now, recordSyntheticCompletions)
+        val coordinator = memoryRuntimeDeletionCoordinator
+        if (coordinator == null) {
+            dao.deleteHistoryWithSyntheticFence(id, now, recordSyntheticCompletions)
+        } else if (coordinator.begin(id) == null) {
+            throw IllegalStateException("Conversation deletion was not authorized.")
+        }
     }
     override suspend fun deleteAll() {
-        dao.deleteAllHistoryWithSyntheticFences(System.currentTimeMillis(), recordSyntheticCompletions)
+        val coordinator = memoryRuntimeDeletionCoordinator
+        if (coordinator == null) {
+            dao.deleteAllHistoryWithSyntheticFences(System.currentTimeMillis(), recordSyntheticCompletions)
+        } else {
+            val conversationIds = dao.conversations().map(ConversationRow::id)
+            if (coordinator.beginAll(conversationIds) == null) {
+                throw IllegalStateException("Conversation history deletion was not authorized.")
+            }
+        }
     }
     private suspend fun load(row: ConversationRow): StoredConversation = StoredConversation(
         row.id, decrypt(row.encryptedTitle, "conversation:${row.id}:title"), row.createdAt, row.updatedAt, row.modelId,

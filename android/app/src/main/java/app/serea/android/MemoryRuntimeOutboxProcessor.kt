@@ -127,6 +127,10 @@ internal data class MemoryRuntimeOutboxWorkerReport(
     val invalidClock: Boolean = false,
 )
 
+internal fun interface MemoryRuntimeOutboxWorkPort {
+    suspend fun processDue(): MemoryRuntimeOutboxWorkerReport
+}
+
 internal class MemoryRuntimeOutboxWorker(
     private val store: MemoryRuntimeOutboxStore,
     private val processor: MemoryRuntimeOutboxProcessor,

@@ -13,6 +13,7 @@ import uniffi.serea_android_bridge.SyntheticMemoryRuntimeRecord
 import uniffi.serea_android_bridge.SyntheticMemoryRuntimeSearch
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeApply
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeDelete
+import uniffi.serea_android_bridge.syntheticMemoryRuntimeDeleteConversation
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeForget
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeGeneration
 import uniffi.serea_android_bridge.syntheticMemoryRuntimeIdentity
@@ -25,6 +26,8 @@ private const val SYNTHETIC_OWNER_AUTH_TTL_MS = 60_000L
 private const val SYNTHETIC_RETRY_DELAY_MS = 30_000L
 private const val MAX_MANAGEMENT_PAGE_SIZE = 32
 private const val MAX_MANAGEMENT_PAGES = 4
+private const val DEFAULT_DATABASE_NAME = "serea-history.db"
+private const val DEFAULT_HISTORY_KEY_ALIAS = "serea-history-v1"
 
 internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryRuntimeChatSessionFactory {
     override fun connect(
@@ -32,14 +35,24 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         base: ChatSessionComposition,
         databaseOverride: SereaHistoryDatabase?,
         historyCipherOverride: KeystoreAesGcm?,
+        memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler?,
     ): ChatSessionComposition {
+        require(databaseOverride == null && historyCipherOverride == null || memoryRuntimeWakeSchedulerOverride != null) {
+            "Synthetic Memory overrides require an explicit wake scheduler."
+        }
         val embeddedPort = base.modelChatPort as? EmbeddedCoreModelChatPort
             ?: throw IllegalStateException("Synthetic Memory Core is unavailable.")
         val database = databaseOverride ?: SereaHistoryDatabase.open(applicationContext)
-        val history = ConversationRepository(
-            database.historyDao(),
-            historyCipherOverride ?: KeystoreAesGcm("serea-history-v1"),
+        val historyCipher = historyCipherOverride ?: KeystoreAesGcm(DEFAULT_HISTORY_KEY_ALIAS)
+        val wakeScheduler = memoryRuntimeWakeSchedulerOverride ?: SyntheticFormalMemoryRuntimeScheduler(
+            applicationContext,
+            DEFAULT_DATABASE_NAME,
+            DEFAULT_HISTORY_KEY_ALIAS,
         )
+        val startupRecoveryScheduled = wakeScheduler.scheduleStartupRecovery()
+        check(startupRecoveryScheduled || wakeScheduler === NoOpMemoryRuntimeWakeScheduler) {
+            "Synthetic Memory persistent recovery is unavailable."
+        }
         val usage = UsageRepository(database.usageDao())
         val localDemoPort = DemoChatComposition.create(usage, demoPort = embeddedPort)
         val clock = MemoryRuntimeClock { System.currentTimeMillis() }
@@ -56,18 +69,31 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
             ?: SyntheticMemoryManagementRepositoryFactoryLoader.loadOrNull()
                 ?.create(embeddedPort)
                 ?: throw IllegalStateException("Synthetic formal Memory management is unavailable.")
+        val deletionCoordinator = MemoryRuntimeDeletionCoordinator(
+            dao = database.historyDao(),
+            authorizer = SyntheticFormalMemoryRuntimeSourceDeletionAuthorizer(database.historyDao()),
+            core = SyntheticFormalMemoryRuntimeSourceDeletionCorePort(coreHandle, clock),
+            clock = clock::nowMs,
+            wakeScheduler = wakeScheduler,
+        )
+        val history = ConversationRepository(
+            database.historyDao(),
+            historyCipher,
+            memoryRuntimeDeletionCoordinator = deletionCoordinator,
+        )
         val worker = SyntheticFormalMemoryRuntimeOutboxWorker(
             store = RoomMemoryRuntimeOutboxStore(database.historyDao()),
             coreHandle = coreHandle,
             history = history,
             clock = clock,
             coreGeneration = coreGeneration,
+            deletionCoordinator = deletionCoordinator,
         )
         return base.copy(
             modelChatPort = localDemoPort,
             historyRepository = history,
             usageRepository = usage,
-            completedTurnObserver = SyntheticFormalMemoryRuntimeCompletedTurnObserver(worker),
+            completedTurnObserver = SyntheticFormalMemoryRuntimeCompletedTurnObserver(worker, wakeScheduler),
             memoryRuntimeOutboxIdentityPort = SyntheticFormalMemoryRuntimeIdentityPort(history, coreGeneration),
             memoryManagementRepository = managementRepository,
             memoryContextPort = SyntheticFormalMemoryContextProvider(
@@ -77,6 +103,9 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
                 coreGeneration = coreGeneration,
                 clock = clock,
             ),
+            memoryRuntimeDeletionCoordinator = deletionCoordinator,
+            memoryRuntimeWakeScheduler = wakeScheduler,
+            memoryRuntimeOutboxWorkPort = worker,
         )
     }
 }
@@ -249,13 +278,45 @@ internal class SyntheticFormalMemoryRuntimeCorePort(
 }
 
 /** Explicit host trigger for synthetic tests; normal composition has no scheduler or provider. */
+internal class SyntheticFormalMemoryRuntimeSourceDeletionAuthorizer(
+    private val dao: HistoryDao,
+) : MemoryRuntimeSourceDeletionAuthorizer {
+    override suspend fun authorize(conversationId: String): Boolean =
+        dao.conversation(conversationId)?.deletedAt == null
+}
+
+internal class SyntheticFormalMemoryRuntimeSourceDeletionCorePort(
+    private val coreHandle: suspend () -> ULong,
+    private val clock: MemoryRuntimeClock = MemoryRuntimeClock { System.currentTimeMillis() },
+) : MemoryRuntimeSourceDeletionCorePort {
+    override suspend fun deleteSource(intent: MemoryRuntimeDeletionRow): Long = withContext(Dispatchers.IO) {
+        require(intent.isValid() && intent.state == "PENDING")
+        val nowMs = maxOf(clock.nowMs(), intent.requestedAtMs)
+        require(nowMs >= 0L)
+        syntheticMemoryRuntimeDeleteConversation(
+            coreHandle(),
+            SOURCE_DELETE_AUTHORIZATION_TOKEN,
+            nowMs.toULong(),
+            intent.conversationId,
+            intent.sourceGeneration.toULong(),
+            intent.tombstoneGeneration.toULong(),
+            intent.operationId,
+        ).toLong()
+    }
+
+    private companion object {
+        const val SOURCE_DELETE_AUTHORIZATION_TOKEN = "synthetic-memory-source-delete-v1"
+    }
+}
+
 internal class SyntheticFormalMemoryRuntimeOutboxWorker(
     store: MemoryRuntimeOutboxStore,
     coreHandle: suspend () -> ULong,
     history: ConversationHistoryPort,
     clock: MemoryRuntimeClock,
     coreGeneration: SyntheticMemoryRuntimeCoreGenerationPort,
-) {
+    private val deletionCoordinator: MemoryRuntimeDeletionCoordinator,
+) : MemoryRuntimeOutboxWorkPort {
     private val processor = MemoryRuntimeOutboxProcessor(
         store = store,
         ownerAuthenticator = SyntheticFormalMemoryRuntimeOwnerAuthenticator(history, clock, coreGeneration = coreGeneration),
@@ -270,14 +331,28 @@ internal class SyntheticFormalMemoryRuntimeOutboxWorker(
         maxBatchSize = MAX_MANAGEMENT_PAGE_SIZE,
     )
 
-    suspend fun processDue() = worker.processDue()
+    override suspend fun processDue(): MemoryRuntimeOutboxWorkerReport =
+        if (deletionCoordinator.recoverPending()) worker.processDue()
+        else MemoryRuntimeOutboxWorkerReport(0, emptyList(), discoveryFailed = true)
 }
 
 internal class SyntheticFormalMemoryRuntimeCompletedTurnObserver(
-    private val worker: SyntheticFormalMemoryRuntimeOutboxWorker,
+    private val worker: MemoryRuntimeOutboxWorkPort,
+    private val wakeScheduler: MemoryRuntimeWakeScheduler,
 ) : CompletedTurnObserver {
     override suspend fun onCompleted(turn: CompletedTurnIdentity) {
-        worker.processDue()
+        wakeScheduler.onRecoveryNeeded(minimumLatencyMs = RECOVERY_WAKE_DELAY_MS)
+        val report = worker.processDue()
+        if (report.discoveryFailed || report.invalidClock || report.outcomes.any {
+                it == MemoryRuntimeProcessingOutcome.RETRY_SCHEDULED ||
+                    it == MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+            }) {
+            wakeScheduler.onRecoveryNeeded(minimumLatencyMs = RECOVERY_WAKE_DELAY_MS)
+        }
+    }
+
+    private companion object {
+        const val RECOVERY_WAKE_DELAY_MS = 60_000L
     }
 }
 

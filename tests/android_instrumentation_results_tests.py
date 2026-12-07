@@ -149,9 +149,9 @@ class InstrumentationResultTests(unittest.TestCase):
             if line.strip() and not line.startswith("#")
         }
         self.assertEqual(104, len(required_tests))
-        self.assertEqual(22, len(additional_tests))
+        self.assertEqual(27, len(additional_tests))
         self.assertFalse(required_tests & additional_tests)
-        # Explicit non-required diagnostics and focused UI cases stay outside the 126 formal tests.
+        # Explicit non-required diagnostics and focused UI cases stay outside the 131 formal tests.
         self.assertEqual(33, len(non_required_tests))
         self.assertFalse(non_required_tests & (required_tests | additional_tests))
         required: dict[str, int] = {}
@@ -199,25 +199,25 @@ class InstrumentationResultTests(unittest.TestCase):
 
             suite = results / "TEST-campaign.xml"
             suite.write_text(
-                f'<testsuite tests="126" failures="0" errors="0" skipped="0">'
+                f'<testsuite tests="131" failures="0" errors="0" skipped="0">'
                 + "".join(cases)
                 + "</testsuite>",
                 encoding="utf-8",
             )
             verifier = repo / "tools/verify_android_instrumentation.py"
             args = [
-                "python3", str(verifier), str(results), "--minimum", "126", "--exact-count", "126",
+                "python3", str(verifier), str(results), "--minimum", "131", "--exact-count", "131",
                 "--source-root", str(source_root), "--required-test-manifest", str(required_manifest),
                 "--additional-test-manifest", str(additional_manifest),
                 "--non-required-test-manifest", str(non_required_manifest), "--required-count", "104",
-                "--additional-count", "22", "--api-level", "35", "--profile-verifier-log", str(profile_log),
+                "--additional-count", "27", "--api-level", "35", "--profile-verifier-log", str(profile_log),
             ]
             for class_name, count in required.items():
                 args.extend(("--require-class", f"{class_name}={count}"))
             complete = subprocess.run(args, capture_output=True, text=True)
             self.assertEqual(0, complete.returncode, complete.stderr)
             self.assertIn("Original Required Set: 104/104 PASS", complete.stdout)
-            self.assertIn("Additional Tests: 22/22 PASS; total=126", complete.stdout)
+            self.assertIn("Additional Tests: 27/27 PASS; total=131", complete.stdout)
             self.assertIn("ProfileVerifier runtime evidence: API 35", complete.stdout)
 
             unexpected_source = source_root / "a" / "UnlistedDiagnostic.kt"
@@ -229,14 +229,14 @@ class InstrumentationResultTests(unittest.TestCase):
             unexpected_source.unlink()
 
             suite.write_text(
-                f'<testsuite tests="125" failures="0" errors="0" skipped="0">'
+                f'<testsuite tests="130" failures="0" errors="0" skipped="0">'
                 + "".join(cases[:-1])
                 + "</testsuite>",
                 encoding="utf-8",
             )
             partial = subprocess.run(args, capture_output=True, text=True)
             self.assertNotEqual(0, partial.returncode)
-        self.assertIn("only 125 tests were recorded; expected at least 126", partial.stderr)
+        self.assertIn("only 130 tests were recorded; expected at least 131", partial.stderr)
 
     def test_profile_verifier_runtime_evidence_is_api_specific_and_positive(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

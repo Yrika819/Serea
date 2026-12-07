@@ -42,7 +42,7 @@ def verify_junit(root: Path) -> None:
                 skipped += sum(x.tag.rsplit("}", 1)[-1] == "skipped" for x in case)
                 failures += sum(x.tag.rsplit("}", 1)[-1] == "failure" for x in case)
                 errors += sum(x.tag.rsplit("}", 1)[-1] == "error" for x in case)
-    require(count == 126, f"JUnit count {count}, expected 126")
+    require(count == 131, f"JUnit count {count}, expected 131")
     require(skipped == failures == errors == 0, f"JUnit skipped={skipped}, failures={failures}, errors={errors}")
 
 
@@ -82,11 +82,11 @@ def verify_api(api: int, root: Path, job_result: str, args: argparse.Namespace) 
             f"API {api} Process Death log missing")
     verify_junit(evidence / "junit")
     command = [sys.executable, str(args.junit_verifier), str(evidence / "junit"),
-               "--source-root", str(args.source_root), "--minimum", "126", "--exact-count", "126",
+               "--source-root", str(args.source_root), "--minimum", "131", "--exact-count", "131",
                "--required-test-manifest", str(args.required_manifest),
                "--additional-test-manifest", str(args.additional_manifest),
                "--non-required-test-manifest", str(args.non_required_manifest),
-               "--required-count", "104", "--additional-count", "22", "--api-level", str(api),
+               "--required-count", "104", "--additional-count", "27", "--api-level", str(api),
                "--profile-verifier-log", str(evidence / "logcat-live.txt")]
     for test_class, count in (("app.serea.android.EncryptedHistoryTest", 17),
                               ("app.serea.android.ChatScreenTest", 17),

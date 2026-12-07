@@ -211,7 +211,13 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             withTimeout(30_000) { workerCompletions.receive() }
             val independentOutboxRows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
             assertEquals(1, independentOutboxRows.size)
-            assertTrue(independentOutboxRows.single().state == "ACKNOWLEDGED")
+            val workerReport = (wiredSession.completedTurnObserver as? SyntheticFormalMemoryRuntimeCompletedTurnObserver)
+                ?.lastReport
+            assertEquals(
+                "independent row state=${independentOutboxRows.single().state}, report=$workerReport",
+                "ACKNOWLEDGED",
+                independentOutboxRows.single().state,
+            )
             val allOutboxRows = outboxRows + independentOutboxRows
 
             assertEquals(3, dispatchedRequests.size)

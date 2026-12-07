@@ -1,5 +1,7 @@
 package app.serea.android
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -48,6 +50,48 @@ class MemoryRuntimeOutboxWorkerTest {
         assertEquals("ACKNOWLEDGED", store.rows["op-1"]?.state)
         assertEquals("ACKNOWLEDGED", store.rows["op-2"]?.state)
         assertEquals("PENDING", store.rows["op-future"]?.state)
+    }
+
+    @Test
+    fun duplicateSchedulerDeliveryDuringCoreDispatchDoesNotApplyTwice() = runBlocking {
+        val store = FakeStore(listOf(row("op-duplicate")))
+        val coreStarted = CompletableDeferred<Unit>()
+        val allowCoreToFinish = CompletableDeferred<Unit>()
+        var coreCalls = 0
+        val processor = MemoryRuntimeOutboxProcessor(
+            store = store,
+            ownerAuthenticator = MemoryRuntimeOwnerAuthenticator { claimed ->
+                MemoryRuntimeCapability.issue(claimed, expiresAtMs = 10_000, opaqueToken = "synthetic-grant")
+            },
+            core = MemoryRuntimeCorePort { claimed, _ ->
+                coreCalls++
+                coreStarted.complete(Unit)
+                allowCoreToFinish.await()
+                MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
+            },
+            clock = MemoryRuntimeClock { 100 },
+        )
+        val worker = MemoryRuntimeOutboxWorker(
+            store = store,
+            processor = processor,
+            clock = MemoryRuntimeClock { 100 },
+            leaseDurationMs = 500,
+            maxBatchSize = 1,
+            leaseTokenFactory = { "duplicate-lease-$it" },
+        )
+
+        val firstDelivery = async { worker.processDue() }
+        coreStarted.await()
+        val duplicateDelivery = worker.processDue()
+        allowCoreToFinish.complete(Unit)
+        val firstReport = firstDelivery.await()
+
+        assertEquals(1, firstReport.enumerated)
+        assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), firstReport.outcomes)
+        assertEquals(0, duplicateDelivery.enumerated)
+        assertTrue(duplicateDelivery.outcomes.isEmpty())
+        assertEquals(1, coreCalls)
+        assertEquals("ACKNOWLEDGED", store.rows["op-duplicate"]?.state)
     }
 
     private fun row(operationId: String, nextAttemptAtMs: Long = 0) = MemoryRuntimeOutboxRow(

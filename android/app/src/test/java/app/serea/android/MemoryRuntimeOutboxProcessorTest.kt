@@ -62,6 +62,34 @@ class MemoryRuntimeOutboxProcessorTest {
         assertEquals("REVOKED", store.current?.state)
     }
 
+    @Test fun roomDeletionAfterClaimBeforeCoreDispatchNeverInvokesCore() = runBlocking {
+        val store = FakeStore(row)
+        var coreCalls = 0
+        val processor = MemoryRuntimeOutboxProcessor(
+            store,
+            MemoryRuntimeOwnerAuthenticator { claimed ->
+                store.current = checkNotNull(store.current).copy(
+                    state = "REVOKED",
+                    leaseToken = null,
+                    leaseUntilMs = null,
+                )
+                MemoryRuntimeCapability.issue(claimed, 10_000, "synthetic-grant")
+            },
+            MemoryRuntimeCorePort { claimed, _ ->
+                coreCalls++
+                MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
+            },
+            MemoryRuntimeClock { 100 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.REVOKED,
+            processor.process("op-123", 100, "lease-delete-race", 500),
+        )
+        assertEquals(0, coreCalls)
+        assertEquals("REVOKED", store.current?.state)
+    }
+
     @Test fun capabilityExpiredDuringOwnerAuthenticationNeverCallsCore() = runBlocking {
         val store = FakeStore(row)
         var now = 100L

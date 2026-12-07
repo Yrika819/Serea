@@ -126,6 +126,59 @@ class MemoryRuntimeOutboxTest {
         assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
     }
 
+    @Test fun roomDeletionDuringAuthorizationRevokesClaimBeforeCoreDispatch() = runBlocking {
+        val dao = open().historyDao()
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        dao.putMessage(
+            MessageRow(
+                id = "user-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "USER",
+                encryptedBody = "encrypted-user-message",
+                classification = "PERSONAL",
+                createdAt = 1,
+                status = "PENDING",
+            ),
+        )
+        val operation = row().copy(sourceGeneration = 1)
+        dao.completePendingTurn(
+            "user-message-alpha",
+            MessageRow(
+                id = "assistant-message-alpha",
+                conversationId = "conversation-alpha",
+                role = "ASSISTANT",
+                encryptedBody = "encrypted-assistant-message",
+                classification = "PERSONAL",
+                createdAt = 2,
+                status = "COMPLETED",
+            ),
+            memoryRuntimeOperation = operation,
+        )
+
+        val store = RoomMemoryRuntimeOutboxStore(dao)
+        var coreCalls = 0
+        val processor = MemoryRuntimeOutboxProcessor(
+            store = store,
+            ownerAuthenticator = MemoryRuntimeOwnerAuthenticator { claimed ->
+                assertNotNull(dao.beginMemoryRuntimeConversationDeletion("conversation-alpha", requestedAtMs = 3))
+                MemoryRuntimeCapability.issue(claimed, expiresAtMs = 10_000, opaqueToken = "synthetic-grant")
+            },
+            core = MemoryRuntimeCorePort { claimed, _ ->
+                coreCalls++
+                MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
+            },
+            clock = MemoryRuntimeClock { 10 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.REVOKED,
+            processor.process(operation.operationId, 10, "lease-delete-race", 100),
+        )
+        assertEquals(0, coreCalls)
+        assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertEquals("PENDING", dao.pendingMemoryRuntimeDeletion("conversation-alpha")?.state)
+    }
+
     @Test fun formalSourceDeletionIsDurableIdempotentAndRevokesBeforeCompletion() = runBlocking {
         val name = "serea-memory-runtime-delete-${UUID.randomUUID()}.db"
         var dao = open(name).historyDao()

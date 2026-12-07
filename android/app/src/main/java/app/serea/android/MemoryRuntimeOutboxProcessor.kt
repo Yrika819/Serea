@@ -247,6 +247,26 @@ internal class MemoryRuntimeOutboxProcessor(
             return revoke(row, leaseToken)
         }
 
+        // Authentication can suspend while Room deletion advances the source fence and revokes
+        // this lease. Re-read the exact claimed row immediately before JNI; the native generation
+        // tombstone remains the final fence for a deletion racing after this check.
+        val latest = try {
+            store.get(operationId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        }
+        if (latest == null) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        if (latest.operationId == operationId && latest.state == "REVOKED") {
+            return MemoryRuntimeProcessingOutcome.REVOKED
+        }
+        if (latest != row) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        val dispatchTimeMs = clock.nowMs()
+        if (dispatchTimeMs < authorizationTimeMs || dispatchTimeMs >= leaseUntilMs ||
+            !capability.isBoundTo(row, dispatchTimeMs)
+        ) return revoke(row, leaseToken)
+
         val result = try {
             core.apply(row, capability)
         } catch (cancelled: CancellationException) {

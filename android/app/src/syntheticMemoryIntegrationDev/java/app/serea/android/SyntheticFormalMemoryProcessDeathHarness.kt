@@ -91,10 +91,9 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             check(memoryRecords(runtime.session).size == 1)
             Log.i(TAG, "STAGE:ROOM_DELETE_SOURCE_VERIFIED")
 
-            val history = checkNotNull(runtime.session.historyRepository)
-            history.delete(conversationId)
+            val intent = checkNotNull(runtime.database.historyDao()
+                .beginMemoryRuntimeConversationDeletion(conversationId, System.currentTimeMillis()))
             Log.i(TAG, "STAGE:ROOM_DELETE_ROOM_OPERATION_RETURNED")
-            val intent = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
             check(intent.isValid() && intent.state == "PENDING")
             check(runtime.database.historyDao().conversation(conversationId) == null)
             check(preferences.edit()

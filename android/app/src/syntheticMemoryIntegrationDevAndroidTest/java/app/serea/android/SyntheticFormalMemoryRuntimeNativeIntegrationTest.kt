@@ -208,6 +208,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, independentCompleted.errorMessage)
             assertEquals(2, independentCompleted.conversation.messages.size)
+            withTimeout(30_000) { workerCompletions.receive() }
             val independentOutboxRows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
             assertEquals(1, independentOutboxRows.size)
             assertTrue(independentOutboxRows.single().state == "ACKNOWLEDGED")

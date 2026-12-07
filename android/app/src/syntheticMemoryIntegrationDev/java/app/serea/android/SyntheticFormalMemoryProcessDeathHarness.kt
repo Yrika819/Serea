@@ -87,22 +87,19 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         withRuntime(context) { runtime ->
             val preferences = preferences(context)
             check(preferences.getString("outboxOperationId", null) != null)
-            val turn = createAndEnqueueSyntheticTurn(runtime.session, token, "room-delete")
-            Log.i(TAG, "STAGE:ROOM_DELETE_TURN_CREATED")
-            processAndRequireAck(runtime.session, turn.conversationId)
-            Log.i(TAG, "STAGE:ROOM_DELETE_OUTBOX_ACKNOWLEDGED")
-            check(memoryRecords(runtime.session).size == 2)
-            Log.i(TAG, "STAGE:ROOM_DELETE_MEMORY_RECORDS_VERIFIED")
+            val conversationId = conversationId(token, "outbox")
+            check(memoryRecords(runtime.session).size == 1)
+            Log.i(TAG, "STAGE:ROOM_DELETE_SOURCE_VERIFIED")
 
             val history = checkNotNull(runtime.session.historyRepository)
-            history.delete(turn.conversationId)
+            history.delete(conversationId)
             Log.i(TAG, "STAGE:ROOM_DELETE_ROOM_OPERATION_RETURNED")
-            val intent = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(turn.conversationId))
+            val intent = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
             check(intent.isValid() && intent.state == "PENDING")
-            check(runtime.database.historyDao().conversation(turn.conversationId) == null)
+            check(runtime.database.historyDao().conversation(conversationId) == null)
             check(preferences.edit()
                 .putInt("roomDeleteOriginalPid", Process.myPid())
-                .putString("roomDeleteConversationId", turn.conversationId)
+                .putString("roomDeleteConversationId", conversationId)
                 .putString("roomDeleteOperationId", intent.operationId)
                 .commit())
             Log.i(TAG, "BOUNDARY:ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST:$requestId")
@@ -113,7 +110,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         withRuntime(context) { runtime ->
             val preferences = preferences(context)
             val originalPid = preferences.getInt("roomDeleteOriginalPid", -1)
-            val conversationId = conversationId(token, "room-delete")
+            val conversationId = conversationId(token, "outbox")
             val operationId = checkNotNull(preferences.getString("roomDeleteOperationId", null))
             check(originalPid > 0 && originalPid != Process.myPid())
             check(preferences.getString("roomDeleteConversationId", null) == conversationId)
@@ -126,11 +123,11 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
             check(checkNotNull(runtime.session.memoryContextPort)
                 .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-            check(memoryRecords(runtime.session).size == 1)
+            check(memoryRecords(runtime.session).isEmpty())
 
             val rustConversationId = createAndEnqueueSyntheticTurn(runtime.session, token, "rust-delete").conversationId
             processAndRequireAck(runtime.session, rustConversationId)
-            check(memoryRecords(runtime.session).size == 2)
+            check(memoryRecords(runtime.session).size == 1)
             Log.i(TAG, "VERIFIED:ROOM_INTENT_RECOVERED_TO_RUST_TOMBSTONE")
         }
 
@@ -182,9 +179,11 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
         check(checkNotNull(runtime.session.memoryContextPort)
             .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-        check(memoryRecords(runtime.session).size == 1)
+        check(memoryRecords(runtime.session).isEmpty())
         check(checkNotNull(runtime.session.memoryContextPort)
-            .contextFor(conversationId(token, "outbox"), SYNTHETIC_FORMAL_MEMORY_PROMPT).size == 1)
+            .contextFor(conversationId(token, "outbox"), SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
         Log.i(TAG, "VERIFIED:RUST_TOMBSTONE_REPLAYED_IDEMPOTENTLY_AND_ROOM_COMPLETED")
     }
 

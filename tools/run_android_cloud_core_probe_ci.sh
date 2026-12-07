@@ -14,6 +14,8 @@ case "$mode" in
   instrumentation) ;;
   native-memory-process-death)
     [[ "$method" == 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply' ]] || exit 2 ;;
+  formal-memory-process-death)
+    [[ "$method" == 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement' ]] || exit 2 ;;
   *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
 esac
 target_package='app.serea.android.isolated'
@@ -131,6 +133,10 @@ if [[ "$mode" == native-memory-process-death ]]; then
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
     | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_native_process_death.sh" "$campaign_token" "$evidence"
+elif [[ "$mode" == formal-memory-process-death ]]; then
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
+    | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_formal_memory_process_death.sh" "$campaign_token" "$evidence"
 else
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
     > "$evidence/fresh-namespace-seed.txt" 2>&1

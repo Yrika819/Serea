@@ -36,6 +36,8 @@ class MemoryRuntimeOutboxTest {
                 databaseName = name
             }
 
+    private class SimulatedProcessDeathAtRoomAcknowledgement : RuntimeException()
+
     private fun row(operationId: String = "memory-op-${"a".repeat(32)}") =
         MemoryRuntimeOutboxRow(
             operationId = operationId,
@@ -378,6 +380,58 @@ class MemoryRuntimeOutboxTest {
         assertEquals("PENDING", dao.messageStatus("user-message-alpha", "conversation-alpha"))
         assertNull(dao.message("assistant-message-alpha"))
         assertNull(dao.memoryRuntimeOperation(operation.operationId))
+    }
+
+    @Test fun nativeCommitBeforeRoomAcknowledgementReopensAndAcknowledgesSameIdentity() = runBlocking {
+        val name = "serea-memory-runtime-crash-${UUID.randomUUID()}.db"
+        var dao = open(name).historyDao()
+        val operation = row("memory-op-${"f".repeat(32)}")
+        assertTrue(dao.enqueueMemoryRuntimeOperation(operation))
+        val receipts = mutableMapOf<String, MemoryRuntimeReceipt>()
+        var coreCalls = 0
+        val core = MemoryRuntimeCorePort { claimed, _ ->
+            coreCalls++
+            MemoryRuntimeCoreResult.Applied(
+                receipts.getOrPut(claimed.operationId) { MemoryRuntimeReceipt.forRow(claimed) },
+            )
+        }
+        val crashingStore = object : MemoryRuntimeOutboxStore by RoomMemoryRuntimeOutboxStore(dao) {
+            override suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean {
+                throw SimulatedProcessDeathAtRoomAcknowledgement()
+            }
+        }
+        fun worker(store: MemoryRuntimeOutboxStore, nowMs: Long) = MemoryRuntimeOutboxWorker(
+            store = store,
+            processor = MemoryRuntimeOutboxProcessor(
+                store = store,
+                ownerAuthenticator = MemoryRuntimeOwnerAuthenticator { claimed ->
+                    MemoryRuntimeCapability.issue(claimed, expiresAtMs = 100, opaqueToken = "process-death-test")
+                },
+                core = core,
+                clock = MemoryRuntimeClock { nowMs },
+            ),
+            clock = MemoryRuntimeClock { nowMs },
+            leaseDurationMs = 10,
+            maxBatchSize = 1,
+            leaseTokenFactory = { "lease-$nowMs" },
+        )
+
+        val interrupted = worker(crashingStore, nowMs = 10).processDue()
+        assertEquals(listOf(MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN), interrupted.outcomes)
+        assertEquals("CLAIMED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertEquals(1, dao.memoryRuntimeOperation(operation.operationId)?.attempts)
+
+        database?.close()
+        database = null
+        dao = open(name).historyDao()
+        assertEquals("CLAIMED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        val recovered = worker(RoomMemoryRuntimeOutboxStore(dao), nowMs = 21).processDue()
+
+        assertEquals(listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED), recovered.outcomes)
+        assertEquals("ACKNOWLEDGED", dao.memoryRuntimeOperation(operation.operationId)?.state)
+        assertEquals(2, dao.memoryRuntimeOperation(operation.operationId)?.attempts)
+        assertEquals(2, coreCalls)
+        assertEquals(setOf(operation.operationId), receipts.keys)
     }
 
     @Test fun processorAcknowledgesRoomBackedCoreReceipt() = runBlocking {

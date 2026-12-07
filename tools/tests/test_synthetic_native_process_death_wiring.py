@@ -1,4 +1,5 @@
 import os
+import platform
 import subprocess
 import tempfile
 import unittest
@@ -11,19 +12,37 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
     def test_debug_phases_are_isolated_and_authorized(self):
         source = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text()
         self.assertIn('"native-memory-seed", "native-memory-verify" -> ISOLATED_PACKAGE', source)
+        self.assertIn('in FORMAL_MEMORY_PROCESS_DEATH_PHASES -> ISOLATED_PACKAGE', source)
+        self.assertIn('private val FORMAL_MEMORY_PROCESS_DEATH_PHASES = setOf(', source)
+        self.assertIn('"formal-outbox-seed"', source)
+        self.assertIn('"formal-room-delete-seed"', source)
+        self.assertIn('"formal-rust-delete-verify"', source)
+        self.assertIn(') + FORMAL_MEMORY_PROCESS_DEATH_PHASES', source)
         allowed = source.split('private val DESTRUCTIVE_PHASES = setOf(', 1)[1].split(')', 1)[0]
         self.assertIn('"native-memory-seed"', allowed)
         self.assertIn('"native-memory-verify"', allowed)
         self.assertIn('verifyProcessDeathAuthorization(context, token)', source)
         self.assertIn('consumeProcessDeathAuthorization(context, token)', source)
+        self.assertIn('validateFormalMemoryProcessDeathDevice()', source)
+        self.assertIn('Build.VERSION.SDK_INT == 35', source)
+        self.assertIn('Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L', source)
 
     def test_ci_mode_is_guarded_and_preserves_result_evidence(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
         self.assertIn('case_name: native-memory-process-death', workflow)
+        self.assertIn('case_name: formal-memory-process-death', workflow)
         self.assertIn('SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}', workflow)
         self.assertIn('SEREA_DISPOSABLE_CI_EMULATOR', script)
         self.assertIn('native-memory-process-death', script)
+        self.assertIn('formal-memory-process-death', script)
+        formal_script = (ROOT / 'tools/run_android_synthetic_formal_memory_process_death.sh').read_text()
+        formal_harness = (ROOT / 'android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryProcessDeathHarness.kt').read_text()
+        self.assertIn('run_android_synthetic_formal_memory_process_death.sh', script)
+        self.assertIn('OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK', formal_script)
+        self.assertIn('ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST', formal_script)
+        self.assertIn('RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK', formal_script)
+        self.assertIn('terminateCurrentProcess()', formal_harness)
         native_script = (ROOT / 'tools/run_android_synthetic_native_process_death.sh').read_text()
         self.assertIn('run_android_synthetic_native_process_death.sh', script)
         self.assertIn('native-process-death-status.txt', native_script)
@@ -41,6 +60,18 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(Path(evidence).iterdir()), [])
 
+    def test_formal_process_death_refuses_non_ci_and_invalid_tokens_before_adb(self):
+        script = ROOT / 'tools/run_android_synthetic_formal_memory_process_death.sh'
+        with tempfile.TemporaryDirectory() as evidence:
+            environment = dict(os.environ, GITHUB_ACTIONS='false', SEREA_DISPOSABLE_CI_EMULATOR='1', PATH='/nonexistent')
+            result = subprocess.run(['/bin/bash', str(script), 'safe-token', evidence], env=environment, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(evidence).iterdir()), [])
+            environment['GITHUB_ACTIONS'] = 'true'
+            result = subprocess.run(['/bin/bash', str(script), 'invalid/token', evidence], env=environment, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(evidence).iterdir()), [])
+
     def test_host_requires_native_boundary_and_a_different_process(self):
         version = subprocess.run(['/bin/bash', '-c', '(( BASH_VERSINFO[0] >= 4 ))'], capture_output=True)
         production_script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'
@@ -48,11 +79,13 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
             root = Path(temporary)
             script = production_script
             if version.returncode != 0:
+                if platform.system() == 'Darwin':
+                    self.skipTest('macOS Bash 3 mock process-death loop is unreliable; Linux CI exercises the real Bash 5 guard')
                 # Bash 3 cannot execute the real guard's mapfile. Exercise only the
                 # host state machine with an explicit test double; Linux CI still
                 # executes the real guard with Bash 5, and guard refusal is tested above.
                 script = root / production_script.name
-                script.write_text(production_script.read_text())
+                script.write_text(production_script.read_text().replace('sleep 1', ':'))
                 (root / 'assert_disposable_android_emulator.sh').write_text(
                     '[[ "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]] || return 1\n'
                     'export ANDROID_SERIAL=emulator-5554\n'
@@ -83,7 +116,7 @@ exit 2
 ''')
             adb.chmod(0o755)
             sleep = root / 'sleep'
-            sleep.write_text('#!/bin/sh\\nexit 0\\n')
+            sleep.write_text('#!/bin/sh\nexit 0\n')
             sleep.chmod(0o755)
             for scenario in ('success', 'missing-boundary', 'same-pid'):
                 evidence = root / scenario
@@ -109,7 +142,7 @@ exit 2
     def test_unknown_or_mismatched_probe_mode_is_rejected(self):
         script = ROOT / 'tools/run_android_cloud_core_probe_ci.sh'
         base = dict(os.environ, SEREA_CLOUD_CORE_METHOD='app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage', PATH='/nonexistent')
-        for mode in ('unknown', 'native-memory-process-death'):
+        for mode in ('unknown', 'native-memory-process-death', 'formal-memory-process-death'):
             result = subprocess.run(['/bin/bash', str(script)], env=dict(base, SEREA_CLOUD_PROBE_MODE=mode), capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
 

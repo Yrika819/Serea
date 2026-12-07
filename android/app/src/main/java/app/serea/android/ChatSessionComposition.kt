@@ -45,6 +45,9 @@ internal interface SyntheticMemoryRuntimeChatSessionFactory {
         databaseOverride: SereaHistoryDatabase? = null,
         historyCipherOverride: KeystoreAesGcm? = null,
         memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler? = null,
+        memoryRuntimeOutboxStoreOverride: MemoryRuntimeOutboxStore? = null,
+        memoryRuntimeSourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort? = null,
+        memoryRuntimeOutboxLeaseDurationMs: Long = 60_000L,
     ): ChatSessionComposition
 }
 

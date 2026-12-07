@@ -36,6 +36,9 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         databaseOverride: SereaHistoryDatabase?,
         historyCipherOverride: KeystoreAesGcm?,
         memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler?,
+        memoryRuntimeOutboxStoreOverride: MemoryRuntimeOutboxStore?,
+        memoryRuntimeSourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort?,
+        memoryRuntimeOutboxLeaseDurationMs: Long,
     ): ChatSessionComposition {
         require(databaseOverride == null && historyCipherOverride == null || memoryRuntimeWakeSchedulerOverride != null) {
             "Synthetic Memory overrides require an explicit wake scheduler."
@@ -72,7 +75,8 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         val deletionCoordinator = MemoryRuntimeDeletionCoordinator(
             dao = database.historyDao(),
             authorizer = SyntheticFormalMemoryRuntimeSourceDeletionAuthorizer(database.historyDao()),
-            core = SyntheticFormalMemoryRuntimeSourceDeletionCorePort(coreHandle, clock),
+            core = memoryRuntimeSourceDeletionCoreOverride
+                ?: SyntheticFormalMemoryRuntimeSourceDeletionCorePort(coreHandle, clock),
             clock = clock::nowMs,
             wakeScheduler = wakeScheduler,
         )
@@ -82,12 +86,13 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
             memoryRuntimeDeletionCoordinator = deletionCoordinator,
         )
         val worker = SyntheticFormalMemoryRuntimeOutboxWorker(
-            store = RoomMemoryRuntimeOutboxStore(database.historyDao()),
+            store = memoryRuntimeOutboxStoreOverride ?: RoomMemoryRuntimeOutboxStore(database.historyDao()),
             coreHandle = coreHandle,
             history = history,
             clock = clock,
             coreGeneration = coreGeneration,
             deletionCoordinator = deletionCoordinator,
+            leaseDurationMs = memoryRuntimeOutboxLeaseDurationMs,
         )
         return base.copy(
             modelChatPort = localDemoPort,
@@ -316,6 +321,7 @@ internal class SyntheticFormalMemoryRuntimeOutboxWorker(
     clock: MemoryRuntimeClock,
     coreGeneration: SyntheticMemoryRuntimeCoreGenerationPort,
     private val deletionCoordinator: MemoryRuntimeDeletionCoordinator,
+    leaseDurationMs: Long = 60_000L,
 ) : MemoryRuntimeOutboxWorkPort {
     private val processor = MemoryRuntimeOutboxProcessor(
         store = store,
@@ -327,7 +333,7 @@ internal class SyntheticFormalMemoryRuntimeOutboxWorker(
         store = store,
         processor = processor,
         clock = clock,
-        leaseDurationMs = 60_000,
+        leaseDurationMs = leaseDurationMs,
         maxBatchSize = MAX_MANAGEMENT_PAGE_SIZE,
     )
 

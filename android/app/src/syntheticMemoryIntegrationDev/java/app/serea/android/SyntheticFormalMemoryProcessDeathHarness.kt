@@ -1,0 +1,303 @@
+package app.serea.android
+
+import android.content.Context
+import android.os.Process
+import android.util.Log
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import java.util.UUID
+
+/**
+ * Debug-only process-death campaign for the formal synthetic Room/Rust runtime. This is compiled
+ * only by the opt-in synthetic-memory integration source set and is invoked through the already
+ * authenticated isolated-process-death receiver.
+ */
+internal object SyntheticFormalMemoryProcessDeathHarness {
+    private const val TAG = "SereaFormalMemoryDeath"
+    private const val PREFS = "synthetic-formal-memory-process-death-v1"
+    private const val HISTORY_KEY_ALIAS = "serea-history-v1"
+    private const val LEASE_DURATION_MS = 1_000L
+
+    @JvmStatic
+    fun run(context: Context, phase: String, token: String, requestId: String) = runBlocking {
+        check(context.packageName == "app.serea.android.isolated")
+        check(token.matches(Regex("[A-Za-z0-9-]{1,120}")))
+        check(requestId.matches(Regex("[A-Za-z0-9-]{1,120}")))
+        when (phase) {
+            "formal-outbox-seed" -> seedNativeCommitBeforeRoomAck(context, token, requestId)
+            "formal-outbox-verify" -> recoverNativeCommitBeforeRoomAck(context, token)
+            "formal-room-delete-seed" -> seedRoomDeleteIntentBeforeRust(context, token, requestId)
+            "formal-room-delete-verify" -> recoverRoomDeleteAndPrepareRustBoundary(context, token)
+            "formal-rust-delete-seed" -> seedRustTombstoneBeforeRoomAck(context, token, requestId)
+            "formal-rust-delete-verify" -> recoverRustTombstoneBeforeRoomAck(context, token)
+            else -> error("Unsupported formal Memory process-death phase")
+        }
+    }
+
+    private suspend fun seedNativeCommitBeforeRoomAck(context: Context, token: String, requestId: String) {
+        check(context.databaseList().isEmpty()) { "Refusing formal process-death seed in a non-fresh Room namespace" }
+        val preferences = preferences(context)
+        check(preferences.all.isEmpty()) { "Refusing to replace formal process-death evidence" }
+        val database = SereaHistoryDatabase.open(context)
+        val dao = database.historyDao()
+        val baseStore = RoomMemoryRuntimeOutboxStore(dao)
+        val crashingStore = object : MemoryRuntimeOutboxStore by baseStore {
+            override suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean {
+                check(row.state == "CLAIMED" && row.attempts == 1)
+                check(preferences.edit()
+                    .putInt("outboxOriginalPid", Process.myPid())
+                    .putString("outboxOperationId", row.operationId)
+                    .putString("outboxConversationId", row.conversationId)
+                    .commit())
+                // This seam runs only after the real Rust API returned and the worker validated its
+                // durable receipt, immediately before the Room acknowledgement transaction.
+                Log.i(TAG, "BOUNDARY:OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK:$requestId")
+                terminateCurrentProcess()
+            }
+        }
+        val runtime = openRuntime(context, database, outboxStoreOverride = crashingStore)
+        createAndEnqueueSyntheticTurn(runtime.session, token, "outbox")
+        val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
+        error("Formal outbox did not terminate at the native-commit/Room-ack boundary: $report")
+    }
+
+    private suspend fun recoverNativeCommitBeforeRoomAck(context: Context, token: String) = withRuntime(context) { runtime ->
+        val preferences = preferences(context)
+        val originalPid = preferences.getInt("outboxOriginalPid", -1)
+        val operationId = checkNotNull(preferences.getString("outboxOperationId", null))
+        val conversationId = conversationId(token, "outbox")
+        check(originalPid > 0 && originalPid != Process.myPid())
+        check(preferences.getString("outboxConversationId", null) == conversationId)
+        val before = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
+        check(before.conversationId == conversationId && before.state == "CLAIMED" && before.attempts == 1)
+        delay(LEASE_DURATION_MS + 250L)
+
+        val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
+        check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
+        val recovered = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
+        check(recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
+        check(recovered.operationId == operationId && recovered.conversationId == conversationId)
+        check(memoryRecords(runtime.session).size == 1)
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).size == 1)
+        Log.i(TAG, "VERIFIED:OUTBOX_RETRIED_SAME_OPERATION_ON_FRESH_PID")
+    }
+
+    private suspend fun seedRoomDeleteIntentBeforeRust(context: Context, token: String, requestId: String) =
+        withRuntime(context) { runtime ->
+            val preferences = preferences(context)
+            check(preferences.getString("outboxOperationId", null) != null)
+            val turn = createAndEnqueueSyntheticTurn(runtime.session, token, "room-delete")
+            processAndRequireAck(runtime.session, turn.conversationId)
+            check(memoryRecords(runtime.session).size == 2)
+
+            val history = checkNotNull(runtime.session.historyRepository)
+            history.delete(turn.conversationId)
+            val intent = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(turn.conversationId))
+            check(intent.isValid() && intent.state == "PENDING")
+            check(runtime.database.historyDao().conversation(turn.conversationId) == null)
+            check(preferences.edit()
+                .putInt("roomDeleteOriginalPid", Process.myPid())
+                .putString("roomDeleteConversationId", turn.conversationId)
+                .putString("roomDeleteOperationId", intent.operationId)
+                .commit())
+            Log.i(TAG, "BOUNDARY:ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST:$requestId")
+            terminateCurrentProcess()
+        }
+
+    private suspend fun recoverRoomDeleteAndPrepareRustBoundary(context: Context, token: String) =
+        withRuntime(context) { runtime ->
+            val preferences = preferences(context)
+            val originalPid = preferences.getInt("roomDeleteOriginalPid", -1)
+            val conversationId = conversationId(token, "room-delete")
+            val operationId = checkNotNull(preferences.getString("roomDeleteOperationId", null))
+            check(originalPid > 0 && originalPid != Process.myPid())
+            check(preferences.getString("roomDeleteConversationId", null) == conversationId)
+            check(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId)?.operationId == operationId)
+
+            check(checkNotNull(runtime.session.memoryRuntimeDeletionCoordinator).recoverPending())
+            check(runtime.database.historyDao().latestMemoryRuntimeDeletion(conversationId)?.state == "COMPLETE")
+            check(runtime.database.historyDao().conversation(conversationId) == null)
+            check(runtime.database.historyDao().conversationIncludingDeleted(conversationId)?.deletedAt != null)
+            check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
+            check(checkNotNull(runtime.session.memoryContextPort)
+                .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+            check(memoryRecords(runtime.session).size == 1)
+
+            val rustConversationId = createAndEnqueueSyntheticTurn(runtime.session, token, "rust-delete").conversationId
+            processAndRequireAck(runtime.session, rustConversationId)
+            check(memoryRecords(runtime.session).size == 2)
+            Log.i(TAG, "VERIFIED:ROOM_INTENT_RECOVERED_TO_RUST_TOMBSTONE")
+        }
+
+    private suspend fun seedRustTombstoneBeforeRoomAck(context: Context, token: String, requestId: String) {
+        val database = SereaHistoryDatabase.open(context)
+        val embeddedPort = EmbeddedCoreChatComposition.create(context)
+        val nativeDeletionCore = SyntheticFormalMemoryRuntimeSourceDeletionCorePort(
+            coreHandle = { embeddedPort.prepareSyntheticFixtureHandle() },
+        )
+        val preferences = preferences(context)
+        val crashingDeletionCore = MemoryRuntimeSourceDeletionCorePort { intent ->
+            val committedGeneration = nativeDeletionCore.deleteSource(intent)
+            check(committedGeneration == intent.tombstoneGeneration)
+            check(preferences.edit()
+                .putInt("rustDeleteOriginalPid", Process.myPid())
+                .putString("rustDeleteConversationId", intent.conversationId)
+                .putString("rustDeleteOperationId", intent.operationId)
+                .commit())
+            // Rust has committed the source tombstone; kill before the coordinator can complete
+            // the corresponding Room journal row.
+            Log.i(TAG, "BOUNDARY:RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK:$requestId")
+            terminateCurrentProcess()
+        }
+        val runtime = openRuntime(context, database, sourceDeletionCoreOverride = crashingDeletionCore, embeddedPort = embeddedPort)
+        val conversationId = conversationId(token, "rust-delete")
+        check(runtime.database.historyDao().conversation(conversationId) != null)
+        val history = checkNotNull(runtime.session.historyRepository)
+        history.delete(conversationId)
+        val pending = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
+        check(pending.isValid() && pending.state == "PENDING")
+        check(checkNotNull(runtime.session.memoryRuntimeDeletionCoordinator).recoverPending())
+        error("Formal source deletion did not terminate after the Rust tombstone commit")
+    }
+
+    private suspend fun recoverRustTombstoneBeforeRoomAck(context: Context, token: String) = withRuntime(context) { runtime ->
+        val preferences = preferences(context)
+        val originalPid = preferences.getInt("rustDeleteOriginalPid", -1)
+        val conversationId = conversationId(token, "rust-delete")
+        val operationId = checkNotNull(preferences.getString("rustDeleteOperationId", null))
+        check(originalPid > 0 && originalPid != Process.myPid())
+        check(preferences.getString("rustDeleteConversationId", null) == conversationId)
+        val pending = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
+        check(pending.operationId == operationId && pending.state == "PENDING")
+
+        check(checkNotNull(runtime.session.memoryRuntimeDeletionCoordinator).recoverPending())
+        check(runtime.database.historyDao().latestMemoryRuntimeDeletion(conversationId)?.state == "COMPLETE")
+        check(runtime.database.historyDao().pendingMemoryRuntimeDeletions().isEmpty())
+        check(runtime.database.historyDao().conversationIncludingDeleted(conversationId)?.deletedAt != null)
+        check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+        check(memoryRecords(runtime.session).size == 1)
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId(token, "outbox"), SYNTHETIC_FORMAL_MEMORY_PROMPT).size == 1)
+        Log.i(TAG, "VERIFIED:RUST_TOMBSTONE_REPLAYED_IDEMPOTENTLY_AND_ROOM_COMPLETED")
+    }
+
+    private suspend fun createAndEnqueueSyntheticTurn(
+        session: ChatSessionComposition,
+        token: String,
+        purpose: String,
+    ): CompletedTurnIdentity {
+        val conversationId = conversationId(token, purpose)
+        val userId = messageId(token, purpose, "user")
+        val assistantId = messageId(token, purpose, "assistant")
+        val now = System.currentTimeMillis()
+        val history = session.historyRepository as? ConversationRepository
+            ?: error("Synthetic formal history repository is unavailable")
+        history.createWithFirstMessage(
+            conversationId,
+            "Synthetic formal recovery fixture",
+            StoredMessage(
+                id = userId,
+                conversationId = conversationId,
+                role = MessageRole.USER,
+                text = SYNTHETIC_FORMAL_MEMORY_PROMPT,
+                classification = DataClassification.UNKNOWN,
+                createdAt = now,
+                status = "PENDING",
+                origin = DataOrigin.USER_AUTHORED,
+                sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            ),
+        )
+        val turn = CompletedTurnIdentity(conversationId, userId, assistantId)
+        val sourceGeneration = checkNotNull(history.nextMemoryRuntimeSourceGeneration(conversationId))
+        val operation = checkNotNull(session.memoryRuntimeOutboxIdentityPort)
+            .identityFor(turn, sourceGeneration)
+        check(history.completeTurnWithMemoryRuntimeOperation(
+            userMessageId = userId,
+            assistant = StoredMessage(
+                id = assistantId,
+                conversationId = conversationId,
+                role = MessageRole.ASSISTANT,
+                text = "Synthetic fixture response",
+                classification = DataClassification.UNKNOWN,
+                createdAt = now + 1,
+                status = "COMPLETED",
+                origin = DataOrigin.MODEL_OUTPUT,
+            ),
+            operation = operation,
+        ))
+        return turn
+    }
+
+    private suspend fun processAndRequireAck(session: ChatSessionComposition, conversationId: String) {
+        val report = checkNotNull(session.memoryRuntimeOutboxWorkPort).processDue()
+        check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
+        val rows = checkNotNull(session.historyRepository).get(conversationId)
+        check(rows?.messages?.size == 2)
+    }
+
+    private suspend fun memoryRecords(session: ChatSessionComposition): List<MemoryManagementRecord> =
+        when (val result = checkNotNull(session.memoryManagementRepository).list()) {
+            is MemoryManagementReadResult.Ready -> result.snapshot.records
+            else -> error("Synthetic formal Memory list was unavailable")
+        }
+
+    private suspend fun openRuntime(
+        context: Context,
+        database: SereaHistoryDatabase,
+        outboxStoreOverride: MemoryRuntimeOutboxStore? = null,
+        sourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort? = null,
+        embeddedPort: EmbeddedCoreModelChatPort = EmbeddedCoreChatComposition.create(context),
+    ): OpenRuntime {
+        val base = ChatSessionComposition(
+            modelChatPort = embeddedPort,
+            historyRepository = null,
+            usageRepository = null,
+            embeddedCoreDiagnostic = true,
+        )
+        val session = SyntheticFormalMemoryRuntimeChatSessionFactory().connect(
+            applicationContext = context.applicationContext,
+            base = base,
+            databaseOverride = database,
+            historyCipherOverride = KeystoreAesGcm(HISTORY_KEY_ALIAS),
+            memoryRuntimeWakeSchedulerOverride = NoOpMemoryRuntimeWakeScheduler,
+            memoryRuntimeOutboxStoreOverride = outboxStoreOverride,
+            memoryRuntimeSourceDeletionCoreOverride = sourceDeletionCoreOverride,
+            memoryRuntimeOutboxLeaseDurationMs = LEASE_DURATION_MS,
+        )
+        return OpenRuntime(database, embeddedPort, session)
+    }
+
+    private suspend fun withRuntime(context: Context, block: suspend (OpenRuntime) -> Unit) {
+        val database = SereaHistoryDatabase.open(context)
+        val runtime = openRuntime(context, database)
+        try {
+            block(runtime)
+        } finally {
+            runCatching { runtime.embeddedPort.close() }
+            database.close()
+        }
+    }
+
+    private fun preferences(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun conversationId(token: String, purpose: String): String =
+        "conversation-${UUID.nameUUIDFromBytes("$token:$purpose".toByteArray(Charsets.UTF_8))}"
+
+    private fun messageId(token: String, purpose: String, role: String): String =
+        "message-${UUID.nameUUIDFromBytes("$token:$purpose:$role".toByteArray(Charsets.UTF_8))}"
+
+    private fun terminateCurrentProcess(): Nothing {
+        Process.killProcess(Process.myPid())
+        error("Process termination unexpectedly returned")
+    }
+
+    private data class OpenRuntime(
+        val database: SereaHistoryDatabase,
+        val embeddedPort: EmbeddedCoreModelChatPort,
+        val session: ChatSessionComposition,
+    )
+}

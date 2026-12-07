@@ -3,9 +3,12 @@ package app.serea.android
 import android.content.Context
 import android.os.Process
 import android.util.Log
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
+import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /**
  * Debug-only process-death campaign for the formal synthetic Room/Rust runtime. This is compiled
@@ -61,26 +64,66 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         error("Formal outbox did not terminate at the native-commit/Room-ack boundary: $report")
     }
 
-    private suspend fun recoverNativeCommitBeforeRoomAck(context: Context, token: String) = withRuntime(context) { runtime ->
-        val preferences = preferences(context)
-        val originalPid = preferences.getInt("outboxOriginalPid", -1)
-        val operationId = checkNotNull(preferences.getString("outboxOperationId", null))
-        val conversationId = conversationId(token, "outbox")
-        check(originalPid > 0 && originalPid != Process.myPid())
-        check(preferences.getString("outboxConversationId", null) == conversationId)
-        val before = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
-        check(before.conversationId == conversationId && before.state == "CLAIMED" && before.attempts == 1)
-        delay(LEASE_DURATION_MS + 250L)
+    private suspend fun recoverNativeCommitBeforeRoomAck(context: Context, token: String) {
+        val dispatchedRequests = mutableListOf<ModelChatRequest>()
+        val provider = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                dispatchedRequests += request
+                return MockModelChatPort(responseDelayMillis = 0).send(request)
+            }
+        }
+        val embeddedPort = EmbeddedCoreChatComposition.create(context, provider)
+        withRuntime(context, embeddedPort) { runtime ->
+            val preferences = preferences(context)
+            val originalPid = preferences.getInt("outboxOriginalPid", -1)
+            val operationId = checkNotNull(preferences.getString("outboxOperationId", null))
+            val conversationId = conversationId(token, "outbox")
+            check(originalPid > 0 && originalPid != Process.myPid())
+            check(preferences.getString("outboxConversationId", null) == conversationId)
+            val before = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
+            check(before.conversationId == conversationId && before.state == "CLAIMED" && before.attempts == 1)
+            delay(LEASE_DURATION_MS + 250L)
 
-        val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
-        check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
-        val recovered = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
-        check(recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
-        check(recovered.operationId == operationId && recovered.conversationId == conversationId)
-        check(memoryRecords(runtime.session).size == 1)
-        check(checkNotNull(runtime.session.memoryContextPort)
-            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).size == 1)
-        Log.i(TAG, "VERIFIED:OUTBOX_RETRIED_SAME_OPERATION_ON_FRESH_PID")
+            val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
+            check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
+            val recovered = checkNotNull(runtime.database.historyDao().memoryRuntimeOperation(operationId))
+            check(recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
+            check(recovered.operationId == operationId && recovered.conversationId == conversationId)
+            check(memoryRecords(runtime.session).size == 1)
+            check(checkNotNull(runtime.session.memoryContextPort)
+                .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).size == 1)
+            Log.i(TAG, "VERIFIED:OUTBOX_RETRIED_SAME_OPERATION_ON_FRESH_PID")
+
+            val nextConversationId = conversationId(token, "post-restart-chat")
+            val now = System.currentTimeMillis()
+            val history = runtime.session.historyRepository as? ConversationRepository
+                ?: error("Synthetic formal history repository is unavailable")
+            history.create(nextConversationId, "Synthetic post-restart chat", now = now)
+            val chat = ChatViewModel(
+                modelChat = runtime.session.modelChatPort,
+                historyRepository = history,
+                usageRepository = runtime.session.usageRepository,
+                initialConversation = Conversation(nextConversationId, createdAt = Instant.ofEpochMilli(now)),
+                memoryContextPort = checkNotNull(runtime.session.memoryContextPort),
+            )
+            chat.updateInput(SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            chat.sendMessage()
+            val completed = withTimeout(30_000) {
+                chat.state.first { state ->
+                    state.conversation.messages.any { it.role == MessageRole.ASSISTANT } &&
+                        !state.isLoading && !state.isFinalizing
+                }
+            }
+            check(completed.errorMessage == null && completed.conversation.messages.size == 2)
+            val dispatched = dispatchedRequests.single()
+            val context = dispatched.context.singleOrNull { it.carriesMemoryMetadata() }
+                ?: error("Post-restart Chat did not receive formal Memory context")
+            check(context.isVerifiedMemoryFor(nextConversationId, System.currentTimeMillis()))
+            check(context.sourceConversationId == conversationId)
+            check(dispatched.egressContract?.target == EgressTarget.LOCAL_DEMO)
+            check(dispatched.memoryDispatchAuthorization?.crossedBoundary() == true)
+            Log.i(TAG, "VERIFIED:POST_RESTART_CHAT_MEMORY_CONTEXT_DISPATCHED_LOCALLY")
+        }
     }
 
     private suspend fun seedRoomDeleteIntentBeforeRust(context: Context, token: String, requestId: String) =
@@ -123,6 +166,8 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
             check(checkNotNull(runtime.session.memoryContextPort)
                 .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+            check(checkNotNull(runtime.session.memoryContextPort)
+                .contextFor(conversationId(token, "post-restart-chat"), SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
             check(memoryRecords(runtime.session).isEmpty())
 
             val rustConversationId = createAndEnqueueSyntheticTurn(runtime.session, token, "rust-delete").conversationId
@@ -276,9 +321,13 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         return OpenRuntime(database, embeddedPort, session)
     }
 
-    private suspend fun withRuntime(context: Context, block: suspend (OpenRuntime) -> Unit) {
+    private suspend fun withRuntime(
+        context: Context,
+        embeddedPort: EmbeddedCoreModelChatPort = EmbeddedCoreChatComposition.create(context),
+        block: suspend (OpenRuntime) -> Unit,
+    ) {
         val database = SereaHistoryDatabase.open(context)
-        val runtime = openRuntime(context, database)
+        val runtime = openRuntime(context, database, embeddedPort = embeddedPort)
         try {
             block(runtime)
         } finally {

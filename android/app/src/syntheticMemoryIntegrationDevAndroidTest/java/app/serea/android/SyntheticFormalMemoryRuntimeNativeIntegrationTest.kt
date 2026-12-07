@@ -8,7 +8,6 @@ import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -195,9 +194,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                     id = independentConversationId,
                     createdAt = Instant.ofEpochMilli(nowMs),
                 ),
-                completedTurnObserver = CompletedTurnObserver {
-                    assertTrue(scheduler.onRecoveryNeeded(minimumLatencyMs = 0L))
-                },
+                completedTurnObserver = completedTurnObserver,
                 memoryContextPort = memoryContextPort,
                 memoryRuntimeOutboxIdentityPort = checkNotNull(wiredSession.memoryRuntimeOutboxIdentityPort),
             )
@@ -211,15 +208,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, independentCompleted.errorMessage)
             assertEquals(2, independentCompleted.conversation.messages.size)
-            embeddedPort.close()
-            val independentOutboxRows = withTimeout(90_000) {
-                while (true) {
-                    val rows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
-                    if (rows.singleOrNull()?.state == "ACKNOWLEDGED") break
-                    delay(100)
-                }
-                dao.memoryRuntimeOperationsForConversation(independentConversationId)
-            }
+            val independentOutboxRows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
             assertEquals(1, independentOutboxRows.size)
             assertTrue(independentOutboxRows.single().state == "ACKNOWLEDGED")
             val allOutboxRows = outboxRows + independentOutboxRows

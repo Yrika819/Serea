@@ -182,7 +182,9 @@ class MemoryRuntimeOutboxTest {
         assertTrue(dao.pendingMemoryRuntimeDeletions().isEmpty())
         assertEquals("COMPLETE", dao.memoryRuntimeDeletion(pending.operationId)?.state)
         assertEquals(2L, dao.memoryRuntimeDeletion(pending.operationId)?.nativeOwnerGeneration)
-        assertEquals(pending, dao.beginMemoryRuntimeConversationDeletion("conversation-alpha", requestedAtMs = 7))
+        val repeated = checkNotNull(dao.beginMemoryRuntimeConversationDeletion("conversation-alpha", requestedAtMs = 7))
+        assertEquals(pending.operationId, repeated.operationId)
+        assertEquals("COMPLETE", repeated.state)
         assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
     }
 

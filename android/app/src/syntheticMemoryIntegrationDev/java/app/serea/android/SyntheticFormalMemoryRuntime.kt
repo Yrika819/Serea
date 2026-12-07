@@ -40,10 +40,10 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         memoryRuntimeSourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort?,
         memoryRuntimeOutboxLeaseDurationMs: Long,
     ): ChatSessionComposition {
-        // The volatile diagnostic Chat has a real in-memory history port and must never be
-        // replaced by the formal Room runtime. The separate JobService base deliberately has
-        // no history port and is allowed to construct its isolated persistent recovery session.
-        if (base.embeddedCoreDiagnostic && base.historyRepository != null) {
+        // The volatile diagnostic Chat uses an in-memory history port and must never be
+        // replaced by the formal Room runtime. Room-backed diagnostic Chat still needs this
+        // factory for durable deletion and recovery; the separate JobService base has no history.
+        if (base.embeddedCoreDiagnostic && base.historyRepository is InMemoryDiagnosticConversationHistory) {
             require(
                 databaseOverride == null && historyCipherOverride == null &&
                     memoryRuntimeWakeSchedulerOverride == null && memoryRuntimeOutboxStoreOverride == null &&

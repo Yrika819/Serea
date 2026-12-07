@@ -225,13 +225,15 @@ fn delete_conversation(
     clock: &dyn Clock,
 ) -> std::io::Result<()> {
     let (tombstone_generation, operation_id) = deletion_identity(conversation);
-    adapter.delete_synthetic_conversation(
-        &conversation.conversation_id,
-        conversation.source_generation,
-        tombstone_generation,
-        &operation_id,
-        clock,
-    )
+    retry_transient_queue_lock(|| {
+        adapter.delete_synthetic_conversation(
+            &conversation.conversation_id,
+            conversation.source_generation,
+            tombstone_generation,
+            &operation_id,
+            clock,
+        )
+    })
 }
 
 #[test]

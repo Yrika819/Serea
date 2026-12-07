@@ -211,13 +211,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             withTimeout(30_000) { workerCompletions.receive() }
             val independentOutboxRows = dao.memoryRuntimeOperationsForConversation(independentConversationId)
             assertEquals(1, independentOutboxRows.size)
-            val workerReport = (wiredSession.completedTurnObserver as? SyntheticFormalMemoryRuntimeCompletedTurnObserver)
-                ?.lastReport
-            assertEquals(
-                "independent row state=${independentOutboxRows.single().state}, report=$workerReport",
-                "ACKNOWLEDGED",
-                independentOutboxRows.single().state,
-            )
+            assertEquals("ACKNOWLEDGED", independentOutboxRows.single().state)
             val allOutboxRows = outboxRows + independentOutboxRows
 
             assertEquals(3, dispatchedRequests.size)
@@ -287,8 +281,12 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 deletedItem,
             )
             assertEquals(
-                MemoryManagementMutationResult.StaleGeneration,
+                MemoryManagementMutationResult.Applied(afterSourceDeletion.snapshot.generation + 1),
                 managementRepository.delete(remainingRecord.memoryId, afterSourceDeletion.snapshot.generation),
+            )
+            assertEquals(
+                MemoryManagementMutationResult.StaleGeneration,
+                managementRepository.delete("memory-stale-generation-probe", afterSourceDeletion.snapshot.generation),
             )
             val afterItemDeletion = managementRepository.list() as MemoryManagementReadResult.Ready
             assertTrue(afterItemDeletion.snapshot.records.isEmpty())

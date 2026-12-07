@@ -96,8 +96,11 @@ class SyntheticMemoryManagementNativeIntegrationTest {
                 assertEquals("", ready.query)
             }
         } finally {
-            controller.clearSensitiveState()
-            closeCore(coreHandle)
+            try {
+                compose.runOnIdle { controller.clearSensitiveState() }
+            } finally {
+                closeCore(coreHandle)
+            }
         }
     }
 }

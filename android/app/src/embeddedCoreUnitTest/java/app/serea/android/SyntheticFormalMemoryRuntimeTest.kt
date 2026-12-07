@@ -1,5 +1,6 @@
 package app.serea.android
 
+import android.content.ContextWrapper
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,25 @@ import org.junit.Test
 import uniffi.serea_android_bridge.MemoryRuntimeOperationIdentity
 
 class SyntheticFormalMemoryRuntimeTest {
+    @Test
+    fun unrelatedHistoryPortIsNotMistakenForVolatileDiagnosticHistory() {
+        val base = ChatSessionComposition(
+            modelChatPort = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("demo")
+            },
+            historyRepository = FakeHistory(null),
+            usageRepository = null,
+            embeddedCoreDiagnostic = true,
+        )
+
+        val failure = runCatching {
+            SyntheticFormalMemoryRuntimeChatSessionFactory().connect(ContextWrapper(null), base)
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertEquals("Synthetic Memory Core is unavailable.", failure?.message)
+    }
+
     @Test
     fun identityPortAcceptsOnlyPersistedSyntheticSourceAndCreatesContentFreeRow() = runBlocking {
         val history = FakeHistory(conversation("PENDING", SYNTHETIC_FORMAL_MEMORY_PROMPT))

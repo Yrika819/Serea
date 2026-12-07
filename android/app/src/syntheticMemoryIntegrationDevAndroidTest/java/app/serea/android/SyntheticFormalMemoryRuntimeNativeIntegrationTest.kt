@@ -211,6 +211,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             }
             assertEquals(null, independentCompleted.errorMessage)
             assertEquals(2, independentCompleted.conversation.messages.size)
+            embeddedPort.close()
             val independentOutboxRows = withTimeout(90_000) {
                 while (true) {
                     val rows = dao.memoryRuntimeOperationsForConversation(independentConversationId)

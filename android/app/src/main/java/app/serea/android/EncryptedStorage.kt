@@ -584,6 +584,7 @@ interface HistoryDao {
     suspend fun revokeMemoryRuntimeOperations(ownerBinding: String, revokedBeforeGeneration: Long): Int
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
+    @Query("SELECT * FROM conversations WHERE id = :id") suspend fun conversationIncludingDeleted(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
     @Query("SELECT * FROM messages WHERE id = :id") suspend fun message(id: String): MessageRow?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putConversation(row: ConversationRow)

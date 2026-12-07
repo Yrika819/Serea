@@ -167,7 +167,7 @@ class MemoryRuntimeOutboxTest {
             dao.memoryRuntimeGeneration("conversation-alpha"),
         )
         assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
-        assertEquals(3L, dao.conversation("conversation-alpha")?.deletedAt)
+        assertEquals(3L, dao.conversationIncludingDeleted("conversation-alpha")?.deletedAt)
         assertTrue(dao.messages("conversation-alpha").isEmpty())
         assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
 

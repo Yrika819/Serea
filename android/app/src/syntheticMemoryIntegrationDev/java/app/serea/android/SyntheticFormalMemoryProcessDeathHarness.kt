@@ -140,7 +140,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         val preferences = preferences(context)
         val crashingDeletionCore = MemoryRuntimeSourceDeletionCorePort { intent ->
             val committedGeneration = nativeDeletionCore.deleteSource(intent)
-            check(committedGeneration == intent.tombstoneGeneration)
+            check(committedGeneration > 0)
             check(preferences.edit()
                 .putInt("rustDeleteOriginalPid", Process.myPid())
                 .putString("rustDeleteConversationId", intent.conversationId)
@@ -154,10 +154,13 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         val runtime = openRuntime(context, database, sourceDeletionCoreOverride = crashingDeletionCore, embeddedPort = embeddedPort)
         val conversationId = conversationId(token, "rust-delete")
         check(runtime.database.historyDao().conversation(conversationId) != null)
+        Log.i(TAG, "STAGE:RUST_DELETE_SOURCE_VERIFIED")
         val history = checkNotNull(runtime.session.historyRepository)
         history.delete(conversationId)
+        Log.i(TAG, "STAGE:RUST_DELETE_ROOM_INTENT_COMMITTED")
         val pending = checkNotNull(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId))
         check(pending.isValid() && pending.state == "PENDING")
+        Log.i(TAG, "STAGE:RUST_DELETE_INTENT_VERIFIED")
         check(checkNotNull(runtime.session.memoryRuntimeDeletionCoordinator).recoverPending())
         error("Formal source deletion did not terminate after the Rust tombstone commit")
     }

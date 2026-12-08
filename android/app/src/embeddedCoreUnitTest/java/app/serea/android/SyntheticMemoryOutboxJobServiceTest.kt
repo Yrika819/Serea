@@ -7,10 +7,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyntheticMemoryOutboxJobServiceTest {
-    @Test fun staleRunCannotFinishOrRemoveItsReplacement() {
-        val runs = ActiveJobRunRegistry<Any>()
-        val staleRun = Any()
-        val currentRun = Any()
+    @Test fun staleScheduleTokenCannotFinishOrRemoveItsReplacement() {
+        data class Run(val scheduleToken: String)
+
+        val runs = ActiveJobRunRegistry<Run>()
+        val staleRun = Run("stale-schedule")
+        val currentRun = Run("current-schedule")
         assertSame(null, runs.replace(41, staleRun))
         assertSame(staleRun, runs.replace(41, currentRun))
         var staleFinishCalls = 0
@@ -20,9 +22,20 @@ class SyntheticMemoryOutboxJobServiceTest {
                 staleFinishCalls++
             },
         )
-        assertSame(null, runs.removeIfOwner(41) { it === staleRun })
+        assertSame(null, runs.removeIfOwner(41) { it.scheduleToken == staleRun.scheduleToken })
         assertEquals(0, staleFinishCalls)
         assertTrue(runs.finishIfOwner(41, currentRun, mayFinish = { true }) { })
+        assertTrue(runs.isEmpty())
+    }
+
+    @Test fun matchingScheduleTokenCanRemoveOnlyItsRun() {
+        data class Run(val scheduleToken: String)
+
+        val runs = ActiveJobRunRegistry<Run>()
+        val run = Run("current-schedule")
+        runs.replace(42, run)
+
+        assertSame(run, runs.removeIfOwner(42) { it.scheduleToken == "current-schedule" })
         assertTrue(runs.isEmpty())
     }
 

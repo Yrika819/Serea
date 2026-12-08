@@ -5,6 +5,7 @@ import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
+import java.util.UUID
 
 /** Persisted, no-network wake policy for the opt-in formal Memory integration lane only. */
 internal class SyntheticFormalMemoryRuntimeScheduler(
@@ -49,6 +50,8 @@ internal class SyntheticFormalMemoryRuntimeScheduler(
         val extras = PersistableBundle().apply {
             putString(EXTRA_DATABASE_NAME, databaseName)
             putString(EXTRA_HISTORY_KEY_ALIAS, historyKeyAlias)
+            // A new schedule identity fences late callbacks from a replaced JobInfo.
+            putString(EXTRA_SCHEDULE_TOKEN, UUID.randomUUID().toString())
         }
         val component = ComponentName(appContext, SyntheticFormalMemoryRuntimeJobService::class.java)
         val builder = JobInfo.Builder(jobId, component)

@@ -96,12 +96,15 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN,
             )
             assertTrue("The one-shot job must carry a schedule token", !firstOneShotToken.isNullOrEmpty())
+            assertEquals(firstOneShotToken, UUID.fromString(firstOneShotToken).toString())
             scheduler.onRecoveryNeeded(SyntheticFormalMemoryRuntimeScheduler.MAX_WAKE_DELAY_MS)
             val replacementOneShot = jobScheduler.getPendingJob(SyntheticFormalMemoryRuntimeScheduler.ONE_SHOT_JOB_ID)
             assertNotNull("The replacement one-shot job must be inspectable", replacementOneShot)
             val replacementToken = replacementOneShot?.extras?.getString(
                 SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN,
             )
+            assertTrue("The replacement one-shot job must carry a schedule token", !replacementToken.isNullOrEmpty())
+            assertEquals(replacementToken, UUID.fromString(replacementToken).toString())
             assertTrue("Replacing one-shot work must issue a different token", replacementToken != firstOneShotToken)
 
             val dao = database.historyDao()

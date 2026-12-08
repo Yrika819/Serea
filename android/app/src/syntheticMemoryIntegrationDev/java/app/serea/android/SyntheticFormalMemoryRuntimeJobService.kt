@@ -5,41 +5,107 @@ import android.app.job.JobService
 import android.content.Context
 import android.util.Log
 import androidx.room.Room
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** Separate-process durable recovery worker for the opt-in formal Memory runtime lane. */
 internal class SyntheticFormalMemoryRuntimeJobService : JobService() {
+    private data class ActiveRun(
+        val generation: Long,
+        val scheduleToken: String,
+        val mayFinish: AtomicBoolean = AtomicBoolean(true),
+        var job: Job? = null,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeJobs = ConcurrentHashMap<Int, Job>()
+    private val activeRuns = ActiveJobRunRegistry<ActiveRun>()
+    private val nextRunGeneration = AtomicLong(0)
     private val workMutex = Mutex()
 
     override fun onStartJob(params: JobParameters): Boolean {
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            val retry = workMutex.withLock { processOne(params) }
-            activeJobs.remove(params.jobId)
-            jobFinished(params, retry)
+        val scheduleToken = params.extras.getString(SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN)
+            ?: run {
+                Log.w(TAG, "Formal Memory job start rejected; schedule identity missing")
+                return false
+            }
+        val run = ActiveRun(nextRunGeneration.incrementAndGet(), scheduleToken)
+        val previous = activeRuns.replace(params.jobId, run)
+        Log.i(
+            TAG,
+            "Formal Memory job start; jobId=${params.jobId} runGeneration=${run.generation} replaced=${previous != null} previousGeneration=${previous?.generation ?: 0}",
+        )
+        previous?.let {
+            it.mayFinish.set(false)
+            it.job?.cancel()
         }
-        activeJobs[params.jobId] = job
-        job.start()
+        run.job = scope.launch(start = CoroutineStart.LAZY) {
+            val retry = try {
+                workMutex.withLock { processOne(params) }
+            } catch (_: CancellationException) {
+                true
+            } catch (failure: Exception) {
+                Log.w(TAG, "Formal Memory recovery will retry (${failure.javaClass.simpleName})")
+                true
+            } catch (failure: LinkageError) {
+                Log.w(TAG, "Formal Memory runtime unavailable; recovery will retry (${failure.javaClass.simpleName})")
+                true
+            }
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                val ownsActiveRun = activeRuns.finishIfOwner(
+                    params.jobId,
+                    run,
+                    mayFinish = { run.mayFinish.compareAndSet(true, false) },
+                ) { jobFinished(params, retry) }
+                Log.i(
+                    TAG,
+                    "Formal Memory job finish decision; jobId=${params.jobId} runGeneration=${run.generation} ownsActiveRun=$ownsActiveRun retry=$retry finishCalled=$ownsActiveRun",
+                )
+                if (ownsActiveRun && activeRuns.isEmpty()) stopSelf()
+                Log.i(
+                    TAG,
+                    "Formal Memory job terminal; jobId=${params.jobId} runGeneration=${run.generation} terminal=${if (ownsActiveRun) "FINISHED" else "STALE"}",
+                )
+            }
+        }
+        run.job?.start()
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        activeJobs.remove(params.jobId)?.cancel()
+        Log.i(TAG, "FORMAL_MEMORY_JOB_STOP:START:jobId=${params.jobId}")
+        val scheduleToken = params.extras.getString(SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN)
+        if (scheduleToken == null) {
+            Log.i(TAG, "FORMAL_MEMORY_JOB_STOP:TERMINAL:stopResult=MISSING_TOKEN:identityMatches=false")
+            return false
+        }
+        val run = activeRuns.removeIfOwner(params.jobId) { it.scheduleToken == scheduleToken }
+        if (run == null) {
+            Log.i(TAG, "FORMAL_MEMORY_JOB_STOP:TERMINAL:stopResult=STALE_OR_MISSING:identityMatches=false")
+            return false
+        }
+        run.mayFinish.set(false)
+        run.job?.cancel()
+        Log.i(TAG, "FORMAL_MEMORY_JOB_STOP:TERMINAL:stopResult=OWNER:identityMatches=true")
         return true
     }
 
     override fun onDestroy() {
+        activeRuns.clear().forEach { run ->
+            run.mayFinish.set(false)
+            run.job?.cancel()
+        }
         scope.cancel()
         super.onDestroy()
     }

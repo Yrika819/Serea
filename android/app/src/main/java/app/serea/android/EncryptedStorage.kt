@@ -449,6 +449,7 @@ interface HistoryDao {
         if (conversationIds.size > 128 || conversationIds.distinct().size != conversationIds.size || requestedAtMs < 0) {
             return null
         }
+        if (activeConversationIds().toSet() != conversationIds.toSet()) return null
         val rows = ArrayList<MemoryRuntimeDeletionRow>(conversationIds.size)
         for (conversationId in conversationIds) {
             rows += beginMemoryRuntimeConversationDeletion(conversationId, requestedAtMs)
@@ -626,6 +627,7 @@ interface HistoryDao {
           AND state IN ('PENDING','RETRY','CLAIMED')
     """)
     suspend fun revokeMemoryRuntimeOperations(ownerBinding: String, revokedBeforeGeneration: Long): Int
+    @Query("SELECT id FROM conversations WHERE deletedAt IS NULL") suspend fun activeConversationIds(): List<String>
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM conversations WHERE id = :id") suspend fun conversationIncludingDeleted(id: String): ConversationRow?

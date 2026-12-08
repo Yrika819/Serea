@@ -97,7 +97,7 @@ pub trait MemoryProposalModel {
 }
 
 /// Model-suggested relation to an existing item; it never performs the mutation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum MemoryRelation {
     /// No existing item appears to represent the same fact.
     New,
@@ -107,6 +107,22 @@ pub enum MemoryRelation {
     UpdateOf(String),
     /// Keep both items, but mark their meaning as conflicting.
     ConflictsWith(String),
+}
+
+impl fmt::Debug for MemoryRelation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::New => "New",
+            Self::DuplicateOf(_) => "DuplicateOf",
+            Self::UpdateOf(_) => "UpdateOf",
+            Self::ConflictsWith(_) => "ConflictsWith",
+        };
+        if matches!(self, Self::New) {
+            formatter.write_str(name)
+        } else {
+            write!(formatter, "{name}([REDACTED])")
+        }
+    }
 }
 
 /// Host-resolved candidate and its proposed state transition.
@@ -444,6 +460,38 @@ mod tests {
             _: &[MemoryCandidate],
         ) -> Result<Vec<MemoryRelation>, MemoryModelError> {
             Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn memory_relation_debug_redacts_referenced_ids() {
+        let sources = vec![source("message-a", "Synthetic candidate source.")];
+        let candidate = MemoryCandidate::new(
+            "memory-candidate".into(),
+            "synthetic candidate".into(),
+            MemoryKind::Semantic,
+            vec![sources[0].metadata],
+        )
+        .unwrap();
+        let sentinel_id = "memory-private-sentinel";
+        let relations = [
+            MemoryRelation::DuplicateOf(sentinel_id.into()),
+            MemoryRelation::UpdateOf(sentinel_id.into()),
+            MemoryRelation::ConflictsWith(sentinel_id.into()),
+        ];
+
+        for relation in relations {
+            let relation_debug = format!("{relation:?}");
+            assert!(!relation_debug.contains(sentinel_id));
+            assert!(relation_debug.contains("[REDACTED]"));
+
+            let resolved = ResolvedMemoryCandidate {
+                candidate: candidate.clone(),
+                relation,
+            };
+            let resolved_debug = format!("{resolved:?}");
+            assert!(!resolved_debug.contains(sentinel_id));
+            assert!(resolved_debug.contains("[REDACTED]"));
         }
     }
 

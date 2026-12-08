@@ -30,9 +30,9 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             "formal-outbox-seed" -> seedNativeCommitBeforeRoomAck(context, token, requestId)
             "formal-outbox-verify" -> recoverNativeCommitBeforeRoomAck(context, token)
             "formal-outbox-claim-seed" -> seedOutboxCrashBoundary(context, token, requestId, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH", afterOwnerAuth = false)
-            "formal-outbox-claim-verify" -> recoverOutboxCrashBoundary(context, token, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH")
+            "formal-outbox-claim-verify" -> recoverOutboxCrashBoundary(context, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH")
             "formal-outbox-auth-seed" -> seedOutboxCrashBoundary(context, token, requestId, "auth", "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE", afterOwnerAuth = true)
-            "formal-outbox-auth-verify" -> recoverOutboxCrashBoundary(context, token, "auth", "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE")
+            "formal-outbox-auth-verify" -> verifyOutboxAuthCrashBoundary(context)
             "formal-room-delete-seed" -> seedRoomDeleteIntentBeforeRust(context, token, requestId)
             "formal-room-delete-verify" -> recoverRoomDeleteAndPrepareRustBoundary(context, token)
             "formal-rust-delete-seed" -> seedRustTombstoneBeforeRoomAck(context, token, requestId)
@@ -198,35 +198,79 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         error("Formal outbox did not terminate at $boundary")
     }
 
+    private suspend fun verifyOutboxAuthCrashBoundary(context: Context) {
+        Log.i(TAG, "AUTH_RECOVERY_PHASE:START:phase=formal-outbox-auth-verify")
+        var result = "FAILED"
+        try {
+            recoverOutboxCrashBoundary(
+                context,
+                "auth",
+                "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE",
+            )
+            result = "PASS"
+        } finally {
+            Log.i(TAG, "AUTH_RECOVERY_PHASE:TERMINAL:phase=formal-outbox-auth-verify:result=$result")
+        }
+    }
+
     private suspend fun recoverOutboxCrashBoundary(
         context: Context,
-        token: String,
         purpose: String,
         boundary: String,
     ) = withRuntime(context) { runtime ->
         val preferences = preferences(context)
         val prefix = "outbox${purpose.replaceFirstChar { it.uppercase() }}"
         val originalPid = preferences.getInt("${prefix}OriginalPid", -1)
-        val operationId = checkNotNull(preferences.getString("${prefix}OperationId", null))
-        val conversationId = checkNotNull(preferences.getString("${prefix}ConversationId", null))
+        val operationId = requireAuthValue(
+            "operation-id-present",
+            preferences.getString("${prefix}OperationId", null),
+        )
+        val conversationId = requireAuthValue(
+            "conversation-id-present",
+            preferences.getString("${prefix}ConversationId", null),
+        )
         val baselineCount = preferences.getInt("${prefix}BaselineMemoryCount", -1)
-        check(originalPid > 0 && originalPid != Process.myPid())
-        check(baselineCount >= 0)
+        requireAuthInvariant("fresh-process", originalPid > 0 && originalPid != Process.myPid())
+        requireAuthInvariant("baseline-count-valid", baselineCount >= 0)
         val dao = runtime.database.historyDao()
-        val before = checkNotNull(dao.memoryRuntimeOperation(operationId))
-        check(before.state == "CLAIMED" && before.attempts == 1)
-        check(before.conversationId == conversationId && before.isValid())
+        val before = requireAuthValue("claimed-row-present", dao.memoryRuntimeOperation(operationId))
+        requireAuthInvariant("claimed-row-state", before.state == "CLAIMED" && before.attempts == 1)
+        requireAuthInvariant("claimed-row-binding", before.conversationId == conversationId && before.isValid())
+        Log.i(
+            TAG,
+            "AUTH_RECOVERY_STATE:before:rowState=${before.state}:attemptCount=${before.attempts}:bindingValid=${before.isValid()}",
+        )
         delay(LEASE_DURATION_MS + 250L)
-        val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
-        check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
-        val recovered = checkNotNull(dao.memoryRuntimeOperation(operationId))
-        check(recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
-        check(recovered.operationId == before.operationId && recovered.conversationId == conversationId)
-        check(memoryRecords(runtime.session).size == baselineCount + 1)
-        check(checkNotNull(runtime.session.memoryContextPort)
+        val workPort = requireAuthValue("work-port-present", runtime.session.memoryRuntimeOutboxWorkPort)
+        val report = workPort.processDue()
+        requireAuthInvariant(
+            "acknowledged-outcome",
+            report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED),
+        )
+        Log.i(
+            TAG,
+            "AUTH_RECOVERY_STATE:report:outcomeCount=${report.outcomes.size}:reportOutcome=${report.outcomes.joinToString()}:enumerated=${report.enumerated}",
+        )
+        val recovered = requireAuthValue("recovered-row-present", dao.memoryRuntimeOperation(operationId))
+        requireAuthInvariant("recovered-row-state", recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
+        requireAuthInvariant(
+            "same-operation-binding",
+            recovered.operationId == before.operationId && recovered.conversationId == conversationId,
+        )
+        Log.i(
+            TAG,
+            "AUTH_RECOVERY_STATE:after:rowState=${recovered.state}:attemptCount=${recovered.attempts}",
+        )
+        val memoryCountDelta = memoryRecords(runtime.session).size - baselineCount
+        Log.i(TAG, "AUTH_RECOVERY_STATE:memoryCountDelta=$memoryCountDelta")
+        requireAuthInvariant("single-memory-record-added", memoryCountDelta == 1)
+        val contextPort = requireAuthValue("context-port-present", runtime.session.memoryContextPort)
+        val contextVerified = contextPort
             .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
-            .any { it.sourceConversationId == conversationId })
-        Log.i(TAG, "VERIFIED:$boundary:RECLAIMED_SAME_OPERATION_ON_FRESH_PID:$token")
+            .any { it.sourceConversationId == conversationId }
+        requireAuthInvariant("owner-source-context", contextVerified)
+        Log.i(TAG, "AUTH_RECOVERY_STATE:contextSourceVerified=$contextVerified")
+        Log.i(TAG, "VERIFIED:$boundary:RECLAIMED_SAME_OPERATION_ON_FRESH_PID")
     }
 
     private suspend fun seedRoomDeleteIntentBeforeRust(context: Context, token: String, requestId: String) =
@@ -471,6 +515,17 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             // harness broadcasts; an actual process kill is the only close/reopen boundary.
             runCatching { runtime.embeddedPort.close() }
         }
+    }
+
+    private fun requireAuthInvariant(code: String, condition: Boolean) {
+        val result = if (condition) "PASS" else "FAIL"
+        Log.i(TAG, "AUTH_RECOVERY_INVARIANT:invariantCode=$code:result=$result")
+        if (!condition) throw IllegalStateException("FORMAL_AUTH_RECOVERY_$code")
+    }
+
+    private fun <T : Any> requireAuthValue(code: String, value: T?): T {
+        requireAuthInvariant(code, value != null)
+        return checkNotNull(value)
     }
 
     private fun preferences(context: Context) =

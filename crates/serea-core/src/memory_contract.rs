@@ -15,6 +15,7 @@ const CONVERSATION_DOMAIN: &[u8] = b"serea.memory.conversation-binding.v1\0";
 const SOURCE_DOMAIN: &[u8] = b"serea.memory.source-reference.v1\0";
 const LINEAGE_DOMAIN: &[u8] = b"serea.memory.lineage.v1\0";
 const MAX_IDENTIFIER_BYTES: usize = 128;
+pub(crate) const MAX_MEMORY_PAGE_SIZE: u16 = 1000;
 
 /// Sensitive Memory operations require a fresh host-authentication decision
 /// scoped to exactly one operation family.
@@ -123,7 +124,12 @@ pub struct MemorySearchRequest {
 impl MemorySearchRequest {
     /// Construct a bounded search request; generation zero is reserved.
     pub fn new(query: String, generation: u64, limit: u16) -> Result<Self, MemoryApiError> {
-        if query.trim().is_empty() || query.len() > 4096 || limit == 0 || generation == 0 {
+        if query.trim().is_empty()
+            || query.len() > 4096
+            || limit == 0
+            || limit > MAX_MEMORY_PAGE_SIZE
+            || generation == 0
+        {
             return Err(MemoryApiError::InvalidRequest);
         }
         Ok(Self {
@@ -170,7 +176,7 @@ impl MemoryListRequest {
     ) -> Result<Self, MemoryApiError> {
         if generation == 0
             || limit == 0
-            || limit > 1000
+            || limit > MAX_MEMORY_PAGE_SIZE
             || after_memory_id
                 .as_deref()
                 .is_some_and(|id| !valid_identifier(id))
@@ -1416,3 +1422,20 @@ pub fn preflight_memory_operation(
 #[cfg(test)]
 #[path = "memory_process_death_tests.rs"]
 mod process_death_tests;
+
+#[cfg(test)]
+mod search_request_tests {
+    use super::{MemoryApiError, MemorySearchRequest};
+
+    #[test]
+    fn search_request_limit_matches_the_shared_memory_page_ceiling() {
+        assert!(MemorySearchRequest::new("q".into(), 1, 1).is_ok());
+        assert!(MemorySearchRequest::new("q".into(), 1, 1000).is_ok());
+        for limit in [0, 1001, u16::MAX] {
+            assert_eq!(
+                MemorySearchRequest::new("q".into(), 1, limit).unwrap_err(),
+                MemoryApiError::InvalidRequest,
+            );
+        }
+    }
+}

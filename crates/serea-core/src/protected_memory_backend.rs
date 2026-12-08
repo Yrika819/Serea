@@ -3,10 +3,10 @@
 //! The adapter owns no production key service, cipher, authenticator, or ambient clock.
 
 use crate::memory_contract::{
-    MemoryApiError, MemoryBackend, MemoryCandidate, MemoryKind, MemoryListRequest,
-    MemoryListResult, MemoryOperationPreflight, MemoryOperationReceipt, MemoryOwnerCapability,
-    MemoryRecordMetadata, MemorySearchRequest, MemorySearchResult, MemorySourceMetadata,
-    MemorySourceOrigin,
+    MAX_MEMORY_PAGE_SIZE, MemoryApiError, MemoryBackend, MemoryCandidate, MemoryKind,
+    MemoryListRequest, MemoryListResult, MemoryOperationPreflight, MemoryOperationReceipt,
+    MemoryOwnerCapability, MemoryRecordMetadata, MemorySearchRequest, MemorySearchResult,
+    MemorySourceMetadata, MemorySourceOrigin,
 };
 use serea_protocol::DataClass;
 use serea_storage::{
@@ -30,6 +30,7 @@ pub trait MemoryClock {
 /// Formal Memory API backend using only caller-supplied protected storage and crypto ports.
 pub struct ProtectedMemoryBackend<S, K, C, T> {
     storage: Mutex<S>,
+    recovery_complete: Mutex<bool>,
     keys: K,
     cipher: C,
     clock: T,
@@ -46,6 +47,7 @@ where
     pub fn new(storage: S, keys: K, cipher: C, clock: T) -> Self {
         Self {
             storage: Mutex::new(storage),
+            recovery_complete: Mutex::new(false),
             keys,
             cipher,
             clock,
@@ -71,7 +73,7 @@ where
                 current_generation,
                 now,
                 cursor.as_deref(),
-                1000,
+                MAX_MEMORY_PAGE_SIZE,
             ) {
                 Ok(rows) => rows,
                 Err(MemoryProtectionError::StaleGeneration) => {
@@ -126,7 +128,7 @@ where
                     .map_err(map_storage_error)?;
                 continue;
             }
-            if page_len < 1000 {
+            if page_len < usize::from(MAX_MEMORY_PAGE_SIZE) {
                 break;
             }
             current_generation = storage
@@ -136,6 +138,24 @@ where
         storage.current_generation(owner).map_err(map_storage_error)
     }
 
+    /// Run storage-wide crash recovery once, before this backend can hold live leases.
+    fn ensure_storage_recovered(&self) -> Result<(), MemoryApiError> {
+        let mut recovery_complete = self
+            .recovery_complete
+            .lock()
+            .map_err(|_| MemoryApiError::Storage)?;
+        if *recovery_complete {
+            return Ok(());
+        }
+        self.storage
+            .lock()
+            .map_err(|_| MemoryApiError::Storage)?
+            .recover()
+            .map_err(map_storage_error)?;
+        *recovery_complete = true;
+        Ok(())
+    }
+
     fn recover_pending_source_tombstones(
         storage: &mut S,
         keys: &K,
@@ -143,7 +163,6 @@ where
         capability: &MemoryOwnerCapability,
         now: u64,
     ) -> Result<(), MemoryApiError> {
-        storage.recover().map_err(map_storage_error)?;
         storage.expire_due(now).map_err(map_storage_error)?;
         for tombstone in storage
             .source_tombstones(capability.owner_binding())
@@ -180,6 +199,7 @@ where
         )>,
         MemoryApiError,
     > {
+        self.ensure_storage_recovered()?;
         let owner = capability.owner_binding();
         let now = self.clock.now_ms();
         let mut storage = self.storage.lock().map_err(|_| MemoryApiError::Storage)?;
@@ -288,6 +308,7 @@ where
         {
             return Err(MemoryApiError::ReceiptMismatch);
         }
+        self.ensure_storage_recovered()?;
         let owner = capability.owner_binding();
         let owner_generation = receipt.owner_generation();
         let now = self.clock.now_ms();
@@ -424,7 +445,7 @@ where
         request: &MemorySearchRequest,
     ) -> Result<MemorySearchResult, MemoryApiError> {
         let mut rows = self
-            .load_page(capability, request.generation(), None, 1000)?
+            .load_page(capability, request.generation(), None, MAX_MEMORY_PAGE_SIZE)?
             .into_iter()
             .map(|(candidate, _, metadata)| (candidate, metadata))
             .filter(|(candidate, _)| {
@@ -450,7 +471,7 @@ where
         capability: &MemoryOwnerCapability,
         request: &MemoryListRequest,
     ) -> Result<MemoryListResult, MemoryApiError> {
-        let fetch_limit = request.limit().saturating_add(1).min(1000);
+        let fetch_limit = request.limit().saturating_add(1).min(MAX_MEMORY_PAGE_SIZE);
         let mut rows = self.load_page(
             capability,
             request.generation(),
@@ -481,6 +502,7 @@ where
         &self,
         capability: &MemoryOwnerCapability,
     ) -> Result<u64, MemoryApiError> {
+        self.ensure_storage_recovered()?;
         let mut storage = self.storage.lock().map_err(|_| MemoryApiError::Storage)?;
         Self::recover_pending_source_tombstones(
             &mut storage,
@@ -500,6 +522,7 @@ where
         memory_id: &str,
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError> {
+        self.ensure_storage_recovered()?;
         let storage = self
             .storage
             .get_mut()
@@ -524,6 +547,7 @@ where
         tombstone_generation: u64,
         operation_id: &str,
     ) -> Result<u64, MemoryApiError> {
+        self.ensure_storage_recovered()?;
         let owner = capability.owner_binding();
         let now = self.clock.now_ms();
         let storage = self
@@ -576,6 +600,7 @@ where
         capability: &MemoryOwnerCapability,
         expected_generation: u64,
     ) -> Result<u64, MemoryApiError> {
+        self.ensure_storage_recovered()?;
         let storage = self
             .storage
             .get_mut()
@@ -879,7 +904,7 @@ mod tests {
     use super::{MemoryClock, ProtectedMemoryBackend, decode_record, encode_record};
     use crate::memory_contract::{
         MemoryApi, MemoryApiError, MemoryAuthorizationError, MemoryAuthorizationPurpose,
-        MemoryCandidate, MemoryKind, MemoryListRequest, MemoryOperationPreflight,
+        MemoryBackend, MemoryCandidate, MemoryKind, MemoryListRequest, MemoryOperationPreflight,
         MemoryOperationReceipt, MemoryOwnerAuthenticator, MemoryOwnerCapability,
         MemorySearchRequest, MemorySourceMetadata, MemorySourceOrigin, preflight_memory_operation,
     };
@@ -891,7 +916,7 @@ mod tests {
     use serea_protocol::DataClass;
     use serea_storage::{
         EncryptedMemoryEnvelope, MemoryCipher, MemoryKeyProvider, MemoryProtectionError,
-        MemoryRetentionKind, SyntheticSqliteMemoryStorage,
+        MemoryRetentionKind, ProtectedMemoryStorage, SyntheticSqliteMemoryStorage,
     };
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
@@ -1298,6 +1323,35 @@ mod tests {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn ordinary_memory_reads_preserve_live_extraction_lease() {
+        let db = TempDb::new();
+        let backend = backend(db.path());
+        let capability = MemoryOwnerCapability::authorize(
+            &SyntheticOwnerAuth,
+            OWNER,
+            MemoryAuthorizationPurpose::MemoryList,
+        )
+        .unwrap();
+        let owner = capability.owner_binding();
+
+        assert_eq!(backend.current_generation(&capability).unwrap(), 1);
+        backend
+            .storage
+            .lock()
+            .unwrap()
+            .reserve_extraction(owner, 20_000, "live-extraction")
+            .unwrap();
+
+        assert_eq!(backend.current_generation(&capability).unwrap(), 1);
+        let competing = backend.storage.lock().unwrap().reserve_extraction(
+            owner,
+            20_000,
+            "competing-extraction",
+        );
+        assert_eq!(competing, Err(MemoryProtectionError::ExtractionLimit));
     }
 
     #[test]

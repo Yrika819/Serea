@@ -1,0 +1,100 @@
+# Phase M Review Repairs Implementation Plan
+
+> **For agentic workers:** Execute task-by-task with a test-first cycle. Keep each repair scoped and verify it before moving on.
+
+**Goal:** Repair the confirmed delete-all, JobScheduler ownership, protected-storage recovery and Memory API/debug-contract issues, then verify the Phase M synthetic Android gates on the final branch head.
+
+**Architecture:** Keep Gate C and all real provider/auth/network paths disabled. Fix each invariant at its owning boundary: Room transaction membership, JobService active-run ownership, one-time protected-storage startup recovery, Memory API bounds, and redacted Debug formatting. Diagnose the existing formal auth-verification test failure with bounded content-free diagnostics; use GitHub synthetic CI rather than a local AVD.
+
+**Tech Stack:** Kotlin, Android Room/JobScheduler/instrumentation, Rust, SQLite, Gradle, Cargo, GitHub Actions.
+
+**Spec:** `docs/decisions/OWNER-2026-11-28-DEVELOPMENT-OPERATING-MODEL.md`, ADR-0043, ADR-0044, and `docs/reviews/2026-12-08-code-review-report-cr-20261208-ea35c31d.md`.
+
+## Global Constraints
+
+- Preserve `Egress-before-Usage-before-Dispatch`, fail-closed authorization, synthetic-only data, and Gate C disabled.
+- Do not activate real providers, use real credentials/personal data, perform production signing/distribution, operate physical devices, or change the PR from Draft.
+- Do not start a local AVD; rely on authorized synthetic GitHub CI. Do not reset, replace, or bulk-delete storage, databases, APKs, AVDs, or evidence.
+- Preserve existing worktree changes and host-only settings. Keep all logs content-free and redact owner, conversation, message, operation and memory identifiers.
+- For every behavior change: write one regression test first, observe the expected failure, implement the smallest fix, and rerun that test before proceeding.
+
+---
+
+### Task 1: Fence delete-all to the complete active conversation set
+
+**Files:**
+- Modify: `android/app/src/main/java/app/serea/android/EncryptedStorage.kt`
+- Test: `android/app/src/androidTest/java/app/serea/android/MemoryRuntimeOutboxTest.kt`
+
+**Interface:** Add a DAO query returning active conversation IDs and make the transactional batch-deletion method compare the active ID set with the caller-authorized set before it journals or deletes anything. A mismatch returns `null`; existing repository behavior then fails closed instead of reporting delete-all success.
+
+- [x] Add an Android Room test that creates one conversation, inserts another during the authorizer suspension, invokes repository delete-all, and proves it fails without journaling/deleting either conversation.
+- [ ] Run only the new instrumentation method on the authorized API35/4KB GitHub runner; local AVD execution is excluded. The pre-fix red result is not yet observed.
+- [x] Add the active-ID query and equality guard at the beginning of the existing `@Transaction` batch method, before any row mutation.
+- [ ] Run the regression method and existing delete-all authorization/deletion methods in synthetic CI; prove no source deletion is partially committed on mismatch.
+
+### Task 2: Couple JobScheduler completion to active run ownership
+
+**Files:**
+- Modify: `android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticMemoryOutboxJobService.kt`
+- Test: `android/app/src/embeddedCoreAndroidTest/java/app/serea/android/EmbeddedCoreChatHistoryIntegrationTest.kt`
+
+**Interface:** Serialize ownership checks and completion against `activeRuns[jobId]`. A run replaced by a duplicate start must not call `jobFinished` for the current job or erase the replacement entry. Preserve cancellation/reschedule behavior for the active run.
+
+- [x] Add a focused duplicate-start/old-finish registry test that proves a stale run cannot finish the replacement job. The existing joined-chat test had already failed at target SHA before the repair.
+- [x] Add content-free lifecycle diagnostics for job ID, local run generation, active-owner comparison and finish decision; no conversation IDs, operation IDs, request payloads or credentials are logged.
+- [x] Apply an ownership fence around completion and `jobFinished`; stale runs cannot finish the JobScheduler job.
+- [ ] Run the exact joined-chat-memory API35/4KB method in synthetic CI; the two new registry unit tests passed locally.
+
+### Task 3: Preserve live extraction reservations during ordinary Memory operations
+
+**Files:**
+- Modify: `crates/serea-core/src/protected_memory_backend.rs`
+- Test: `crates/serea-core/src/protected_memory_backend.rs` unit tests and protected SQLite tests if required.
+
+**Interface:** Run storage-wide crash recovery at most once per backend lifetime, before the first operation. Keep source-tombstone and expiry reconciliation per operation. A subsequent normal list/search/current-generation operation must not erase a lease reserved after startup recovery. Recovery errors remain fail-closed and retryable.
+
+- [x] Add a backend regression test that reserves a live SQLite extraction lease after initial recovery, invokes another normal API operation, and proves a competing extraction remains refused.
+- [x] Observe the test fail before the fix: ordinary `current_generation` recovery cleared the live lease and the competing reservation unexpectedly succeeded.
+- [x] Add a synchronized recovery-complete state and route API operations through one backend-startup recovery gate; remove `storage.recover()` from per-operation tombstone reconciliation.
+- [x] Run the focused regression, full `serea-core` suite, `serea-storage` integration/doc tests and `cargo fmt --all -- --check`.
+
+### Task 4: Enforce the shared 1,000-item search bound
+
+**Files:**
+- Modify: `crates/serea-core/src/memory_contract.rs`
+- Test: existing Memory request/result contract tests in `crates/serea-core/src/memory_contract.rs`.
+
+**Interface:** Expose/use one shared Memory page maximum consistently. Reject search request limits above 1,000; the generic API already rejects backend result pages larger than the validated request limit.
+
+- [x] Add tests that reject 0, 1,001 and `u16::MAX`, and accept 1 and 1,000.
+- [x] Observe the over-limit constructor test fail before code changes.
+- [x] Implement shared maximum validation in list/search request construction and the protected backend page fetches.
+- [x] Run the focused Memory contract test and the full `serea-core` suite.
+
+### Task 5: Redact Memory IDs in relation Debug output
+
+**Files:**
+- Modify: `crates/serea-core/src/memory_extraction.rs`
+- Test: existing extraction/relation tests in that file.
+
+**Interface:** Implement custom `Debug` for `MemoryRelation`; keep the variant names but render any `DuplicateOf`, `UpdateOf`, or `ConflictsWith` ID as `[redacted]`. Derived `ResolvedMemoryCandidate` Debug must inherit the redaction.
+
+- [x] Add tests for each ID-bearing relation variant and the resolved-candidate wrapper; assert no sentinel ID appears in formatted output.
+- [x] Observe the direct relation test fail before implementation.
+- [x] Implement custom formatter without changing equality, serialization, relation resolution or stored IDs.
+- [x] Run focused extraction tests, full core tests and `cargo fmt --all -- --check`.
+
+### Task 6: Diagnose formal process-death authorization verification and run final gates
+
+**Files:**
+- Modify only if needed after evidence: `android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryRuntimeJobService.kt` and its exact process-death test/harness.
+- Evidence: `.debug-logs/` plans and ledgers, GitHub run artifacts.
+
+**Interface:** Add bounded, content-free invariant identifiers at the failing formal-outbox auth-verification boundary. Keep individual checks fail-closed; never log owner/source/content identifiers. The final PR head must have passing target-SHA formal API, joined-chat, formal process-death, APK identity/signature/manifest attestation and provenance verification.
+
+- [x] Create and validate bounded diagnostic coverage plans for auth verification and joined-chat; preserve the original failed run artifacts.
+- [ ] Use the next synthetic API35/4KB GitHub run to identify the exact failed auth postcondition and confirm the duplicate-run completion behavior.
+- [ ] After identifying the auth failure, add a regression test before changing its behavior; then repair only the owning boundary.
+- [x] Run local host/unit/build/compile checks with confirmed Serea output paths; local AVD execution remains excluded. Run lint and all permitted synthetic GitHub checks before completion.
+- [ ] Update the original code-review report only with exact new HEAD/check evidence; keep the review scope/fingerprint frozen and preserve the original failure results.

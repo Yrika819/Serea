@@ -300,6 +300,44 @@ class MemoryRuntimeOutboxTest {
         assertNull(dao.conversation("conversation-beta")?.deletedAt)
     }
 
+    @Test fun deleteAllRejectsConversationInsertedDuringAuthorization() = runBlocking {
+        val dao = open().historyDao()
+        dao.createConversation(ConversationRow("conversation-alpha", "encrypted-title", 1, 1, "demo-local"))
+        var insertedDuringAuthorization = false
+        val coordinator = MemoryRuntimeDeletionCoordinator(
+            dao = dao,
+            authorizer = MemoryRuntimeSourceDeletionAuthorizer {
+                if (!insertedDuringAuthorization) {
+                    insertedDuringAuthorization = true
+                    dao.createConversation(
+                        ConversationRow("conversation-created-during-auth", "encrypted-title", 2, 2, "demo-local"),
+                    )
+                }
+                true
+            },
+            core = MemoryRuntimeSourceDeletionCorePort { error("Recovery is not expected in this test") },
+            clock = { 20L },
+        )
+        val repository = ConversationRepository(
+            dao,
+            KeystoreAesGcm("formal-delete-all-race-${UUID.randomUUID()}"),
+            memoryRuntimeDeletionCoordinator = coordinator,
+        )
+
+        var deleteAllRejected = false
+        try {
+            repository.deleteAll()
+        } catch (_: IllegalStateException) {
+            deleteAllRejected = true
+        }
+
+        assertTrue(deleteAllRejected)
+        assertNotNull(dao.conversation("conversation-alpha"))
+        assertNotNull(dao.conversation("conversation-created-during-auth"))
+        assertTrue(dao.pendingMemoryRuntimeDeletions().isEmpty())
+        assertNull(dao.memoryRuntimeGeneration("conversation-alpha"))
+    }
+
     @Test fun unauthorizedFormalSourceDeletionDoesNotMutateRoom() = runBlocking {
         val dao = open().historyDao()
         dao.createConversation(ConversationRow("conversation-denied", "encrypted-title", 1, 1, "demo-local"))

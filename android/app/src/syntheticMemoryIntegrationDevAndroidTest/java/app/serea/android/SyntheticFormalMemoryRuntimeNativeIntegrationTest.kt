@@ -80,6 +80,29 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertTrue(wiredSession.memoryRuntimeWakeScheduler === scheduler)
             assertNotNull(wiredSession.memoryRuntimeOutboxWorkPort)
             assertTrue(scheduler.hasDurableJob(SyntheticFormalMemoryRuntimeScheduler.PERIODIC_JOB_ID))
+            val jobScheduler = context.getSystemService(android.app.job.JobScheduler::class.java)
+            val periodicJob = jobScheduler.getPendingJob(SyntheticFormalMemoryRuntimeScheduler.PERIODIC_JOB_ID)
+            assertNotNull("The persisted periodic job must be inspectable", periodicJob)
+            val periodicToken = periodicJob?.extras?.getString(
+                SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN,
+            )
+            assertTrue("The persisted periodic job must carry an opaque UUID token", !periodicToken.isNullOrEmpty())
+            assertEquals(periodicToken, UUID.fromString(periodicToken).toString())
+
+            scheduler.onRecoveryNeeded(SyntheticFormalMemoryRuntimeScheduler.MAX_WAKE_DELAY_MS)
+            val firstOneShot = jobScheduler.getPendingJob(SyntheticFormalMemoryRuntimeScheduler.ONE_SHOT_JOB_ID)
+            assertNotNull("The deferred one-shot job must be inspectable", firstOneShot)
+            val firstOneShotToken = firstOneShot?.extras?.getString(
+                SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN,
+            )
+            assertTrue("The one-shot job must carry a schedule token", !firstOneShotToken.isNullOrEmpty())
+            scheduler.onRecoveryNeeded(SyntheticFormalMemoryRuntimeScheduler.MAX_WAKE_DELAY_MS)
+            val replacementOneShot = jobScheduler.getPendingJob(SyntheticFormalMemoryRuntimeScheduler.ONE_SHOT_JOB_ID)
+            assertNotNull("The replacement one-shot job must be inspectable", replacementOneShot)
+            val replacementToken = replacementOneShot?.extras?.getString(
+                SyntheticFormalMemoryRuntimeScheduler.EXTRA_SCHEDULE_TOKEN,
+            )
+            assertTrue("Replacing one-shot work must issue a different token", replacementToken != firstOneShotToken)
 
             val dao = database.historyDao()
             val history = wiredSession.historyRepository as ConversationRepository

@@ -77,6 +77,7 @@ internal class SyntheticFormalMemoryRuntimeScheduler(
         internal const val STARTUP_JOB_ID = 0x534203
         internal const val EXTRA_DATABASE_NAME = "formalMemoryDatabaseName"
         internal const val EXTRA_HISTORY_KEY_ALIAS = "formalMemoryHistoryKeyAlias"
+        internal const val EXTRA_SCHEDULE_TOKEN = "formalMemoryScheduleToken"
         internal const val PERIODIC_INTERVAL_MS = 15 * 60 * 1000L
         internal const val MAX_WAKE_DELAY_MS = 60 * 60 * 1000L
         private const val ONE_SHOT_DEADLINE_MS = 60_000L

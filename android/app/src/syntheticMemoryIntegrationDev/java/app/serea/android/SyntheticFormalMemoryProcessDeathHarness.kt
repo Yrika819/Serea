@@ -30,7 +30,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             "formal-outbox-seed" -> seedNativeCommitBeforeRoomAck(context, token, requestId)
             "formal-outbox-verify" -> recoverNativeCommitBeforeRoomAck(context, token)
             "formal-outbox-claim-seed" -> seedOutboxCrashBoundary(context, token, requestId, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH", afterOwnerAuth = false)
-            "formal-outbox-claim-verify" -> recoverOutboxCrashBoundary(context, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH")
+            "formal-outbox-claim-verify" -> verifyOutboxClaimCrashBoundary(context)
             "formal-outbox-auth-seed" -> seedOutboxCrashBoundary(context, token, requestId, "auth", "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE", afterOwnerAuth = true)
             "formal-outbox-auth-verify" -> verifyOutboxAuthCrashBoundary(context)
             "formal-room-delete-seed" -> seedRoomDeleteIntentBeforeRust(context, token, requestId)
@@ -198,8 +198,19 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         error("Formal outbox did not terminate at $boundary")
     }
 
+    private suspend fun verifyOutboxClaimCrashBoundary(context: Context) {
+        Log.i(TAG, "OUTBOX_RECOVERY_PHASE:START:phase=formal-outbox-claim-verify")
+        var result = "FAILED"
+        try {
+            recoverOutboxCrashBoundary(context, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH")
+            result = "PASS"
+        } finally {
+            Log.i(TAG, "OUTBOX_RECOVERY_PHASE:TERMINAL:phase=formal-outbox-claim-verify:result=$result")
+        }
+    }
+
     private suspend fun verifyOutboxAuthCrashBoundary(context: Context) {
-        Log.i(TAG, "AUTH_RECOVERY_PHASE:START:phase=formal-outbox-auth-verify")
+        Log.i(TAG, "OUTBOX_RECOVERY_PHASE:START:phase=formal-outbox-auth-verify")
         var result = "FAILED"
         try {
             recoverOutboxCrashBoundary(
@@ -209,7 +220,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             )
             result = "PASS"
         } finally {
-            Log.i(TAG, "AUTH_RECOVERY_PHASE:TERMINAL:phase=formal-outbox-auth-verify:result=$result")
+            Log.i(TAG, "OUTBOX_RECOVERY_PHASE:TERMINAL:phase=formal-outbox-auth-verify:result=$result")
         }
     }
 
@@ -221,55 +232,59 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         val preferences = preferences(context)
         val prefix = "outbox${purpose.replaceFirstChar { it.uppercase() }}"
         val originalPid = preferences.getInt("${prefix}OriginalPid", -1)
-        val operationId = requireAuthValue(
+        val operationId = requireOutboxValue(
+            purpose,
             "operation-id-present",
             preferences.getString("${prefix}OperationId", null),
         )
-        val conversationId = requireAuthValue(
+        val conversationId = requireOutboxValue(
+            purpose,
             "conversation-id-present",
             preferences.getString("${prefix}ConversationId", null),
         )
         val baselineCount = preferences.getInt("${prefix}BaselineMemoryCount", -1)
-        requireAuthInvariant("fresh-process", originalPid > 0 && originalPid != Process.myPid())
-        requireAuthInvariant("baseline-count-valid", baselineCount >= 0)
+        requireOutboxInvariant(purpose, "fresh-process", originalPid > 0 && originalPid != Process.myPid())
+        requireOutboxInvariant(purpose, "baseline-count-valid", baselineCount >= 0)
         val dao = runtime.database.historyDao()
-        val before = requireAuthValue("claimed-row-present", dao.memoryRuntimeOperation(operationId))
-        requireAuthInvariant("claimed-row-state", before.state == "CLAIMED" && before.attempts == 1)
-        requireAuthInvariant("claimed-row-binding", before.conversationId == conversationId && before.isValid())
+        val before = requireOutboxValue(purpose, "claimed-row-present", dao.memoryRuntimeOperation(operationId))
+        requireOutboxInvariant(purpose, "claimed-row-state", before.state == "CLAIMED" && before.attempts == 1)
+        requireOutboxInvariant(purpose, "claimed-row-binding", before.conversationId == conversationId && before.isValid())
         Log.i(
             TAG,
-            "AUTH_RECOVERY_STATE:before:rowState=${before.state}:attemptCount=${before.attempts}:bindingValid=${before.isValid()}",
+            "OUTBOX_RECOVERY_STATE:purpose=$purpose:before:rowState=${before.state}:attemptCount=${before.attempts}:bindingValid=${before.isValid()}",
         )
         delay(LEASE_DURATION_MS + 250L)
-        val workPort = requireAuthValue("work-port-present", runtime.session.memoryRuntimeOutboxWorkPort)
+        val workPort = requireOutboxValue(purpose, "work-port-present", runtime.session.memoryRuntimeOutboxWorkPort)
         val report = workPort.processDue()
-        requireAuthInvariant(
+        requireOutboxInvariant(
+            purpose,
             "acknowledged-outcome",
             report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED),
         )
         Log.i(
             TAG,
-            "AUTH_RECOVERY_STATE:report:outcomeCount=${report.outcomes.size}:reportOutcome=${report.outcomes.joinToString()}:enumerated=${report.enumerated}",
+            "OUTBOX_RECOVERY_STATE:purpose=$purpose:report:outcomeCount=${report.outcomes.size}:reportOutcome=${report.outcomes.joinToString()}:enumerated=${report.enumerated}",
         )
-        val recovered = requireAuthValue("recovered-row-present", dao.memoryRuntimeOperation(operationId))
-        requireAuthInvariant("recovered-row-state", recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
-        requireAuthInvariant(
+        val recovered = requireOutboxValue(purpose, "recovered-row-present", dao.memoryRuntimeOperation(operationId))
+        requireOutboxInvariant(purpose, "recovered-row-state", recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
+        requireOutboxInvariant(
+            purpose,
             "same-operation-binding",
             recovered.operationId == before.operationId && recovered.conversationId == conversationId,
         )
         Log.i(
             TAG,
-            "AUTH_RECOVERY_STATE:after:rowState=${recovered.state}:attemptCount=${recovered.attempts}",
+            "OUTBOX_RECOVERY_STATE:purpose=$purpose:after:rowState=${recovered.state}:attemptCount=${recovered.attempts}",
         )
         val memoryCountDelta = memoryRecords(runtime.session).size - baselineCount
-        Log.i(TAG, "AUTH_RECOVERY_STATE:memoryCountDelta=$memoryCountDelta")
-        requireAuthInvariant("single-memory-record-added", memoryCountDelta == 1)
-        val contextPort = requireAuthValue("context-port-present", runtime.session.memoryContextPort)
+        Log.i(TAG, "OUTBOX_RECOVERY_STATE:purpose=$purpose:memoryCountDelta=$memoryCountDelta")
+        requireOutboxInvariant(purpose, "single-memory-record-added", memoryCountDelta == 1)
+        val contextPort = requireOutboxValue(purpose, "context-port-present", runtime.session.memoryContextPort)
         val contextVerified = contextPort
             .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
             .any { it.sourceConversationId == conversationId }
-        requireAuthInvariant("owner-source-context", contextVerified)
-        Log.i(TAG, "AUTH_RECOVERY_STATE:contextSourceVerified=$contextVerified")
+        requireOutboxInvariant(purpose, "owner-source-context", contextVerified)
+        Log.i(TAG, "OUTBOX_RECOVERY_STATE:purpose=$purpose:contextSourceVerified=$contextVerified")
         Log.i(TAG, "VERIFIED:$boundary:RECLAIMED_SAME_OPERATION_ON_FRESH_PID")
     }
 
@@ -517,14 +532,21 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         }
     }
 
-    private fun requireAuthInvariant(code: String, condition: Boolean) {
+    private fun requireOutboxInvariant(purpose: String, code: String, condition: Boolean) {
         val result = if (condition) "PASS" else "FAIL"
-        Log.i(TAG, "AUTH_RECOVERY_INVARIANT:invariantCode=$code:result=$result")
-        if (!condition) throw IllegalStateException("FORMAL_AUTH_RECOVERY_$code")
+        Log.i(TAG, "OUTBOX_RECOVERY_INVARIANT:purpose=$purpose:invariantCode=$code:result=$result")
+        if (!condition) {
+            val phase = when (purpose) {
+                "claim" -> "CLAIM"
+                "auth" -> "AUTH"
+                else -> throw IllegalArgumentException("Unsupported formal outbox recovery purpose")
+            }
+            throw IllegalStateException("FORMAL_OUTBOX_${phase}_RECOVERY_$code")
+        }
     }
 
-    private fun <T : Any> requireAuthValue(code: String, value: T?): T {
-        requireAuthInvariant(code, value != null)
+    private fun <T : Any> requireOutboxValue(purpose: String, code: String, value: T?): T {
+        requireOutboxInvariant(purpose, code, value != null)
         return checkNotNull(value)
     }
 

@@ -1,5 +1,6 @@
 package app.serea.android
 
+import android.util.Log
 import androidx.room.withTransaction
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -16,27 +17,82 @@ internal class SyntheticFormalMemoryContextProvider(
     private val processSessionId = "formal-memory-${android.os.Process.myPid()}-${UUID.randomUUID()}"
 
     override suspend fun contextFor(conversationId: String, query: String): List<ContextMessage> {
-        val now = clock.nowMs()
-        if (!validId(conversationId) || now < 0) return emptyList()
-        val result = memory.search(query) as? MemoryManagementReadResult.Ready ?: return emptyList()
-        if (result.snapshot.generation <= 0 ||
-            currentGenerationOrNull() != result.snapshot.generation
-        ) return emptyList()
-        return database.withTransaction {
-            val dao = database.historyDao()
-            dao.abandonPriorSessionMemoryDispatchAuthorizations(processSessionId)
-            dao.compactTerminalMemoryDispatchAuthorizations(now - DISPATCH_RETENTION_MS)
-            val target = dao.conversation(conversationId) ?: return@withTransaction emptyList()
-            if (target.deletedAt != null) return@withTransaction emptyList()
-            val contexts = mutableListOf<ContextMessage>()
-            for (record in result.snapshot.records) {
-                val context = contextForRecord(dao, conversationId, record, result.snapshot.generation, now)
-                if (context != null) {
-                    contexts += context
-                    break
-                }
+        Log.i(TAG, "SYNTHETIC_FORMAL_MEMORY_CONTEXT:START:phase=contextFor")
+        var candidateCount = 0
+        var acceptedCount = 0
+        var generationMatches = false
+        var firstRejection: String? = null
+        fun reject(reason: String) {
+            if (firstRejection == null) firstRejection = reason
+        }
+
+        try {
+            val now = clock.nowMs()
+            if (!validId(conversationId) || now < 0) {
+                reject("invalid-target-or-clock")
+                return emptyList()
             }
-            contexts
+            val result = memory.search(query) as? MemoryManagementReadResult.Ready
+            if (result == null) {
+                reject("memory-search-unavailable")
+                return emptyList()
+            }
+            candidateCount = result.snapshot.records.size
+            val coreGeneration = currentGenerationOrNull()
+            generationMatches = result.snapshot.generation > 0 && coreGeneration == result.snapshot.generation
+            if (!generationMatches) {
+                reject("core-generation-mismatch")
+                return emptyList()
+            }
+            val contexts = database.withTransaction {
+                val dao = database.historyDao()
+                dao.abandonPriorSessionMemoryDispatchAuthorizations(processSessionId)
+                dao.compactTerminalMemoryDispatchAuthorizations(now - DISPATCH_RETENTION_MS)
+                val target = dao.conversation(conversationId)
+                if (target == null) {
+                    reject("target-conversation-missing")
+                    return@withTransaction emptyList()
+                }
+                if (target.deletedAt != null) {
+                    reject("target-conversation-deleted")
+                    return@withTransaction emptyList()
+                }
+                val eligible = mutableListOf<ContextMessage>()
+                for (record in result.snapshot.records) {
+                    val context = contextForRecord(
+                        dao,
+                        conversationId,
+                        record,
+                        result.snapshot.generation,
+                        now,
+                        onRejected = ::reject,
+                    )
+                    if (context != null) {
+                        eligible += context
+                        break
+                    }
+                }
+                eligible
+            }
+            acceptedCount = contexts.size
+            if (contexts.isEmpty() && firstRejection == null) {
+                reject(if (candidateCount == 0) "no-memory-candidates" else "no-eligible-candidate")
+            }
+            return contexts
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            reject("context-provider-exception")
+            throw failure
+        } finally {
+            Log.i(
+                TAG,
+                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:OUTCOME:candidateCount=$candidateCount:acceptedCount=$acceptedCount:generationMatches=$generationMatches:firstRejection=${firstRejection ?: "NONE"}",
+            )
+            Log.i(
+                TAG,
+                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:TERMINAL:result=${if (acceptedCount > 0) "ACCEPTED" else "EMPTY"}",
+            )
         }
     }
 
@@ -81,49 +137,75 @@ internal class SyntheticFormalMemoryContextProvider(
         record: MemoryManagementRecord,
         generation: Long,
         now: Long,
+        onRejected: (String) -> Unit = {},
     ): ContextMessage? {
+        fun rejected(reason: String): ContextMessage? {
+            onRejected(reason)
+            return null
+        }
+
         val identityDigest = record.memoryId.removePrefix(MEMORY_ID_PREFIX)
-        if (identityDigest == record.memoryId || !DIGEST.matches(identityDigest)) return null
-        val operation = dao.acknowledgedMemoryRuntimeOperationForIdentityDigest(identityDigest) ?: return null
-        if (!operation.isValid() || operation.state != "ACKNOWLEDGED" ||
-            operation.identityDigest != identityDigest || operation.coreOwnerGeneration > generation ||
-            !OWNER_BINDING.matches(operation.ownerBinding) ||
-            record.classification != DataClassification.PUBLIC.name ||
-            record.summary.isBlank() || record.summary.length > ChatContextBuilder.MAX_CONTEXT_CHARS
-        ) return null
+        if (identityDigest == record.memoryId || !DIGEST.matches(identityDigest)) {
+            return rejected("memory-id-digest-invalid")
+        }
+        val operation = dao.acknowledgedMemoryRuntimeOperationForIdentityDigest(identityDigest)
+            ?: return rejected("acknowledged-operation-missing")
+        if (!operation.isValid()) return rejected("operation-invalid")
+        if (operation.state != "ACKNOWLEDGED") return rejected("operation-not-acknowledged")
+        if (operation.identityDigest != identityDigest) return rejected("operation-identity-mismatch")
+        if (operation.coreOwnerGeneration > generation) return rejected("owner-generation-ahead")
+        if (!OWNER_BINDING.matches(operation.ownerBinding)) return rejected("owner-binding-invalid")
+        if (record.classification != DataClassification.PUBLIC.name) return rejected("record-classification-invalid")
+        if (record.summary.isBlank() || record.summary.length > ChatContextBuilder.MAX_CONTEXT_CHARS) {
+            return rejected("record-summary-invalid")
+        }
         val expiry = when (val value = record.expiresAtMs) {
             null, 0L -> Long.MAX_VALUE
-            else -> if (value <= now) return null else value
+            else -> if (value <= now) return rejected("record-expired") else value
         }
-        val userRow = dao.message(operation.userMessageId) ?: return null
-        val assistantRow = dao.message(operation.assistantMessageId) ?: return null
-        val roomGeneration = dao.memoryRuntimeGeneration(operation.conversationId) ?: return null
-        if (roomGeneration.revokedBeforeGeneration > operation.sourceGeneration ||
-            userRow.conversationId != operation.conversationId || userRow.role != MessageRole.USER.name ||
-            userRow.status != "COMPLETED" || roomGeneration.sourceGeneration < operation.sourceGeneration ||
-            assistantRow.conversationId != operation.conversationId || assistantRow.role != MessageRole.ASSISTANT.name ||
-            assistantRow.status != "COMPLETED"
-        ) return null
+        val userRow = dao.message(operation.userMessageId) ?: return rejected("source-user-row-missing")
+        val assistantRow = dao.message(operation.assistantMessageId) ?: return rejected("source-assistant-row-missing")
+        val roomGeneration = dao.memoryRuntimeGeneration(operation.conversationId)
+            ?: return rejected("source-generation-row-missing")
+        if (roomGeneration.revokedBeforeGeneration > operation.sourceGeneration) {
+            return rejected("source-generation-revoked")
+        }
+        if (userRow.conversationId != operation.conversationId || userRow.role != MessageRole.USER.name) {
+            return rejected("source-user-row-binding-invalid")
+        }
+        if (userRow.status != "COMPLETED") return rejected("source-user-row-incomplete")
+        if (roomGeneration.sourceGeneration < operation.sourceGeneration) {
+            return rejected("source-generation-stale")
+        }
+        if (assistantRow.conversationId != operation.conversationId || assistantRow.role != MessageRole.ASSISTANT.name) {
+            return rejected("source-assistant-row-binding-invalid")
+        }
+        if (assistantRow.status != "COMPLETED") return rejected("source-assistant-row-incomplete")
         val sourceConversation = try {
             history.get(operation.conversationId)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            null
-        } ?: return null
-        if (dao.conversation(operation.conversationId)?.deletedAt != null ||
-            sourceConversation.id != operation.conversationId
-        ) return null
+            return rejected("source-history-load-failed")
+        } ?: return rejected("source-history-missing")
+        if (dao.conversation(operation.conversationId)?.deletedAt != null) {
+            return rejected("source-conversation-deleted")
+        }
+        if (sourceConversation.id != operation.conversationId) return rejected("source-conversation-binding-invalid")
         // Only the exact, content-free public fixture is eligible here; never wire this adapter to production Chat.
-        val source = sourceConversation.messages.singleOrNull { it.id == operation.userMessageId } ?: return null
-        val assistant = sourceConversation.messages.singleOrNull { it.id == operation.assistantMessageId } ?: return null
-        if (source.role != MessageRole.USER || source.status != "COMPLETED" ||
-            source.classification != DataClassification.UNKNOWN || source.origin != DataOrigin.USER_AUTHORED ||
-            source.sourceLineage != setOf(DataOrigin.USER_AUTHORED) ||
-            source.text != SYNTHETIC_FORMAL_MEMORY_PROMPT ||
-            assistant.role != MessageRole.ASSISTANT || assistant.status != "COMPLETED" ||
-            assistant.origin != DataOrigin.MODEL_OUTPUT
-        ) return null
+        val source = sourceConversation.messages.singleOrNull { it.id == operation.userMessageId }
+            ?: return rejected("source-user-message-missing-or-duplicate")
+        val assistant = sourceConversation.messages.singleOrNull { it.id == operation.assistantMessageId }
+            ?: return rejected("source-assistant-message-missing-or-duplicate")
+        if (source.role != MessageRole.USER) return rejected("source-user-role-invalid")
+        if (source.status != "COMPLETED") return rejected("source-user-status-invalid")
+        if (source.classification != DataClassification.UNKNOWN) return rejected("source-user-classification-invalid")
+        if (source.origin != DataOrigin.USER_AUTHORED) return rejected("source-user-origin-invalid")
+        if (source.sourceLineage != setOf(DataOrigin.USER_AUTHORED)) return rejected("source-user-lineage-invalid")
+        if (source.text != SYNTHETIC_FORMAL_MEMORY_PROMPT) return rejected("source-user-fixture-mismatch")
+        if (assistant.role != MessageRole.ASSISTANT) return rejected("source-assistant-role-invalid")
+        if (assistant.status != "COMPLETED") return rejected("source-assistant-status-invalid")
+        if (assistant.origin != DataOrigin.MODEL_OUTPUT) return rejected("source-assistant-origin-invalid")
         val text = "Saved memory: ${record.summary}"
         val context = ContextMessage(
             role = MessageRole.SYSTEM,
@@ -153,7 +235,9 @@ internal class SyntheticFormalMemoryContextProvider(
                 contractFamily = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
             ),
         )
-        if (!context.isVerifiedMemoryFor(targetConversationId, now)) return null
+        if (!context.isVerifiedMemoryFor(targetConversationId, now)) {
+            return rejected("context-provenance-invalid")
+        }
         return context
     }
 
@@ -266,6 +350,7 @@ internal class SyntheticFormalMemoryContextProvider(
     }
 
     private companion object {
+        const val TAG = "SereaFormalMemCtx"
         val DIGEST = Regex("[0-9a-f]{64}")
         const val SYNTHETIC_MEMORY_OWNER_ID = "own_0123456789abcdef0123456789abcdef"
         val OWNER_BINDING = Regex("[0-9a-f]{64}")

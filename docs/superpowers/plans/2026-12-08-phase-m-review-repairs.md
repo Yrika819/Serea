@@ -29,9 +29,9 @@
 **Interface:** Add a DAO query returning active conversation IDs and make the transactional batch-deletion method compare the active ID set with the caller-authorized set before it journals or deletes anything. A mismatch returns `null`; existing repository behavior then fails closed instead of reporting delete-all success.
 
 - [x] Add an Android Room test that creates one conversation, inserts another during the authorizer suspension, invokes repository delete-all, and proves it fails without journaling/deleting either conversation.
-- [ ] Run only the new instrumentation method on the authorized API35/4KB GitHub runner; local AVD execution is excluded. The pre-fix red result is not yet observed.
+- [x] Run the new method on the API26 and API35 GitHub formal runners; `deleteAllRejectsConversationInsertedDuringAuthorization` passed on both, proving the stale set is rejected without partial deletion.
 - [x] Add the active-ID query and equality guard at the beginning of the existing `@Transaction` batch method, before any row mutation.
-- [ ] Run the regression method and existing delete-all authorization/deletion methods in synthetic CI; prove no source deletion is partially committed on mismatch.
+- [x] Confirm exact method results on both API runners. The enclosing formal gates were marked failed because the new method had not yet been added to the additional-test identity manifest; count/inventory repair is in progress.
 
 ### Task 2: Couple JobScheduler completion to active run ownership
 
@@ -44,7 +44,7 @@
 - [x] Add a focused duplicate-start/old-finish registry test that proves a stale run cannot finish the replacement job. The existing joined-chat test had already failed at target SHA before the repair.
 - [x] Add content-free lifecycle diagnostics for job ID, local run generation, active-owner comparison and finish decision; no conversation IDs, operation IDs, request payloads or credentials are logged.
 - [x] Apply an ownership fence around completion and `jobFinished`; stale runs cannot finish the JobScheduler job.
-- [ ] Run the exact joined-chat-memory API35/4KB method in synthetic CI; the two new registry unit tests passed locally.
+- [x] Run the exact joined-chat-memory API35/4KB method in synthetic CI; it passed on run `48017939712`, and both registry unit tests passed locally.
 
 ### Task 3: Preserve live extraction reservations during ordinary Memory operations
 
@@ -94,7 +94,7 @@
 **Interface:** Add bounded, content-free invariant identifiers at the failing formal-outbox auth-verification boundary. Keep individual checks fail-closed; never log owner/source/content identifiers. The final PR head must have passing target-SHA formal API, joined-chat, formal process-death, APK identity/signature/manifest attestation and provenance verification.
 
 - [x] Create and validate bounded diagnostic coverage plans for auth verification and joined-chat; preserve the original failed run artifacts.
-- [ ] Use the next synthetic API35/4KB GitHub run to identify the exact failed auth postcondition and confirm the duplicate-run completion behavior.
-- [ ] After identifying the auth failure, add a regression test before changing its behavior; then repair only the owning boundary.
-- [x] Run local host/unit/build/compile checks with confirmed Serea output paths; local AVD execution remains excluded. Run lint and all permitted synthetic GitHub checks before completion.
+- [x] Use synthetic API35/4KB GitHub run `48017939712`; joined-chat passed, while formal outbox claim recovery reached ACKNOWLEDGED and stored one record but failed the source-verified-context postcondition. The exact context-provider rejection reason remains to be captured.
+- [ ] Add bounded context-provider rejection diagnostics and capture the exact claim-recovery predicate on the next run; then write a focused regression before changing the owning behavior.
+- [x] Run targeted local Python tests, synthetic isolated Kotlin main/androidTest compilation, and `lintIsolated` with confirmed Serea output paths; local AVD execution remains excluded. The broader workflow-test batch is environment-limited by missing PyYAML and Bash 3 incompatibilities. Synthetic run `48017939712` executed tests, but formal API verification rejected the unlisted additional-test identity; it is now added to the manifest and all exact-count consumers are updated before final CI.
 - [ ] Update the original code-review report only with exact new HEAD/check evidence; keep the review scope/fingerprint frozen and preserve the original failure results.

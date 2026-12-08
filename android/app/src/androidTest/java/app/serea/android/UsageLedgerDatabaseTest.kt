@@ -16,6 +16,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,18 +46,31 @@ class UsageLedgerDatabaseTest {
         raw.execSQL("CREATE TABLE memory_runtime_outbox (operationId TEXT NOT NULL, ownerBinding TEXT NOT NULL, conversationId TEXT NOT NULL, userMessageId TEXT NOT NULL, assistantMessageId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, contractVersion INTEGER NOT NULL, identityDigest TEXT NOT NULL, lineageDigest TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, nextAttemptAtMs INTEGER NOT NULL, leaseToken TEXT, leaseUntilMs INTEGER, PRIMARY KEY(operationId))")
         raw.execSQL("CREATE INDEX index_memory_runtime_outbox_state_nextAttemptAtMs ON memory_runtime_outbox(state, nextAttemptAtMs)")
         raw.execSQL("CREATE INDEX index_memory_runtime_outbox_ownerBinding_sourceGeneration ON memory_runtime_outbox(ownerBinding, sourceGeneration)")
+        raw.execSQL(
+            "INSERT INTO memory_runtime_outbox (operationId, ownerBinding, conversationId, userMessageId, assistantMessageId, sourceGeneration, contractVersion, identityDigest, lineageDigest, state, attempts, nextAttemptAtMs, leaseToken, leaseUntilMs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            arrayOf<Any>("legacy-claim", "a".repeat(64), "conversation-legacy", "user-legacy", "assistant-legacy", 1L, 1, "b".repeat(64), "c".repeat(64), "CLAIMED", 2, 500L, "old-lease-token", 1_000L),
+        )
         raw.execSQL("DROP TABLE memory_runtime_generations")
         raw.version = 11
         raw.close()
 
         val migrated = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, migrationDbName)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13, SereaHistoryDatabase.MIGRATION_13_14)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13, SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
             .allowMainThreadQueries().build()
         database = migrated
         try {
-            assertEquals(14, migrated.openHelper.writableDatabase.version)
+            assertEquals(15, migrated.openHelper.writableDatabase.version)
             assertEquals(null, migrated.historyDao().memoryRuntimeGeneration("conversation-synthetic"))
             assertTrue(migrated.historyDao().pendingMemoryRuntimeDeletions().isEmpty())
+            val recoveredLegacyClaim = migrated.historyDao().memoryRuntimeOperation("legacy-claim")
+            assertEquals("RETRY", recoveredLegacyClaim?.state)
+            assertEquals(2, recoveredLegacyClaim?.attempts)
+            assertEquals(0L, recoveredLegacyClaim?.nextAttemptAtMs)
+            assertNull(recoveredLegacyClaim?.leaseToken)
+            assertNull(recoveredLegacyClaim?.leaseUntilMs)
+            assertNull(recoveredLegacyClaim?.leaseBootIdentity)
+            assertNull(recoveredLegacyClaim?.leaseStartedElapsedMs)
+            assertNull(recoveredLegacyClaim?.leaseUntilElapsedMs)
             val outboxColumns = migrated.openHelper.readableDatabase.query("PRAGMA table_info(memory_runtime_outbox)")
             assertTrue(outboxColumns.moveToFirst())
             var coreOwnerGenerationDefault: String? = null
@@ -569,7 +583,7 @@ class UsageLedgerDatabaseTest {
             .addMigrations(SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
                 SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11,
                 SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13,
-                SereaHistoryDatabase.MIGRATION_13_14)
+                SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
             .build()
         val dao = database!!.historyDao()
         val deletion = dao.pendingSyntheticDeletions().single()
@@ -617,9 +631,9 @@ class UsageLedgerDatabaseTest {
         database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, dbName)
             .addMigrations(SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11,
                 SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13,
-                SereaHistoryDatabase.MIGRATION_13_14)
+                SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
             .build()
-        assertEquals(14, database!!.openHelper.writableDatabase.version)
+        assertEquals(15, database!!.openHelper.writableDatabase.version)
         val receipt = database!!.historyDao().memoryContextDispatchAuthorization(
             "migration-send", "mem-${"a".repeat(64)}",
         )
@@ -669,9 +683,9 @@ class UsageLedgerDatabaseTest {
                     SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
                     SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11,
                     SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13,
-                    SereaHistoryDatabase.MIGRATION_13_14)
+                    SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
                 .allowMainThreadQueries().build()
-            assertEquals(14, migrated.openHelper.writableDatabase.version)
+            assertEquals(15, migrated.openHelper.writableDatabase.version)
             assertNotNull(migrated.historyDao().conversation("conversation"))
             val legacyGeneration = migrated.openHelper.readableDatabase.query(
                 "SELECT syntheticMemorySourceGeneration, syntheticMemoryContractVersion FROM messages WHERE id = 'message'",
@@ -781,7 +795,7 @@ class UsageLedgerDatabaseTest {
                 SereaHistoryDatabase.MIGRATION_7_8, SereaHistoryDatabase.MIGRATION_8_9,
                 SereaHistoryDatabase.MIGRATION_9_10, SereaHistoryDatabase.MIGRATION_10_11,
                 SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13,
-                SereaHistoryDatabase.MIGRATION_13_14)
+                SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
             .allowMainThreadQueries().build()
         try {
             assertThrows(Exception::class.java) { failedDatabase.openHelper.writableDatabase }

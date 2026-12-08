@@ -12,20 +12,34 @@ internal class MemoryRuntimeCapability private constructor(
     private val lineageDigest: String,
     private val expiresAtMs: Long,
     private val opaqueToken: String,
+    private val leaseToken: String,
+    private val leaseBootIdentity: String,
+    private val leaseStartedElapsedMs: Long,
+    private val leaseUntilElapsedMs: Long,
 ) {
     private var consumed = false
 
     @Synchronized
-    internal fun isBoundTo(row: MemoryRuntimeOutboxRow, nowMs: Long): Boolean =
-        !consumed && row.isValid() && expiresAtMs > nowMs && opaqueToken.isNotBlank() &&
-            operationId == row.operationId && ownerBinding == row.ownerBinding &&
+    internal fun isLeaseWindowOpen(sample: MemoryRuntimeClockSample): Boolean =
+        sample.isValid() && sample.bootIdentity == leaseBootIdentity &&
+            sample.elapsedRealtimeMs >= leaseStartedElapsedMs && sample.elapsedRealtimeMs < leaseUntilElapsedMs
+
+    internal fun isExpiredAt(sample: MemoryRuntimeClockSample): Boolean =
+        !sample.isValid() || expiresAtMs <= sample.wallTimeMs
+
+    internal fun isBoundTo(row: MemoryRuntimeOutboxRow, sample: MemoryRuntimeClockSample): Boolean =
+        !consumed && row.isValid() && isLeaseWindowOpen(sample) && !isExpiredAt(sample) &&
+            opaqueToken.isNotBlank() && operationId == row.operationId && ownerBinding == row.ownerBinding &&
             sourceGeneration == row.sourceGeneration && coreOwnerGeneration == row.coreOwnerGeneration &&
-            identityDigest == row.identityDigest && lineageDigest == row.lineageDigest
+            identityDigest == row.identityDigest && lineageDigest == row.lineageDigest &&
+            leaseToken == row.leaseToken && leaseBootIdentity == row.leaseBootIdentity &&
+            leaseStartedElapsedMs == row.leaseStartedElapsedMs &&
+            leaseUntilElapsedMs == row.leaseUntilElapsedMs
 
     /** Transfer the opaque synthetic/host grant once, and only for this exact claimed row. */
     @Synchronized
-    internal fun consumeForCore(row: MemoryRuntimeOutboxRow, nowMs: Long): String? {
-        if (!isBoundTo(row, nowMs)) return null
+    internal fun consumeForCore(row: MemoryRuntimeOutboxRow, sample: MemoryRuntimeClockSample): String? {
+        if (!isBoundTo(row, sample)) return null
         consumed = true
         return opaqueToken
     }
@@ -38,16 +52,44 @@ internal class MemoryRuntimeCapability private constructor(
             row: MemoryRuntimeOutboxRow,
             expiresAtMs: Long,
             opaqueToken: String,
-        ): MemoryRuntimeCapability = MemoryRuntimeCapability(
-            row.operationId, row.ownerBinding, row.sourceGeneration, row.coreOwnerGeneration,
-            row.identityDigest, row.lineageDigest, expiresAtMs, opaqueToken,
-        )
+        ): MemoryRuntimeCapability {
+            require(row.state == "CLAIMED" && row.isValid())
+            require(expiresAtMs >= 0 && opaqueToken.isNotBlank())
+            return MemoryRuntimeCapability(
+                row.operationId, row.ownerBinding, row.sourceGeneration, row.coreOwnerGeneration,
+                row.identityDigest, row.lineageDigest, expiresAtMs, opaqueToken,
+                requireNotNull(row.leaseToken), requireNotNull(row.leaseBootIdentity),
+                requireNotNull(row.leaseStartedElapsedMs), requireNotNull(row.leaseUntilElapsedMs),
+            )
+        }
     }
 }
 
-/** Explicit testable wall-time source for capability/lease checks. */
+/** Wall and monotonic observations are paired with an identity that remains stable for one boot. */
+internal data class MemoryRuntimeClockSample(
+    val wallTimeMs: Long,
+    val bootIdentity: String?,
+    val elapsedRealtimeMs: Long,
+) {
+    fun isValid(): Boolean = wallTimeMs >= 0 && elapsedRealtimeMs >= 0 &&
+        bootIdentity?.matches(Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")) == true
+
+    override fun toString(): String =
+        "MemoryRuntimeClockSample(wallTimeMs=$wallTimeMs, bootIdentity=[REDACTED], elapsedRealtimeMs=$elapsedRealtimeMs)"
+}
+
+/** Testable clock seam; production synthetic integration overrides the boot and elapsed observations. */
 internal fun interface MemoryRuntimeClock {
     fun nowMs(): Long
+
+    fun sample(): MemoryRuntimeClockSample {
+        val now = nowMs()
+        return MemoryRuntimeClockSample(now, TEST_BOOT_IDENTITY, now)
+    }
+
+    companion object {
+        const val TEST_BOOT_IDENTITY = "synthetic-test-boot"
+    }
 }
 
 /** Owner authentication is explicit and happens after a durable operation is claimed. */
@@ -83,6 +125,8 @@ internal sealed interface MemoryRuntimeCoreResult {
     data class Applied(val receipt: MemoryRuntimeReceipt) : MemoryRuntimeCoreResult
     data class RetryAt(val nextAttemptAtMs: Long) : MemoryRuntimeCoreResult
     data object Denied : MemoryRuntimeCoreResult
+    /** A time/boot fence expired before FFI; leave the Room claim for safe lease recovery. */
+    data object LeaseExpired : MemoryRuntimeCoreResult
 }
 
 /** Embedded Core only; implementations must consume the capability exactly once before FFI dispatch. */
@@ -93,8 +137,15 @@ internal fun interface MemoryRuntimeCorePort {
 /** Minimal durable-operation storage seam, implemented by Room and deterministic fakes. */
 internal interface MemoryRuntimeOutboxStore {
     suspend fun get(operationId: String): MemoryRuntimeOutboxRow?
-    suspend fun pending(nowMs: Long, limit: Int): List<MemoryRuntimeOutboxRow> = emptyList()
-    suspend fun claim(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): MemoryRuntimeOutboxRow?
+    suspend fun pending(sample: MemoryRuntimeClockSample, limit: Int): List<MemoryRuntimeOutboxRow> = emptyList()
+    suspend fun claim(
+        operationId: String,
+        sample: MemoryRuntimeClockSample,
+        leaseToken: String,
+        leaseUntilMs: Long,
+        leaseStartedElapsedMs: Long,
+        leaseUntilElapsedMs: Long,
+    ): MemoryRuntimeOutboxRow?
     suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean
     suspend fun retry(row: MemoryRuntimeOutboxRow, leaseToken: String, nextAttemptAtMs: Long): Boolean
     suspend fun revoke(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean
@@ -102,10 +153,19 @@ internal interface MemoryRuntimeOutboxStore {
 
 internal class RoomMemoryRuntimeOutboxStore(private val dao: HistoryDao) : MemoryRuntimeOutboxStore {
     override suspend fun get(operationId: String) = dao.memoryRuntimeOperation(operationId)
-    override suspend fun pending(nowMs: Long, limit: Int) =
-        dao.dueMemoryRuntimeOperations(nowMs, limit)
-    override suspend fun claim(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long) =
-        dao.claimMemoryRuntimeOperation(operationId, nowMs, leaseToken, leaseUntilMs)
+    override suspend fun pending(sample: MemoryRuntimeClockSample, limit: Int) =
+        dao.dueMemoryRuntimeOperations(sample.wallTimeMs, requireNotNull(sample.bootIdentity), sample.elapsedRealtimeMs, limit)
+    override suspend fun claim(
+        operationId: String,
+        sample: MemoryRuntimeClockSample,
+        leaseToken: String,
+        leaseUntilMs: Long,
+        leaseStartedElapsedMs: Long,
+        leaseUntilElapsedMs: Long,
+    ) = dao.claimMemoryRuntimeOperation(
+        operationId, sample.wallTimeMs, requireNotNull(sample.bootIdentity), sample.elapsedRealtimeMs,
+        leaseToken, leaseUntilMs, leaseStartedElapsedMs, leaseUntilElapsedMs,
+    )
 
     override suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String) =
         dao.acknowledgeMemoryRuntimeOperation(
@@ -146,13 +206,20 @@ internal class MemoryRuntimeOutboxWorker(
 
     /** Content-free bounded scan; a missed wake can be replayed from the durable Room queue. */
     suspend fun processDue(): MemoryRuntimeOutboxWorkerReport {
-        val nowMs = clock.nowMs()
-        val leaseUntilMs = runCatching { Math.addExact(nowMs, leaseDurationMs) }.getOrNull()
-        if (nowMs < 0 || leaseUntilMs == null) {
+        val sample = try {
+            clock.sample()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return MemoryRuntimeOutboxWorkerReport(0, emptyList(), invalidClock = true)
+        }
+        val leaseUntilMs = runCatching { Math.addExact(sample.wallTimeMs, leaseDurationMs) }.getOrNull()
+        val leaseUntilElapsedMs = runCatching { Math.addExact(sample.elapsedRealtimeMs, leaseDurationMs) }.getOrNull()
+        if (!sample.isValid() || leaseUntilMs == null || leaseUntilElapsedMs == null) {
             return MemoryRuntimeOutboxWorkerReport(0, emptyList(), invalidClock = true)
         }
         val due = try {
-            store.pending(nowMs, maxBatchSize)
+            store.pending(sample, maxBatchSize)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -172,10 +239,12 @@ internal class MemoryRuntimeOutboxWorker(
             try {
                 processor.process(
                     operationId = row.operationId,
-                    nowMs = nowMs,
+                    nowMs = sample.wallTimeMs,
                     leaseToken = leaseToken,
                     leaseUntilMs = leaseUntilMs,
                     fallbackRetryAtMs = leaseUntilMs,
+                    leaseSample = sample,
+                    leaseUntilElapsedMs = leaseUntilElapsedMs,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -219,18 +288,31 @@ internal class MemoryRuntimeOutboxProcessor(
         leaseToken: String,
         leaseUntilMs: Long,
         fallbackRetryAtMs: Long = leaseUntilMs,
+        leaseSample: MemoryRuntimeClockSample = clock.sample(),
+        leaseUntilElapsedMs: Long? = null,
     ): MemoryRuntimeProcessingOutcome {
         val idPattern = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+        val leaseDurationMs = leaseUntilMs - nowMs
+        val leaseDeadline = leaseUntilElapsedMs ?: runCatching {
+            Math.addExact(leaseSample.elapsedRealtimeMs, leaseDurationMs)
+        }.getOrNull()
         if (!idPattern.matches(operationId) || !idPattern.matches(leaseToken) ||
-            nowMs < 0 || leaseUntilMs <= nowMs || fallbackRetryAtMs <= nowMs
+            !leaseSample.isValid() || leaseSample.wallTimeMs != nowMs || nowMs < 0 || leaseUntilMs <= nowMs ||
+            fallbackRetryAtMs <= nowMs || leaseDurationMs <= 0 || leaseDeadline == null ||
+            leaseDeadline <= leaseSample.elapsedRealtimeMs
         ) return MemoryRuntimeProcessingOutcome.INVALID_REQUEST
 
         val queued = store.get(operationId) ?: return MemoryRuntimeProcessingOutcome.NOT_FOUND
         if (!queued.isValid() || queued.operationId != operationId) return MemoryRuntimeProcessingOutcome.INVALID_ROW
-        val row = store.claim(operationId, nowMs, leaseToken, leaseUntilMs)
+        val row = store.claim(
+            operationId, leaseSample, leaseToken, leaseUntilMs,
+            leaseSample.elapsedRealtimeMs, leaseDeadline,
+        )
             ?: return MemoryRuntimeProcessingOutcome.NOT_CLAIMED
         if (!row.isValid() || row.operationId != operationId || row.state != "CLAIMED" ||
-            row.leaseToken != leaseToken || row.leaseUntilMs != leaseUntilMs
+            row.leaseToken != leaseToken || row.leaseUntilMs != leaseUntilMs ||
+            row.leaseBootIdentity != leaseSample.bootIdentity ||
+            row.leaseStartedElapsedMs != leaseSample.elapsedRealtimeMs || row.leaseUntilElapsedMs != leaseDeadline
         ) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
 
         val capability = try {
@@ -240,12 +322,19 @@ internal class MemoryRuntimeOutboxProcessor(
         } catch (_: Exception) {
             return scheduleRetry(row, leaseToken, fallbackRetryAtMs, nowMs)
         }
-        val authorizationTimeMs = clock.nowMs()
-        if (authorizationTimeMs < nowMs || authorizationTimeMs >= leaseUntilMs ||
-            capability == null || !capability.isBoundTo(row, authorizationTimeMs)
-        ) {
-            return revoke(row, leaseToken)
+        val authorizationSample = try {
+            clock.sample()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
         }
+        if (!leaseIsCurrent(leaseSample, authorizationSample, leaseDeadline)) {
+            return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        }
+        if (capability == null) return revoke(row, leaseToken)
+        if (capability.isExpiredAt(authorizationSample)) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        if (!capability.isBoundTo(row, authorizationSample)) return revoke(row, leaseToken)
 
         // Authentication can suspend while Room deletion advances the source fence and revokes
         // this lease. Re-read the exact claimed row immediately before JNI; the native generation
@@ -262,10 +351,18 @@ internal class MemoryRuntimeOutboxProcessor(
             return MemoryRuntimeProcessingOutcome.REVOKED
         }
         if (latest != row) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
-        val dispatchTimeMs = clock.nowMs()
-        if (dispatchTimeMs < authorizationTimeMs || dispatchTimeMs >= leaseUntilMs ||
-            !capability.isBoundTo(row, dispatchTimeMs)
-        ) return revoke(row, leaseToken)
+        val dispatchSample = try {
+            clock.sample()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        }
+        if (!leaseIsCurrent(authorizationSample, dispatchSample, leaseDeadline)) {
+            return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        }
+        if (capability.isExpiredAt(dispatchSample)) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
+        if (!capability.isBoundTo(row, dispatchSample)) return revoke(row, leaseToken)
 
         val result = try {
             core.apply(row, capability)
@@ -287,6 +384,7 @@ internal class MemoryRuntimeOutboxProcessor(
             is MemoryRuntimeCoreResult.RetryAt ->
                 scheduleRetry(row, leaseToken, result.nextAttemptAtMs, nowMs)
             MemoryRuntimeCoreResult.Denied -> revoke(row, leaseToken)
+            MemoryRuntimeCoreResult.LeaseExpired -> MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
         }
     }
 
@@ -296,13 +394,22 @@ internal class MemoryRuntimeOutboxProcessor(
         nextAttemptAtMs: Long,
         nowMs: Long,
     ): MemoryRuntimeProcessingOutcome {
-        if (nextAttemptAtMs <= nowMs) return revoke(row, leaseToken)
+        if (nextAttemptAtMs <= nowMs) return MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
         return if (store.retry(row, leaseToken, nextAttemptAtMs)) {
             MemoryRuntimeProcessingOutcome.RETRY_SCHEDULED
         } else {
             MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN
         }
     }
+
+    private fun leaseIsCurrent(
+        previous: MemoryRuntimeClockSample,
+        current: MemoryRuntimeClockSample,
+        leaseUntilElapsedMs: Long,
+    ): Boolean = current.isValid() && previous.isValid() &&
+        current.bootIdentity == previous.bootIdentity &&
+        current.elapsedRealtimeMs >= previous.elapsedRealtimeMs &&
+        current.elapsedRealtimeMs < leaseUntilElapsedMs
 
     private suspend fun revoke(
         row: MemoryRuntimeOutboxRow,

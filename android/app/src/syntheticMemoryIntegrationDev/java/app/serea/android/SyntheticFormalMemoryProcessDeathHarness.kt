@@ -29,6 +29,10 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         when (phase) {
             "formal-outbox-seed" -> seedNativeCommitBeforeRoomAck(context, token, requestId)
             "formal-outbox-verify" -> recoverNativeCommitBeforeRoomAck(context, token)
+            "formal-outbox-claim-seed" -> seedOutboxCrashBoundary(context, token, requestId, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH", afterOwnerAuth = false)
+            "formal-outbox-claim-verify" -> recoverOutboxCrashBoundary(context, token, "claim", "OUTBOX_CLAIMED_BEFORE_OWNER_AUTH")
+            "formal-outbox-auth-seed" -> seedOutboxCrashBoundary(context, token, requestId, "auth", "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE", afterOwnerAuth = true)
+            "formal-outbox-auth-verify" -> recoverOutboxCrashBoundary(context, token, "auth", "OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE")
             "formal-room-delete-seed" -> seedRoomDeleteIntentBeforeRust(context, token, requestId)
             "formal-room-delete-verify" -> recoverRoomDeleteAndPrepareRustBoundary(context, token)
             "formal-rust-delete-seed" -> seedRustTombstoneBeforeRoomAck(context, token, requestId)
@@ -126,12 +130,115 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         }
     }
 
+    private suspend fun seedOutboxCrashBoundary(
+        context: Context,
+        token: String,
+        requestId: String,
+        purpose: String,
+        boundary: String,
+        afterOwnerAuth: Boolean,
+    ) {
+        val database = SereaHistoryDatabase.open(context)
+        val preferences = preferences(context)
+        val prefix = "outbox${purpose.replaceFirstChar { it.uppercase() }}"
+        check(!preferences.contains("${prefix}OperationId"))
+        val runtime = openRuntime(context, database)
+        drainDueOutbox(runtime.session)
+        val baselineCount = memoryRecords(runtime.session).size
+        val turn = createAndEnqueueSyntheticTurn(runtime.session, token, "outbox-$purpose")
+        val operation = checkNotNull(database.historyDao().memoryRuntimeOperationsForConversation(turn.conversationId).singleOrNull())
+        check(operation.state == "PENDING" && operation.isValid())
+        check(preferences.edit()
+            .putInt("${prefix}OriginalPid", Process.myPid())
+            .putString("${prefix}OperationId", operation.operationId)
+            .putString("${prefix}ConversationId", turn.conversationId)
+            .putInt("${prefix}BaselineMemoryCount", baselineCount)
+            .commit())
+
+        val storeOverride = if (!afterOwnerAuth) {
+            val delegate = RoomMemoryRuntimeOutboxStore(database.historyDao())
+            object : MemoryRuntimeOutboxStore by delegate {
+                override suspend fun claim(
+                    operationId: String,
+                    sample: MemoryRuntimeClockSample,
+                    leaseToken: String,
+                    leaseUntilMs: Long,
+                    leaseStartedElapsedMs: Long,
+                    leaseUntilElapsedMs: Long,
+                ): MemoryRuntimeOutboxRow? {
+                    val claimed = delegate.claim(
+                        operationId, sample, leaseToken, leaseUntilMs,
+                        leaseStartedElapsedMs, leaseUntilElapsedMs,
+                    ) ?: return null
+                    if (operationId == operation.operationId) {
+                        check(claimed.state == "CLAIMED" && claimed.attempts == 1)
+                        Log.i(TAG, "BOUNDARY:$boundary:$requestId")
+                        terminateCurrentProcess()
+                    }
+                    return claimed
+                }
+            }
+        } else null
+        val coreOverride = if (afterOwnerAuth) {
+            MemoryRuntimeCorePort { claimed, capability ->
+                check(claimed.operationId == operation.operationId && claimed.attempts == 1)
+                check(capability.isBoundTo(claimed, AndroidMemoryRuntimeClock(context).sample()))
+                Log.i(TAG, "BOUNDARY:$boundary:$requestId")
+                terminateCurrentProcess()
+            }
+        } else null
+        val crashRuntime = openRuntime(
+            context,
+            database,
+            outboxStoreOverride = storeOverride,
+            outboxCoreOverride = coreOverride,
+            embeddedPort = runtime.embeddedPort,
+        )
+        checkNotNull(crashRuntime.session.memoryRuntimeOutboxWorkPort).processDue()
+        error("Formal outbox did not terminate at $boundary")
+    }
+
+    private suspend fun recoverOutboxCrashBoundary(
+        context: Context,
+        token: String,
+        purpose: String,
+        boundary: String,
+    ) = withRuntime(context) { runtime ->
+        val preferences = preferences(context)
+        val prefix = "outbox${purpose.replaceFirstChar { it.uppercase() }}"
+        val originalPid = preferences.getInt("${prefix}OriginalPid", -1)
+        val operationId = checkNotNull(preferences.getString("${prefix}OperationId", null))
+        val conversationId = checkNotNull(preferences.getString("${prefix}ConversationId", null))
+        val baselineCount = preferences.getInt("${prefix}BaselineMemoryCount", -1)
+        check(originalPid > 0 && originalPid != Process.myPid())
+        check(baselineCount >= 0)
+        val dao = runtime.database.historyDao()
+        val before = checkNotNull(dao.memoryRuntimeOperation(operationId))
+        check(before.state == "CLAIMED" && before.attempts == 1)
+        check(before.conversationId == conversationId && before.isValid())
+        delay(LEASE_DURATION_MS + 250L)
+        val report = checkNotNull(runtime.session.memoryRuntimeOutboxWorkPort).processDue()
+        check(report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED))
+        val recovered = checkNotNull(dao.memoryRuntimeOperation(operationId))
+        check(recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)
+        check(recovered.operationId == before.operationId && recovered.conversationId == conversationId)
+        check(memoryRecords(runtime.session).size == baselineCount + 1)
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            .any { it.sourceConversationId == conversationId })
+        Log.i(TAG, "VERIFIED:$boundary:RECLAIMED_SAME_OPERATION_ON_FRESH_PID:$token")
+    }
+
     private suspend fun seedRoomDeleteIntentBeforeRust(context: Context, token: String, requestId: String) =
         withRuntime(context) { runtime ->
             val preferences = preferences(context)
             check(preferences.getString("outboxOperationId", null) != null)
             val conversationId = conversationId(token, "outbox")
-            check(memoryRecords(runtime.session).size == 1)
+            val baselineMemoryCount = memoryRecords(runtime.session).size
+            check(baselineMemoryCount >= 1)
+            check(checkNotNull(runtime.session.memoryContextPort)
+                .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+                .any { it.sourceConversationId == conversationId })
             Log.i(TAG, "STAGE:ROOM_DELETE_SOURCE_VERIFIED")
 
             val history = checkNotNull(runtime.session.historyRepository)
@@ -144,6 +251,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
                 .putInt("roomDeleteOriginalPid", Process.myPid())
                 .putString("roomDeleteConversationId", conversationId)
                 .putString("roomDeleteOperationId", intent.operationId)
+                .putInt("roomDeleteBaselineMemoryCount", baselineMemoryCount)
                 .commit())
             Log.i(TAG, "BOUNDARY:ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST:$requestId")
             terminateCurrentProcess()
@@ -155,6 +263,8 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             val originalPid = preferences.getInt("roomDeleteOriginalPid", -1)
             val conversationId = conversationId(token, "outbox")
             val operationId = checkNotNull(preferences.getString("roomDeleteOperationId", null))
+            val baselineMemoryCount = preferences.getInt("roomDeleteBaselineMemoryCount", -1)
+            check(baselineMemoryCount >= 1)
             check(originalPid > 0 && originalPid != Process.myPid())
             check(preferences.getString("roomDeleteConversationId", null) == conversationId)
             check(runtime.database.historyDao().pendingMemoryRuntimeDeletion(conversationId)?.operationId == operationId)
@@ -164,15 +274,17 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             check(runtime.database.historyDao().conversation(conversationId) == null)
             check(runtime.database.historyDao().conversationIncludingDeleted(conversationId)?.deletedAt != null)
             check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
-            check(checkNotNull(runtime.session.memoryContextPort)
-                .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-            check(checkNotNull(runtime.session.memoryContextPort)
-                .contextFor(conversationId(token, "post-restart-chat"), SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-            check(memoryRecords(runtime.session).isEmpty())
+            val memoryContextPort = checkNotNull(runtime.session.memoryContextPort)
+            check(memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+                .none { it.sourceConversationId == conversationId })
+            check(memoryContextPort.contextFor(conversationId(token, "post-restart-chat"), SYNTHETIC_FORMAL_MEMORY_PROMPT)
+                .none { it.sourceConversationId == conversationId })
+            check(memoryRecords(runtime.session).size == baselineMemoryCount - 1)
 
             val rustConversationId = createAndEnqueueSyntheticTurn(runtime.session, token, "rust-delete").conversationId
             processAndRequireAck(runtime.session, rustConversationId)
-            check(memoryRecords(runtime.session).size == 1)
+            check(memoryRecords(runtime.session).size == baselineMemoryCount)
+            check(preferences.edit().putInt("rustDeleteBaselineMemoryCount", baselineMemoryCount).commit())
             Log.i(TAG, "VERIFIED:ROOM_INTENT_RECOVERED_TO_RUST_TOMBSTONE")
         }
 
@@ -183,6 +295,8 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             coreHandle = { embeddedPort.prepareSyntheticFixtureHandle() },
         )
         val preferences = preferences(context)
+        val baselineMemoryCount = preferences.getInt("rustDeleteBaselineMemoryCount", -1)
+        check(baselineMemoryCount >= 1)
         val crashingDeletionCore = MemoryRuntimeSourceDeletionCorePort { intent ->
             val committedGeneration = nativeDeletionCore.deleteSource(intent)
             check(committedGeneration > 0)
@@ -197,8 +311,12 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             terminateCurrentProcess()
         }
         val runtime = openRuntime(context, database, sourceDeletionCoreOverride = crashingDeletionCore, embeddedPort = embeddedPort)
+        check(memoryRecords(runtime.session).size == baselineMemoryCount)
         val conversationId = conversationId(token, "rust-delete")
         check(runtime.database.historyDao().conversation(conversationId) != null)
+        check(checkNotNull(runtime.session.memoryContextPort)
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            .any { it.sourceConversationId == conversationId })
         Log.i(TAG, "STAGE:RUST_DELETE_SOURCE_VERIFIED")
         val history = checkNotNull(runtime.session.historyRepository)
         history.delete(conversationId)
@@ -226,12 +344,17 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         check(runtime.database.historyDao().conversationIncludingDeleted(conversationId)?.deletedAt != null)
         check(checkNotNull(runtime.session.historyRepository).get(conversationId) == null)
         check(checkNotNull(runtime.session.memoryContextPort)
-            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
-        check(memoryRecords(runtime.session).isEmpty())
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            .none { it.sourceConversationId == conversationId })
+        val baselineMemoryCount = preferences.getInt("rustDeleteBaselineMemoryCount", -1)
+        check(baselineMemoryCount >= 1)
+        check(memoryRecords(runtime.session).size == baselineMemoryCount - 1)
         check(checkNotNull(runtime.session.memoryContextPort)
-            .contextFor(conversationId(token, "outbox"), SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+            .contextFor(conversationId(token, "outbox"), SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            .none { it.sourceConversationId == conversationId(token, "outbox") })
         check(checkNotNull(runtime.session.memoryContextPort)
-            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
+            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+            .none { it.sourceConversationId == conversationId })
         Log.i(TAG, "VERIFIED:RUST_TOMBSTONE_REPLAYED_IDEMPOTENTLY_AND_ROOM_COMPLETED")
     }
 
@@ -289,6 +412,17 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         check(rows?.messages?.size == 2)
     }
 
+    private suspend fun drainDueOutbox(session: ChatSessionComposition) {
+        repeat(8) {
+            val report = checkNotNull(session.memoryRuntimeOutboxWorkPort).processDue()
+            check(!report.discoveryFailed && !report.invalidClock)
+            if (report.enumerated == 0) return
+            check(report.outcomes.size == report.enumerated)
+            check(report.outcomes.all { it == MemoryRuntimeProcessingOutcome.ACKNOWLEDGED })
+        }
+        error("Synthetic process-death fixture did not drain due Memory outbox rows")
+    }
+
     private suspend fun memoryRecords(session: ChatSessionComposition): List<MemoryManagementRecord> =
         when (val result = checkNotNull(session.memoryManagementRepository).list()) {
             is MemoryManagementReadResult.Ready -> result.snapshot.records
@@ -299,6 +433,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         context: Context,
         database: SereaHistoryDatabase,
         outboxStoreOverride: MemoryRuntimeOutboxStore? = null,
+        outboxCoreOverride: MemoryRuntimeCorePort? = null,
         sourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort? = null,
         embeddedPort: EmbeddedCoreModelChatPort = EmbeddedCoreChatComposition.create(context),
     ): OpenRuntime {
@@ -315,6 +450,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             historyCipherOverride = KeystoreAesGcm(HISTORY_KEY_ALIAS),
             memoryRuntimeWakeSchedulerOverride = NoOpMemoryRuntimeWakeScheduler,
             memoryRuntimeOutboxStoreOverride = outboxStoreOverride,
+            memoryRuntimeOutboxCoreOverride = outboxCoreOverride,
             memoryRuntimeSourceDeletionCoreOverride = sourceDeletionCoreOverride,
             memoryRuntimeOutboxLeaseDurationMs = LEASE_DURATION_MS,
         )

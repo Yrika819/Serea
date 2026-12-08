@@ -581,6 +581,8 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         private const val LOCAL_MODEL_CONSENT_MARKER = "g10-a-test-consent-id"
         private val FORMAL_MEMORY_PROCESS_DEATH_PHASES = setOf(
             "formal-outbox-seed", "formal-outbox-verify",
+            "formal-outbox-claim-seed", "formal-outbox-claim-verify",
+            "formal-outbox-auth-seed", "formal-outbox-auth-verify",
             "formal-room-delete-seed", "formal-room-delete-verify",
             "formal-rust-delete-seed", "formal-rust-delete-verify",
         )

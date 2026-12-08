@@ -69,6 +69,7 @@ internal class SyntheticFormalMemoryRuntimeJobService : JobService() {
                     SereaHistoryDatabase.MIGRATION_11_12,
                     SereaHistoryDatabase.MIGRATION_12_13,
                     SereaHistoryDatabase.MIGRATION_13_14,
+                    SereaHistoryDatabase.MIGRATION_14_15,
                 )
                 .build()
             val base = ChatSessionComposition(

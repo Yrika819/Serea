@@ -75,7 +75,15 @@ class SyntheticFormalMemoryRuntimeTest {
         val row = SyntheticFormalMemoryRuntimeIdentityPort(
             history,
             SyntheticMemoryRuntimeCoreGenerationPort { 1L },
-        ) { t, g -> identity(t, g) }.identityFor(turn, 7)
+        ) { t, g -> identity(t, g) }.identityFor(turn, 7).copy(
+            state = "CLAIMED",
+            attempts = 1,
+            leaseToken = "lease-owner-auth",
+            leaseUntilMs = 1_100,
+            leaseBootIdentity = MemoryRuntimeClock.TEST_BOOT_IDENTITY,
+            leaseStartedElapsedMs = 1_000,
+            leaseUntilElapsedMs = 1_100,
+        )
         history.value = completedTurn
         val auth = SyntheticFormalMemoryRuntimeOwnerAuthenticator(
             history,
@@ -94,10 +102,15 @@ class SyntheticFormalMemoryRuntimeTest {
             SyntheticMemoryRuntimeIdentityNativePort { t, g -> identity(t, g) },
         )
         assertNull(staleGenerationAuth.authorize(row))
-        assertTrue(checkNotNull(capability).isBoundTo(row, 1_000))
-        assertEquals("synthetic-memory-register-v1", capability.consumeForCore(row, 1_000))
-        assertNull(capability.consumeForCore(row, 1_000))
-        assertFalse(capability.isBoundTo(row, 1_000))
+        val sample = MemoryRuntimeClockSample(1_000, MemoryRuntimeClock.TEST_BOOT_IDENTITY, 1_000)
+        assertTrue(checkNotNull(capability).isBoundTo(row, sample))
+        assertFalse(capability.isBoundTo(
+            row.copy(leaseToken = "replacement-lease", leaseUntilElapsedMs = 1_200),
+            sample,
+        ))
+        assertEquals("synthetic-memory-register-v1", capability.consumeForCore(row, sample))
+        assertNull(capability.consumeForCore(row, sample))
+        assertFalse(capability.isBoundTo(row, sample))
     }
 
     @Test

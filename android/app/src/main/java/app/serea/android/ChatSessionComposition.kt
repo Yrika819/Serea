@@ -46,6 +46,7 @@ internal interface SyntheticMemoryRuntimeChatSessionFactory {
         historyCipherOverride: KeystoreAesGcm? = null,
         memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler? = null,
         memoryRuntimeOutboxStoreOverride: MemoryRuntimeOutboxStore? = null,
+        memoryRuntimeOutboxCoreOverride: MemoryRuntimeCorePort? = null,
         memoryRuntimeSourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort? = null,
         memoryRuntimeOutboxLeaseDurationMs: Long = 60_000L,
     ): ChatSessionComposition

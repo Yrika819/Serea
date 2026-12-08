@@ -42,6 +42,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
                 SereaHistoryDatabase.MIGRATION_11_12,
                 SereaHistoryDatabase.MIGRATION_12_13,
                 SereaHistoryDatabase.MIGRATION_13_14,
+                SereaHistoryDatabase.MIGRATION_14_15,
             )
             .build()
         val scheduler = SyntheticFormalMemoryRuntimeScheduler(context, databaseName, cipherAlias)
@@ -84,7 +85,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             val history = wiredSession.historyRepository as ConversationRepository
             history.create(conversationId, "Synthetic runtime conversation", now = nowMs)
             history.create(independentConversationId, "Independent synthetic conversation", now = nowMs)
-            val clock = MemoryRuntimeClock { System.currentTimeMillis() }
+            val clock = AndroidMemoryRuntimeClock(context)
             val embeddedPort = diagnosticBase.modelChatPort as EmbeddedCoreModelChatPort
             ownedEmbeddedPort = embeddedPort
             val coreHandle: suspend () -> ULong = { embeddedPort.prepareSyntheticFixtureHandle() }

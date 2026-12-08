@@ -37,6 +37,7 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         historyCipherOverride: KeystoreAesGcm?,
         memoryRuntimeWakeSchedulerOverride: MemoryRuntimeWakeScheduler?,
         memoryRuntimeOutboxStoreOverride: MemoryRuntimeOutboxStore?,
+        memoryRuntimeOutboxCoreOverride: MemoryRuntimeCorePort?,
         memoryRuntimeSourceDeletionCoreOverride: MemoryRuntimeSourceDeletionCorePort?,
         memoryRuntimeOutboxLeaseDurationMs: Long,
     ): ChatSessionComposition {
@@ -47,7 +48,8 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
             require(
                 databaseOverride == null && historyCipherOverride == null &&
                     memoryRuntimeWakeSchedulerOverride == null && memoryRuntimeOutboxStoreOverride == null &&
-                    memoryRuntimeSourceDeletionCoreOverride == null && memoryRuntimeOutboxLeaseDurationMs == 60_000L,
+                    memoryRuntimeOutboxCoreOverride == null && memoryRuntimeSourceDeletionCoreOverride == null &&
+                    memoryRuntimeOutboxLeaseDurationMs == 60_000L,
             ) { "Formal Memory cannot be attached to the volatile diagnostic Chat session." }
             return base
         }
@@ -69,7 +71,7 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
         }
         val usage = UsageRepository(database.usageDao())
         val localDemoPort = DemoChatComposition.create(usage, demoPort = embeddedPort)
-        val clock = MemoryRuntimeClock { System.currentTimeMillis() }
+        val clock = AndroidMemoryRuntimeClock(applicationContext)
         val coreHandle: suspend () -> ULong = { embeddedPort.prepareSyntheticFixtureHandle() }
         val coreGeneration = SyntheticMemoryRuntimeCoreGenerationPort {
             val now = clock.nowMs()
@@ -104,6 +106,7 @@ internal class SyntheticFormalMemoryRuntimeChatSessionFactory : SyntheticMemoryR
             coreGeneration = coreGeneration,
             deletionCoordinator = deletionCoordinator,
             leaseDurationMs = memoryRuntimeOutboxLeaseDurationMs,
+            coreOverride = memoryRuntimeOutboxCoreOverride,
         )
         return base.copy(
             modelChatPort = localDemoPort,
@@ -233,20 +236,38 @@ internal class SyntheticFormalMemoryRuntimeCorePort(
         row: MemoryRuntimeOutboxRow,
         capability: MemoryRuntimeCapability,
     ): MemoryRuntimeCoreResult = withContext(Dispatchers.IO) {
-        val nowMs = clock.nowMs()
-        val token = capability.consumeForCore(row, nowMs) ?: return@withContext MemoryRuntimeCoreResult.Denied
+        val initialSample = clock.sample()
+        if (!capability.isLeaseWindowOpen(initialSample) || capability.isExpiredAt(initialSample)) {
+            return@withContext MemoryRuntimeCoreResult.LeaseExpired
+        }
+        if (!capability.isBoundTo(row, initialSample)) return@withContext MemoryRuntimeCoreResult.Denied
         val source = try {
             verifiedCompletedSource(history, row)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: HistoryUnavailableException) {
-            return@withContext retryAt(nowMs)
+            return@withContext retryAt(initialSample.wallTimeMs)
         } catch (_: Exception) {
             return@withContext MemoryRuntimeCoreResult.Denied
         } ?: return@withContext MemoryRuntimeCoreResult.Denied
+        val handle = try {
+            coreHandle()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return@withContext retryAt(clock.nowMs())
+        }
+        val dispatchSample = clock.sample()
+        if (!capability.isLeaseWindowOpen(dispatchSample) || capability.isExpiredAt(dispatchSample)) {
+            return@withContext MemoryRuntimeCoreResult.LeaseExpired
+        }
+        val token = capability.consumeForCore(row, dispatchSample)
+            ?: return@withContext MemoryRuntimeCoreResult.Denied
+        val nowMs = dispatchSample.wallTimeMs
+        if (nowMs < 0) return@withContext MemoryRuntimeCoreResult.LeaseExpired
         try {
             val receipt = syntheticMemoryRuntimeApply(
-                coreHandle(),
+                handle,
                 token,
                 SyntheticMemoryRuntimeApplyRequest(
                     conversationId = row.conversationId,
@@ -290,7 +311,7 @@ internal class SyntheticFormalMemoryRuntimeCorePort(
 
     private fun retryAt(nowMs: Long): MemoryRuntimeCoreResult =
         runCatching { Math.addExact(nowMs, SYNTHETIC_RETRY_DELAY_MS) }.getOrNull()
-            ?.let(MemoryRuntimeCoreResult::RetryAt) ?: MemoryRuntimeCoreResult.Denied
+            ?.let(MemoryRuntimeCoreResult::RetryAt) ?: MemoryRuntimeCoreResult.LeaseExpired
 }
 
 /** Explicit host trigger for synthetic tests; normal composition has no scheduler or provider. */
@@ -332,12 +353,13 @@ internal class SyntheticFormalMemoryRuntimeOutboxWorker(
     clock: MemoryRuntimeClock,
     coreGeneration: SyntheticMemoryRuntimeCoreGenerationPort,
     private val deletionCoordinator: MemoryRuntimeDeletionCoordinator,
+    private val coreOverride: MemoryRuntimeCorePort? = null,
     leaseDurationMs: Long = 60_000L,
 ) : MemoryRuntimeOutboxWorkPort {
     private val processor = MemoryRuntimeOutboxProcessor(
         store = store,
         ownerAuthenticator = SyntheticFormalMemoryRuntimeOwnerAuthenticator(history, clock, coreGeneration = coreGeneration),
-        core = SyntheticFormalMemoryRuntimeCorePort(coreHandle, history, clock),
+        core = coreOverride ?: SyntheticFormalMemoryRuntimeCorePort(coreHandle, history, clock),
         clock = clock,
     )
     private val worker = MemoryRuntimeOutboxWorker(

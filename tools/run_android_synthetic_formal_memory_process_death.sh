@@ -72,6 +72,20 @@ recovered_pid="$(pid)"
 [[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$current_pid" ]]
 printf 'original_pid=%s\nrecovery_pid=%s\n' "$current_pid" "$recovered_pid" > "$evidence/formal-outbox-recovery-status.txt"
 
+claim_seed_pid="$recovered_pid"
+kill_phase formal-outbox-claim-seed OUTBOX_CLAIMED_BEFORE_OWNER_AUTH "$claim_seed_pid"
+phase formal-outbox-claim-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$claim_seed_pid" ]]
+printf 'original_pid=%s\nrecovery_pid=%s\n' "$claim_seed_pid" "$recovered_pid" > "$evidence/formal-outbox-claim-recovery-status.txt"
+
+auth_seed_pid="$recovered_pid"
+kill_phase formal-outbox-auth-seed OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE "$auth_seed_pid"
+phase formal-outbox-auth-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$auth_seed_pid" ]]
+printf 'original_pid=%s\nrecovery_pid=%s\n' "$auth_seed_pid" "$recovered_pid" > "$evidence/formal-outbox-auth-recovery-status.txt"
+
 kill_phase formal-room-delete-seed ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST "$recovered_pid"
 phase formal-room-delete-verify
 recovered_pid="$(pid)"
@@ -82,5 +96,5 @@ kill_phase formal-rust-delete-seed RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK "$re
 phase formal-rust-delete-verify
 final_pid="$(pid)"
 [[ "$final_pid" =~ ^[0-9]+$ && "$final_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-rust-delete-seed-process-status.txt")" ]]
-printf 'PASS formal Room/Rust outbox and deletion commit-boundary process-death recovery\nfinal_pid=%s\n' \
+printf 'PASS formal Room/Rust outbox and deletion process-death recovery\nfinal_pid=%s\nboundaries=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK,OUTBOX_CLAIMED_BEFORE_OWNER_AUTH,OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE,ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST,RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK\n' \
   "$final_pid" > "$evidence/formal-memory-process-death-status.txt"

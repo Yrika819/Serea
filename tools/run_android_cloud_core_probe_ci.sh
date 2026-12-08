@@ -39,9 +39,11 @@ adb -s "$serial" wait-for-device
 [[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
 [[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
 
-adb root
-adb -s "$serial" wait-for-device
-[[ "$(adb -s "$serial" shell id | tr -d '\r')" == *'uid=0(root)'* ]]
+source "$GITHUB_WORKSPACE/tools/android_emulator_lifecycle.sh"
+if ! serea_restart_adbd_and_require_root "$serial" "$evidence/adb-root.txt" 5; then
+  cat "$evidence/adb-root.txt" >&2
+  exit 1
+fi
 for firewall in iptables ip6tables; do
   adb -s "$serial" shell "$firewall" -I OUTPUT 1 -j REJECT
   adb -s "$serial" shell "$firewall" -I OUTPUT 1 -o lo -j ACCEPT

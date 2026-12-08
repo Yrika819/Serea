@@ -30,13 +30,26 @@ class MemoryRuntimeOutboxTest {
 
     private fun open(name: String = "serea-memory-runtime-${UUID.randomUUID()}.db") =
         Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
-            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13, SereaHistoryDatabase.MIGRATION_13_14)
+            .addMigrations(SereaHistoryDatabase.MIGRATION_10_11, SereaHistoryDatabase.MIGRATION_11_12, SereaHistoryDatabase.MIGRATION_12_13, SereaHistoryDatabase.MIGRATION_13_14, SereaHistoryDatabase.MIGRATION_14_15)
             .build().also {
                 database = it
                 databaseName = name
             }
 
     private class SimulatedProcessDeathAtRoomAcknowledgement : RuntimeException()
+
+    private suspend fun HistoryDao.claimForTest(
+        operationId: String,
+        nowMs: Long,
+        leaseToken: String,
+        leaseUntilMs: Long,
+        bootIdentity: String = MemoryRuntimeClock.TEST_BOOT_IDENTITY,
+        elapsedRealtimeMs: Long = nowMs,
+        leaseUntilElapsedMs: Long = leaseUntilMs,
+    ) = claimMemoryRuntimeOperation(
+        operationId, nowMs, bootIdentity, elapsedRealtimeMs, leaseToken, leaseUntilMs,
+        elapsedRealtimeMs, leaseUntilElapsedMs,
+    )
 
     private fun row(operationId: String = "memory-op-${"a".repeat(32)}") =
         MemoryRuntimeOutboxRow(
@@ -59,8 +72,8 @@ class MemoryRuntimeOutboxTest {
         assertFalse(dao.enqueueMemoryRuntimeOperation(row.copy(userMessageId = "different-message")))
         assertFalse(row.toString().contains("conversation-alpha"))
 
-        assertNull(dao.claimMemoryRuntimeOperation(row.operationId, nowMs = 10, leaseToken = "lease-A", leaseUntilMs = 100))
-        val claimed = dao.claimMemoryRuntimeOperation(row.operationId, nowMs = 50, leaseToken = "lease-A", leaseUntilMs = 100)
+        assertNull(dao.claimForTest(row.operationId, nowMs = 10, leaseToken = "lease-A", leaseUntilMs = 100))
+        val claimed = dao.claimForTest(row.operationId, nowMs = 50, leaseToken = "lease-A", leaseUntilMs = 100)
         assertNotNull(claimed)
         assertEquals("CLAIMED", claimed?.state)
         assertTrue(checkNotNull(claimed).isValid())
@@ -122,7 +135,7 @@ class MemoryRuntimeOutboxTest {
         assertEquals(2, fence.sourceGeneration)
         assertEquals(2, fence.revokedBeforeGeneration)
         assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
-        assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
+        assertNull(dao.claimForTest(operation.operationId, 10, "lease-after-delete", 20))
         assertEquals(3L, dao.nextMemoryRuntimeSourceGeneration("conversation-alpha"))
     }
 
@@ -224,7 +237,7 @@ class MemoryRuntimeOutboxTest {
         assertEquals("REVOKED", dao.memoryRuntimeOperation(operation.operationId)?.state)
         assertEquals(3L, dao.conversationIncludingDeleted("conversation-alpha")?.deletedAt)
         assertTrue(dao.messages("conversation-alpha").isEmpty())
-        assertNull(dao.claimMemoryRuntimeOperation(operation.operationId, 10, "lease-after-delete", 20))
+        assertNull(dao.claimForTest(operation.operationId, 10, "lease-after-delete", 20))
 
         database?.close()
         database = null
@@ -516,13 +529,63 @@ class MemoryRuntimeOutboxTest {
         val dao = open().historyDao()
         val row = row()
         assertTrue(dao.enqueueMemoryRuntimeOperation(row))
-        assertNotNull(dao.claimMemoryRuntimeOperation(row.operationId, 0, "lease-A", 100))
+        assertNotNull(dao.claimForTest(row.operationId, 0, "lease-A", 100))
         assertFalse(dao.retryMemoryRuntimeOperation(row.operationId, "wrong-lease", 200))
         assertTrue(dao.retryMemoryRuntimeOperation(row.operationId, "lease-A", 200))
-        assertNull(dao.claimMemoryRuntimeOperation(row.operationId, 199, "lease-B", 300))
-        val reclaimed = dao.claimMemoryRuntimeOperation(row.operationId, 200, "lease-B", 300)
+        assertNull(dao.claimForTest(row.operationId, 199, "lease-B", 300))
+        val reclaimed = dao.claimForTest(row.operationId, 200, "lease-B", 300)
         assertEquals("CLAIMED", reclaimed?.state)
         assertEquals(2, reclaimed?.attempts)
+    }
+
+    @Test fun monotonicLeaseReclaimIgnoresWallClockJumpsAndFencesOldToken() = runBlocking {
+        val dao = open().historyDao()
+        val row = row("memory-op-${"f".repeat(32)}")
+        assertTrue(dao.enqueueMemoryRuntimeOperation(row))
+        assertNotNull(
+            dao.claimMemoryRuntimeOperation(
+                row.operationId, 100, "boot-before", 500, "lease-before", 1_000, 500, 600,
+            ),
+        )
+
+        assertTrue(dao.dueMemoryRuntimeOperations(1_000_000, "boot-before", 599, 8).isEmpty())
+        assertTrue(dao.dueMemoryRuntimeOperations(0, "boot-before", 599, 8).isEmpty())
+        assertEquals(
+            listOf(row.operationId),
+            dao.dueMemoryRuntimeOperations(0, "boot-before", 600, 8).map(MemoryRuntimeOutboxRow::operationId),
+        )
+        val reclaimed = checkNotNull(
+            dao.claimMemoryRuntimeOperation(
+                row.operationId, 0, "boot-before", 600, "lease-after", 50, 600, 650,
+            ),
+        )
+        assertEquals(2, reclaimed.attempts)
+        assertEquals("lease-after", reclaimed.leaseToken)
+        assertEquals("boot-before", reclaimed.leaseBootIdentity)
+        assertFalse(dao.revokeMemoryRuntimeOperation(row.operationId, "lease-before"))
+    }
+
+    @Test fun bootChangeMakesOldLeaseImmediatelyClaimableAfterClockReset() = runBlocking {
+        val dao = open().historyDao()
+        val row = row("memory-op-${"0".repeat(32)}")
+        assertTrue(dao.enqueueMemoryRuntimeOperation(row))
+        assertNotNull(
+            dao.claimMemoryRuntimeOperation(
+                row.operationId, 100, "boot-before", 500, "lease-before", 1_000, 500, 600,
+            ),
+        )
+
+        val due = dao.dueMemoryRuntimeOperations(0, "boot-after", 1, 8)
+        assertEquals(listOf(row.operationId), due.map(MemoryRuntimeOutboxRow::operationId))
+        val reclaimed = checkNotNull(
+            dao.claimMemoryRuntimeOperation(
+                row.operationId, 0, "boot-after", 1, "lease-after-boot", 60, 1, 61,
+            ),
+        )
+        assertEquals(2, reclaimed.attempts)
+        assertEquals("boot-after", reclaimed.leaseBootIdentity)
+        assertEquals(61L, reclaimed.leaseUntilElapsedMs)
+        assertFalse(dao.revokeMemoryRuntimeOperation(row.operationId, "lease-before"))
     }
 
     @Test fun workerDiscoversDueRowsWithLeaseAndGenerationFences() = runBlocking {
@@ -536,9 +599,14 @@ class MemoryRuntimeOutboxTest {
         assertTrue(dao.enqueueMemoryRuntimeOperation(expiredLease))
         assertTrue(dao.enqueueMemoryRuntimeOperation(future))
         assertTrue(dao.enqueueMemoryRuntimeOperation(revoked))
-        assertNotNull(dao.claimMemoryRuntimeOperation(expiredLease.operationId, 0, "expired-worker-lease", 5))
+        assertNotNull(dao.claimForTest(expiredLease.operationId, 0, "expired-worker-lease", 5))
 
-        val dueRows = dao.dueMemoryRuntimeOperations(nowMs = 10, limit = 2)
+        val dueRows = dao.dueMemoryRuntimeOperations(
+            nowMs = 10,
+            bootIdentity = MemoryRuntimeClock.TEST_BOOT_IDENTITY,
+            elapsedRealtimeMs = 10,
+            limit = 2,
+        )
         assertEquals(setOf(due.operationId, expiredLease.operationId), dueRows.map { it.operationId }.toSet())
         assertFalse(dueRows.any { it.operationId == future.operationId || it.operationId == revoked.operationId })
 
@@ -550,7 +618,13 @@ class MemoryRuntimeOutboxTest {
                 MemoryRuntimeCapability.issue(claimed, expiresAtMs = 100, opaqueToken = "synthetic-worker-grant")
             },
             core = MemoryRuntimeCorePort { claimed, capability ->
-                assertEquals("synthetic-worker-grant", capability.consumeForCore(claimed, 10))
+                assertEquals(
+                    "synthetic-worker-grant",
+                    capability.consumeForCore(
+                        claimed,
+                        MemoryRuntimeClockSample(10, MemoryRuntimeClock.TEST_BOOT_IDENTITY, 10),
+                    ),
+                )
                 coreCalls++
                 MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
             },
@@ -602,7 +676,7 @@ class MemoryRuntimeOutboxTest {
         val second = row("memory-op-${"2".repeat(32)}")
         assertTrue(dao.enqueueMemoryRuntimeOperation(first))
         assertTrue(dao.enqueueMemoryRuntimeOperation(second))
-        assertNotNull(dao.claimMemoryRuntimeOperation(second.operationId, 0, "active-lease", 1000))
+        assertNotNull(dao.claimForTest(second.operationId, 0, "active-lease", 1000))
         assertEquals(2, dao.revokeMemoryRuntimeOperations(first.ownerBinding, revokedBeforeGeneration = 9))
         assertEquals("REVOKED", dao.memoryRuntimeOperation(first.operationId)?.state)
         assertEquals("REVOKED", dao.memoryRuntimeOperation(second.operationId)?.state)

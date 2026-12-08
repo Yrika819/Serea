@@ -201,7 +201,11 @@ data class SyntheticMemoryItemDeletionRow(
 // Formal-runtime durable operation identity only. No Chat/Memory body or raw owner ID is persisted.
 @Entity(
     tableName = "memory_runtime_outbox",
-    indices = [Index(value = ["state", "nextAttemptAtMs"]), Index(value = ["ownerBinding", "sourceGeneration"])],
+    indices = [
+        Index(value = ["state", "nextAttemptAtMs"]),
+        Index(value = ["ownerBinding", "sourceGeneration"]),
+        Index(value = ["state", "leaseBootIdentity", "leaseUntilElapsedMs"]),
+    ],
 )
 data class MemoryRuntimeOutboxRow(
     @PrimaryKey val operationId: String,
@@ -219,6 +223,9 @@ data class MemoryRuntimeOutboxRow(
     val nextAttemptAtMs: Long = 0,
     val leaseToken: String? = null,
     val leaseUntilMs: Long? = null,
+    val leaseBootIdentity: String? = null,
+    val leaseStartedElapsedMs: Long? = null,
+    val leaseUntilElapsedMs: Long? = null,
 ) {
     internal fun isValid(): Boolean {
         val canonicalId = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -230,8 +237,12 @@ data class MemoryRuntimeOutboxRow(
             sourceGeneration > 0 && coreOwnerGeneration > 0 && contractVersion > 0 && attempts >= 0 &&
             nextAttemptAtMs >= 0 && (leaseUntilMs == null || leaseUntilMs >= 0) &&
             state in setOf("PENDING", "RETRY", "CLAIMED", "ACKNOWLEDGED", "REVOKED") &&
-            ((state == "CLAIMED" && leaseToken != null && leaseUntilMs != null) ||
-                (state != "CLAIMED" && leaseToken == null && leaseUntilMs == null))
+            ((state == "CLAIMED" && leaseToken?.matches(canonicalId) == true && leaseUntilMs != null &&
+                leaseBootIdentity?.matches(Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")) == true &&
+                leaseStartedElapsedMs != null && leaseStartedElapsedMs >= 0 &&
+                leaseUntilElapsedMs != null && leaseUntilElapsedMs > leaseStartedElapsedMs) ||
+                (state != "CLAIMED" && leaseToken == null && leaseUntilMs == null &&
+                    leaseBootIdentity == null && leaseStartedElapsedMs == null && leaseUntilElapsedMs == null))
     }
 
     override fun toString(): String = "MemoryRuntimeOutboxRow([REDACTED])"
@@ -455,7 +466,7 @@ interface HistoryDao {
     @Query("SELECT conversationId FROM memory_runtime_outbox UNION SELECT conversationId FROM memory_runtime_generations UNION SELECT id FROM conversations")
     suspend fun memoryRuntimeConversationIds(): List<String>
 
-    @Query("UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL WHERE conversationId = :conversationId AND sourceGeneration < :revokedBeforeGeneration AND state IN ('PENDING','RETRY','CLAIMED')")
+    @Query("UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL, leaseBootIdentity = NULL, leaseStartedElapsedMs = NULL, leaseUntilElapsedMs = NULL WHERE conversationId = :conversationId AND sourceGeneration < :revokedBeforeGeneration AND state IN ('PENDING','RETRY','CLAIMED')")
     suspend fun revokeMemoryRuntimeOperationsForConversation(conversationId: String, revokedBeforeGeneration: Long): Int
 
     @Query("SELECT * FROM memory_runtime_outbox WHERE operationId = :operationId")
@@ -472,11 +483,19 @@ interface HistoryDao {
         WHERE sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations
             WHERE conversationId = memory_runtime_outbox.conversationId), 0)
           AND ((state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
-               (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs))
-        ORDER BY CASE WHEN state = 'CLAIMED' THEN leaseUntilMs ELSE nextAttemptAtMs END, operationId
+               (state = 'CLAIMED' AND (leaseBootIdentity IS NULL OR leaseBootIdentity != :bootIdentity OR
+                   leaseUntilElapsedMs IS NULL OR leaseUntilElapsedMs <= :elapsedRealtimeMs)))
+        ORDER BY CASE WHEN state = 'CLAIMED' THEN 0 ELSE 1 END,
+                 CASE WHEN state = 'CLAIMED' THEN leaseUntilElapsedMs ELSE nextAttemptAtMs END,
+                 operationId
         LIMIT :limit
     """)
-    suspend fun dueMemoryRuntimeOperations(nowMs: Long, limit: Int): List<MemoryRuntimeOutboxRow>
+    suspend fun dueMemoryRuntimeOperations(
+        nowMs: Long,
+        bootIdentity: String,
+        elapsedRealtimeMs: Long,
+        limit: Int,
+    ): List<MemoryRuntimeOutboxRow>
 
     @Transaction
     suspend fun enqueueMemoryRuntimeOperation(row: MemoryRuntimeOutboxRow): Boolean {
@@ -488,32 +507,53 @@ interface HistoryDao {
 
     @Query("""
         UPDATE memory_runtime_outbox
-        SET state = 'CLAIMED', attempts = attempts + 1, leaseToken = :leaseToken, leaseUntilMs = :leaseUntilMs
+        SET state = 'CLAIMED', attempts = attempts + 1, leaseToken = :leaseToken,
+          leaseUntilMs = :leaseUntilMs, leaseBootIdentity = :bootIdentity,
+          leaseStartedElapsedMs = :leaseStartedElapsedMs, leaseUntilElapsedMs = :leaseUntilElapsedMs
         WHERE operationId = :operationId AND (
           (state IN ('PENDING','RETRY') AND nextAttemptAtMs <= :nowMs) OR
-          (state = 'CLAIMED' AND leaseUntilMs IS NOT NULL AND leaseUntilMs <= :nowMs)
+          (state = 'CLAIMED' AND (leaseBootIdentity IS NULL OR leaseBootIdentity != :bootIdentity OR
+            leaseUntilElapsedMs IS NULL OR leaseUntilElapsedMs <= :elapsedRealtimeMs))
         )
           AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
     """)
-    suspend fun claimMemoryRuntimeOperationRow(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): Int
+    suspend fun claimMemoryRuntimeOperationRow(
+        operationId: String,
+        nowMs: Long,
+        bootIdentity: String,
+        elapsedRealtimeMs: Long,
+        leaseToken: String,
+        leaseUntilMs: Long,
+        leaseStartedElapsedMs: Long,
+        leaseUntilElapsedMs: Long,
+    ): Int
 
     @Transaction
     suspend fun claimMemoryRuntimeOperation(
         operationId: String,
         nowMs: Long,
+        bootIdentity: String,
+        elapsedRealtimeMs: Long,
         leaseToken: String,
         leaseUntilMs: Long,
+        leaseStartedElapsedMs: Long,
+        leaseUntilElapsedMs: Long,
     ): MemoryRuntimeOutboxRow? {
         if (!Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(operationId) ||
             !Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").matches(leaseToken) ||
-            nowMs < 0 || leaseUntilMs <= nowMs) return null
+            !Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}").matches(bootIdentity) ||
+            nowMs < 0 || elapsedRealtimeMs < 0 || leaseUntilMs <= nowMs ||
+            leaseStartedElapsedMs != elapsedRealtimeMs || leaseUntilElapsedMs <= leaseStartedElapsedMs) return null
         val pending = memoryRuntimeOperation(operationId) ?: return null
         val revokedBefore = memoryRuntimeGeneration(pending.conversationId)?.revokedBeforeGeneration ?: 0L
         if (pending.sourceGeneration < revokedBefore) {
             revokeMemoryRuntimeOperationsForConversation(pending.conversationId, revokedBefore)
             return null
         }
-        if (claimMemoryRuntimeOperationRow(operationId, nowMs, leaseToken, leaseUntilMs) != 1) return null
+        if (claimMemoryRuntimeOperationRow(
+                operationId, nowMs, bootIdentity, elapsedRealtimeMs,
+                leaseToken, leaseUntilMs, leaseStartedElapsedMs, leaseUntilElapsedMs,
+            ) != 1) return null
         return memoryRuntimeOperation(operationId)
     }
 
@@ -532,7 +572,8 @@ interface HistoryDao {
 
     @Query("""
         UPDATE memory_runtime_outbox SET state = 'RETRY', nextAttemptAtMs = :nextAttemptAtMs,
-          leaseToken = NULL, leaseUntilMs = NULL
+          leaseToken = NULL, leaseUntilMs = NULL, leaseBootIdentity = NULL,
+          leaseStartedElapsedMs = NULL, leaseUntilElapsedMs = NULL
         WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
           AND sourceGeneration >= COALESCE((SELECT revokedBeforeGeneration FROM memory_runtime_generations WHERE conversationId = memory_runtime_outbox.conversationId), 0)
     """)
@@ -550,7 +591,8 @@ interface HistoryDao {
         retryMemoryRuntimeOperationRow(operationId, leaseToken, nextAttemptAtMs) == 1
 
     @Query("""
-        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL,
+          leaseBootIdentity = NULL, leaseStartedElapsedMs = NULL, leaseUntilElapsedMs = NULL
         WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
     """)
     suspend fun revokeMemoryRuntimeOperationRow(operationId: String, leaseToken: String): Int
@@ -559,7 +601,8 @@ interface HistoryDao {
         revokeMemoryRuntimeOperationRow(operationId, leaseToken) == 1
 
     @Query("""
-        UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL
+        UPDATE memory_runtime_outbox SET state = 'ACKNOWLEDGED', leaseToken = NULL, leaseUntilMs = NULL,
+          leaseBootIdentity = NULL, leaseStartedElapsedMs = NULL, leaseUntilElapsedMs = NULL
         WHERE operationId = :operationId AND state = 'CLAIMED' AND leaseToken = :leaseToken
           AND identityDigest = :identityDigest AND lineageDigest = :lineageDigest
           AND sourceGeneration = :sourceGeneration AND coreOwnerGeneration = :coreOwnerGeneration
@@ -577,7 +620,8 @@ interface HistoryDao {
     ): Int
 
     @Query("""
-        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL
+        UPDATE memory_runtime_outbox SET state = 'REVOKED', leaseToken = NULL, leaseUntilMs = NULL,
+          leaseBootIdentity = NULL, leaseStartedElapsedMs = NULL, leaseUntilElapsedMs = NULL
         WHERE ownerBinding = :ownerBinding AND sourceGeneration < :revokedBeforeGeneration
           AND state IN ('PENDING','RETRY','CLAIMED')
     """)
@@ -941,7 +985,7 @@ interface HistoryDao {
     }
 }
 
-@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, MemoryRuntimeDeletionRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 14, exportSchema = true)
+@Database(entities = [ConversationRow::class, MessageRow::class, CompletedTurnOutboxRow::class, MemoryRuntimeOutboxRow::class, MemoryRuntimeGenerationRow::class, MemoryRuntimeDeletionRow::class, SyntheticMemoryGenerationRow::class, SyntheticMemoryDeletionRow::class, MemoryContextDispatchAuthorizationRow::class, SyntheticMemoryItemDeletionRow::class, UsageWindowRow::class, UsageReservationRow::class, UsageSettingsRow::class, ModelUsageLedgerRow::class], version = 15, exportSchema = true)
 abstract class SereaHistoryDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun usageDao(): UsageDao
@@ -950,7 +994,7 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
         @Volatile private var instance: SereaHistoryDatabase? = null
         fun open(context: Context): SereaHistoryDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, SereaHistoryDatabase::class.java, "serea-history.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15)
                 .build().also { instance = it }
         }
 
@@ -1057,6 +1101,17 @@ abstract class SereaHistoryDatabase : RoomDatabase() {
                 db.execSQL("CREATE TABLE IF NOT EXISTS memory_runtime_deletions (operationId TEXT NOT NULL, conversationId TEXT NOT NULL, sourceGeneration INTEGER NOT NULL, tombstoneGeneration INTEGER NOT NULL, requestedAtMs INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', nativeOwnerGeneration INTEGER DEFAULT NULL, completedAtMs INTEGER DEFAULT NULL, PRIMARY KEY(operationId))")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_memory_runtime_deletions_conversationId_tombstoneGeneration ON memory_runtime_deletions(conversationId, tombstoneGeneration)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_deletions_state_requestedAtMs ON memory_runtime_deletions(state, requestedAtMs)")
+            }
+        }
+        internal val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN leaseBootIdentity TEXT")
+                db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN leaseStartedElapsedMs INTEGER")
+                db.execSQL("ALTER TABLE memory_runtime_outbox ADD COLUMN leaseUntilElapsedMs INTEGER")
+                // A pre-upgrade wall-clock lease cannot be trusted across clock changes. Reclaim it
+                // through the native idempotent receipt path, with a fresh Room lease on next wake.
+                db.execSQL("UPDATE memory_runtime_outbox SET state = 'RETRY', nextAttemptAtMs = 0, leaseToken = NULL, leaseUntilMs = NULL WHERE state = 'CLAIMED'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_runtime_outbox_state_leaseBootIdentity_leaseUntilElapsedMs ON memory_runtime_outbox(state, leaseBootIdentity, leaseUntilElapsedMs)")
             }
         }
         internal val MIGRATION_4_5 = object : Migration(4, 5) {

@@ -29,7 +29,7 @@ class MemoryRuntimeOutboxProcessorTest {
             },
             core = MemoryRuntimeCorePort { claimed, capability ->
                 calls++
-                assertTrue(capability.isBoundTo(claimed, nowMs = 100))
+                assertTrue(capability.isBoundTo(claimed, MemoryRuntimeClockSample(100, MemoryRuntimeClock.TEST_BOOT_IDENTITY, 100)))
                 MemoryRuntimeCoreResult.Applied(MemoryRuntimeReceipt.forRow(claimed))
             },
             clock = MemoryRuntimeClock { 100 },
@@ -62,6 +62,33 @@ class MemoryRuntimeOutboxProcessorTest {
         assertEquals("REVOKED", store.current?.state)
     }
 
+    @Test fun bootChangeDuringOwnerAuthenticationNeverDispatchesCore() = runBlocking {
+        val store = FakeStore(row)
+        val samples = mutableListOf(
+            MemoryRuntimeClockSample(100, "boot-before", 100),
+            MemoryRuntimeClockSample(101, "boot-after", 1),
+        )
+        val clock = object : MemoryRuntimeClock {
+            override fun nowMs() = samples.first().wallTimeMs
+            override fun sample() = samples.removeAt(0)
+        }
+        var coreCalls = 0
+        val processor = MemoryRuntimeOutboxProcessor(
+            store,
+            MemoryRuntimeOwnerAuthenticator { MemoryRuntimeCapability.issue(it, 10_000, "boot-bound-grant") },
+            MemoryRuntimeCorePort { _, _ -> coreCalls++; MemoryRuntimeCoreResult.Denied },
+            clock,
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
+            processor.process("op-123", 100, "boot-lease", 500),
+        )
+        assertEquals(0, coreCalls)
+        assertEquals("CLAIMED", store.current?.state)
+        assertEquals("boot-before", store.current?.leaseBootIdentity)
+    }
+
     @Test fun roomDeletionAfterClaimBeforeCoreDispatchNeverInvokesCore() = runBlocking {
         val store = FakeStore(row)
         var coreCalls = 0
@@ -72,6 +99,9 @@ class MemoryRuntimeOutboxProcessorTest {
                     state = "REVOKED",
                     leaseToken = null,
                     leaseUntilMs = null,
+                    leaseBootIdentity = null,
+                    leaseStartedElapsedMs = null,
+                    leaseUntilElapsedMs = null,
                 )
                 MemoryRuntimeCapability.issue(claimed, 10_000, "synthetic-grant")
             },
@@ -97,19 +127,19 @@ class MemoryRuntimeOutboxProcessorTest {
         val processor = MemoryRuntimeOutboxProcessor(
             store,
             MemoryRuntimeOwnerAuthenticator {
-                now = 600
-                MemoryRuntimeCapability.issue(it, expiresAtMs = 500, opaqueToken = "expired-grant")
+                now = 200
+                MemoryRuntimeCapability.issue(it, expiresAtMs = 150, opaqueToken = "expired-grant")
             },
             MemoryRuntimeCorePort { _, _ -> coreCalls++; MemoryRuntimeCoreResult.Denied },
             MemoryRuntimeClock { now },
         )
 
         assertEquals(
-            MemoryRuntimeProcessingOutcome.REVOKED,
+            MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
             processor.process("op-123", 100, "lease-expired", 500),
         )
         assertEquals(0, coreCalls)
-        assertEquals("REVOKED", store.current?.state)
+        assertEquals("CLAIMED", store.current?.state)
     }
 
     @Test fun badReceiptLeavesTheClaimForOutcomeRecovery() = runBlocking {
@@ -145,6 +175,38 @@ class MemoryRuntimeOutboxProcessorTest {
         assertEquals(
             MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
             processor.process("op-123", 100, "lease-3", 500),
+        )
+        assertEquals("CLAIMED", store.current?.state)
+    }
+
+    @Test fun leaseExpiryBeforeNativeCoreLeavesClaimForMonotonicRecovery() = runBlocking {
+        val store = FakeStore(row)
+        val processor = MemoryRuntimeOutboxProcessor(
+            store,
+            MemoryRuntimeOwnerAuthenticator { MemoryRuntimeCapability.issue(it, 10_000, "synthetic-grant") },
+            MemoryRuntimeCorePort { _, _ -> MemoryRuntimeCoreResult.LeaseExpired },
+            MemoryRuntimeClock { 100 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
+            processor.process("op-123", 100, "lease-expired-at-core", 500),
+        )
+        assertEquals("CLAIMED", store.current?.state)
+    }
+
+    @Test fun elapsedRetryDeadlineDoesNotRevokePendingOperation() = runBlocking {
+        val store = FakeStore(row)
+        val processor = MemoryRuntimeOutboxProcessor(
+            store,
+            MemoryRuntimeOwnerAuthenticator { MemoryRuntimeCapability.issue(it, 10_000, "synthetic-grant") },
+            MemoryRuntimeCorePort { _, _ -> MemoryRuntimeCoreResult.RetryAt(99) },
+            MemoryRuntimeClock { 100 },
+        )
+
+        assertEquals(
+            MemoryRuntimeProcessingOutcome.OUTCOME_UNKNOWN,
+            processor.process("op-123", 100, "past-retry-deadline", 500),
         )
         assertEquals("CLAIMED", store.current?.state)
     }
@@ -206,25 +268,47 @@ class MemoryRuntimeOutboxProcessorTest {
         var current: MemoryRuntimeOutboxRow? = initial
 
         override suspend fun get(operationId: String) = current?.takeIf { it.operationId == operationId }
-        override suspend fun claim(operationId: String, nowMs: Long, leaseToken: String, leaseUntilMs: Long): MemoryRuntimeOutboxRow? {
+        override suspend fun pending(sample: MemoryRuntimeClockSample, limit: Int) = emptyList<MemoryRuntimeOutboxRow>()
+        override suspend fun claim(
+            operationId: String,
+            sample: MemoryRuntimeClockSample,
+            leaseToken: String,
+            leaseUntilMs: Long,
+            leaseStartedElapsedMs: Long,
+            leaseUntilElapsedMs: Long,
+        ): MemoryRuntimeOutboxRow? {
             val existing = current?.takeIf { it.operationId == operationId } ?: return null
-            if (!claimAvailable || existing.state !in setOf("PENDING", "RETRY") || existing.nextAttemptAtMs > nowMs) return null
-            return existing.copy(state = "CLAIMED", attempts = existing.attempts + 1, leaseToken = leaseToken, leaseUntilMs = leaseUntilMs)
-                .also { current = it }
+            if (!claimAvailable || existing.state !in setOf("PENDING", "RETRY") || existing.nextAttemptAtMs > sample.wallTimeMs) return null
+            return existing.copy(
+                state = "CLAIMED", attempts = existing.attempts + 1, leaseToken = leaseToken,
+                leaseUntilMs = leaseUntilMs, leaseBootIdentity = sample.bootIdentity,
+                leaseStartedElapsedMs = leaseStartedElapsedMs,
+                leaseUntilElapsedMs = leaseUntilElapsedMs,
+            ).also { current = it }
         }
         override suspend fun acknowledge(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean {
             if (!acceptLeaseMutation || current?.leaseToken != leaseToken) return false
-            current = row.copy(state = "ACKNOWLEDGED", leaseToken = null, leaseUntilMs = null)
+            current = row.copy(
+                state = "ACKNOWLEDGED", leaseToken = null, leaseUntilMs = null,
+                leaseBootIdentity = null, leaseStartedElapsedMs = null, leaseUntilElapsedMs = null,
+            )
             return true
         }
         override suspend fun retry(row: MemoryRuntimeOutboxRow, leaseToken: String, nextAttemptAtMs: Long): Boolean {
             if (!acceptLeaseMutation || current?.leaseToken != leaseToken) return false
-            current = row.copy(state = "RETRY", nextAttemptAtMs = nextAttemptAtMs, leaseToken = null, leaseUntilMs = null)
+            current = row.copy(
+                state = "RETRY", nextAttemptAtMs = nextAttemptAtMs, leaseToken = null,
+                leaseUntilMs = null, leaseBootIdentity = null,
+                leaseStartedElapsedMs = null, leaseUntilElapsedMs = null,
+            )
             return true
         }
         override suspend fun revoke(row: MemoryRuntimeOutboxRow, leaseToken: String): Boolean {
             if (!acceptLeaseMutation || current?.leaseToken != leaseToken) return false
-            current = row.copy(state = "REVOKED", leaseToken = null, leaseUntilMs = null)
+            current = row.copy(
+                state = "REVOKED", leaseToken = null, leaseUntilMs = null,
+                leaseBootIdentity = null, leaseStartedElapsedMs = null, leaseUntilElapsedMs = null,
+            )
             return true
         }
     }

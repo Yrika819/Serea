@@ -19,8 +19,9 @@ internal class SyntheticFormalMemoryContextProvider(
     override suspend fun contextFor(conversationId: String, query: String): List<ContextMessage> {
         Log.i(TAG, "SYNTHETIC_FORMAL_MEMORY_CONTEXT:START:phase=contextFor")
         var candidateCount = 0
-        var acceptedCount = 0
+        var acceptedCandidateCount = 0
         var generationMatches = false
+        var selectedSourceMatchesTarget = false
         var firstRejection: String? = null
         fun reject(reason: String) {
             if (firstRejection == null) firstRejection = reason
@@ -67,14 +68,15 @@ internal class SyntheticFormalMemoryContextProvider(
                         now,
                         onRejected = ::reject,
                     )
-                    if (context != null) {
-                        eligible += context
-                        break
-                    }
+                    if (context != null) eligible += context
                 }
-                eligible
+                acceptedCandidateCount = eligible.size
+                // Prefer this conversation's own source when a broad query also matches older memories; retain cross-chat fallback.
+                val preferred = eligible.firstOrNull { it.sourceConversationId == conversationId }
+                    ?: eligible.firstOrNull()
+                preferred?.let(::listOf) ?: emptyList()
             }
-            acceptedCount = contexts.size
+            selectedSourceMatchesTarget = contexts.any { it.sourceConversationId == conversationId }
             if (contexts.isEmpty() && firstRejection == null) {
                 reject(if (candidateCount == 0) "no-memory-candidates" else "no-eligible-candidate")
             }
@@ -87,11 +89,11 @@ internal class SyntheticFormalMemoryContextProvider(
         } finally {
             Log.i(
                 TAG,
-                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:OUTCOME:candidateCount=$candidateCount:acceptedCount=$acceptedCount:generationMatches=$generationMatches:firstRejection=${firstRejection ?: "NONE"}",
+                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:OUTCOME:candidateCount=$candidateCount:acceptedCandidateCount=$acceptedCandidateCount:generationMatches=$generationMatches:selectedSourceMatchesTarget=$selectedSourceMatchesTarget:firstRejection=${firstRejection ?: "NONE"}",
             )
             Log.i(
                 TAG,
-                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:TERMINAL:result=${if (acceptedCount > 0) "ACCEPTED" else "EMPTY"}",
+                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:TERMINAL:result=${if (acceptedCandidateCount > 0) "ACCEPTED" else "EMPTY"}",
             )
         }
     }

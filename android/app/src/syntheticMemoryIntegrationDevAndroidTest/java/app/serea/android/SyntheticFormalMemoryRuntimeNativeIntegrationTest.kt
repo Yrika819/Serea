@@ -236,8 +236,10 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             val independentMemory = memoryContextPort.contextFor(independentConversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
             assertEquals(1, conversationMemory.size)
             assertTrue(conversationMemory.single().isVerifiedMemoryFor(conversationId, nowMs))
+            assertEquals(conversationId, conversationMemory.single().sourceConversationId)
             assertEquals(1, independentMemory.size)
             assertTrue(independentMemory.single().isVerifiedMemoryFor(independentConversationId, nowMs))
+            assertEquals(independentConversationId, independentMemory.single().sourceConversationId)
 
             val listed = managementRepository.list() as MemoryManagementReadResult.Ready
             assertEquals(3, listed.snapshot.records.size)

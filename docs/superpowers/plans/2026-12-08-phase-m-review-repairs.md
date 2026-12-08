@@ -85,16 +85,17 @@
 - [x] Implement custom formatter without changing equality, serialization, relation resolution or stored IDs.
 - [x] Run focused extraction tests, full core tests and `cargo fmt --all -- --check`.
 
-### Task 6: Diagnose formal process-death authorization verification and run final gates
+### Task 6: Diagnose formal process-death context selection and run final gates
 
 **Files:**
-- Modify only if needed after evidence: `android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryRuntimeJobService.kt` and its exact process-death test/harness.
-- Evidence: `.debug-logs/` plans and ledgers, GitHub run artifacts.
+- `android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryContextProvider.kt`
+- `android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryProcessDeathHarness.kt`
+- Evidence: local debug plan/ledger and immutable GitHub run artifacts.
 
-**Interface:** Add bounded, content-free invariant identifiers at the failing formal-outbox auth-verification boundary. Keep individual checks fail-closed; never log owner/source/content identifiers. The final PR head must have passing target-SHA formal API, joined-chat, formal process-death, APK identity/signature/manifest attestation and provenance verification.
+**Interface:** Keep context checks fail-closed; prefer an eligible same-source context for the current conversation while preserving cross-conversation fallback. The recovery harness must verify the exact recovered operation, and logs must remain bounded and content/ID-free. The final PR head must have passing target-SHA formal API, joined-chat, formal process-death, APK identity/signature/manifest attestation and provenance verification.
 
-- [x] Create and validate bounded diagnostic coverage plans for auth verification and joined-chat; preserve the original failed run artifacts.
-- [x] Use synthetic API35/4KB GitHub run `48017939712`; joined-chat passed, while formal outbox claim recovery reached ACKNOWLEDGED and stored one record but failed the source-verified-context postcondition. The exact context-provider rejection reason remains to be captured.
-- [ ] Add bounded context-provider rejection diagnostics and capture the exact claim-recovery predicate on the next run; then write a focused regression before changing the owning behavior.
-- [x] Run targeted local Python tests, synthetic isolated Kotlin main/androidTest compilation, and `lintIsolated` with confirmed Serea output paths; local AVD execution remains excluded. The broader workflow-test batch is environment-limited by missing PyYAML and Bash 3 incompatibilities. Synthetic run `48017939712` executed tests, but formal API verification rejected the unlisted additional-test identity; it is now added to the manifest and all exact-count consumers are updated before final CI.
-- [ ] Update the original code-review report only with exact new HEAD/check evidence; keep the review scope/fingerprint frozen and preserve the original failure results.
+- [x] Create and validate bounded diagnostic coverage plans for auth/claim verification and joined-chat; preserve original failed artifacts.
+- [x] Use synthetic API35/4KB runs `48017939712` and `48032946188`. Run `48032946188` proved the recovery/ACK/count path passes; Memory search returns two candidates and accepts one, but first-result selection returns another source conversation, causing the harness identity assertion to fail.
+- [x] Add bounded context search/generation/rejection/selection diagnostics and phase-qualified recovery invariants; strengthen the harness to check both current source conversation and exact recovered operation ID. Prefer same-source eligible contexts while retaining cross-source fallback.
+- [x] Run targeted local Python instrumentation/aggregate tests, isolated Kotlin main/androidTest compilation, and `lintIsolated` with confirmed Serea output paths; local AVD execution remains excluded. The broader workflow-test batch is environment-limited by missing PyYAML and Bash 3 incompatibilities. Run `48017939712` also exposed a missing 136th identity in the 135/31 manifests; the exact additional identity and all expected-count consumers are now updated.
+- [ ] Verify the selection fix and all required same-HEAD gates on the next synthetic GitHub run; update the original code-review report only with exact new HEAD/check evidence and preserve prior failures.

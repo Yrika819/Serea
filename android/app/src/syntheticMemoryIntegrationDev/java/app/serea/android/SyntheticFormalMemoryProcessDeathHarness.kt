@@ -280,11 +280,15 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         Log.i(TAG, "OUTBOX_RECOVERY_STATE:purpose=$purpose:memoryCountDelta=$memoryCountDelta")
         requireOutboxInvariant(purpose, "single-memory-record-added", memoryCountDelta == 1)
         val contextPort = requireOutboxValue(purpose, "context-port-present", runtime.session.memoryContextPort)
-        val contextVerified = contextPort
-            .contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
-            .any { it.sourceConversationId == conversationId }
+        val recoveredContexts = contextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT)
+        val contextSourceVerified = recoveredContexts.any { it.sourceConversationId == conversationId }
+        val contextOperationVerified = recoveredContexts.any { it.memoryProvenance?.operationId == operationId }
+        val contextVerified = contextSourceVerified && contextOperationVerified
+        Log.i(
+            TAG,
+            "OUTBOX_RECOVERY_STATE:purpose=$purpose:contextSourceVerified=$contextSourceVerified:contextOperationVerified=$contextOperationVerified",
+        )
         requireOutboxInvariant(purpose, "owner-source-context", contextVerified)
-        Log.i(TAG, "OUTBOX_RECOVERY_STATE:purpose=$purpose:contextSourceVerified=$contextVerified")
         Log.i(TAG, "VERIFIED:$boundary:RECLAIMED_SAME_OPERATION_ON_FRESH_PID")
     }
 

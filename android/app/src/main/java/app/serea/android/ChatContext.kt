@@ -18,6 +18,12 @@ data class ContextMessage(
     val memoryProvenance: MemoryContextProvenance? = null,
 )
 
+/** Receipt namespace kept explicit so development fixtures never impersonate formal Memory. */
+internal enum class MemoryContextContractFamily {
+    P7_DEVELOPMENT_FIXTURE,
+    MEMORY_RUNTIME_V1,
+}
+
 /** Content-free binding from a retrieved memory record back to its durable source receipt. */
 class MemoryContextProvenance internal constructor(
     val ownerId: String,
@@ -33,6 +39,7 @@ class MemoryContextProvenance internal constructor(
     val sourceOrigin: DataOrigin,
     val expiresAtMillis: Long,
     val contentSha256: String,
+    internal val contractFamily: MemoryContextContractFamily = MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE,
 ) {
     fun verifies(
         context: ContextMessage,
@@ -42,8 +49,15 @@ class MemoryContextProvenance internal constructor(
         fun validId(value: String): Boolean = value.length in 1..128 &&
             value.all { it.isLetterOrDigit() || it in "._:-" }
         val validDigests = Regex("[0-9a-f]{64}")
-        return ownerId.matches(Regex("own_[0-9a-f]{32}")) &&
-            operationId.matches(Regex("core-p7-dev-[0-9a-f]{64}")) &&
+        val validContractIds = when (contractFamily) {
+            MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE ->
+                operationId.matches(Regex("core-p7-dev-[0-9a-f]{64}")) &&
+                    context.memoryId?.matches(Regex("mem-[0-9a-f]{64}")) == true
+            MemoryContextContractFamily.MEMORY_RUNTIME_V1 ->
+                validId(operationId) && !operationId.startsWith("core-p7-dev-") &&
+                    validId(context.memoryId.orEmpty()) && !context.memoryId.orEmpty().startsWith("mem-")
+        }
+        return validContractIds && ownerId.matches(Regex("own_[0-9a-f]{32}")) &&
             identityDigest.matches(validDigests) && lineageDigest.matches(validDigests) &&
             sourceConversationId == context.conversationId &&
             sourceConversationId == context.sourceConversationId &&
@@ -51,7 +65,7 @@ class MemoryContextProvenance internal constructor(
             validId(sourceConversationId) && sourceMessageIds.isNotEmpty() && sourceMessageIds.size <= 64 &&
             sourceMessageIds.distinct().size == sourceMessageIds.size && sourceMessageIds.all(::validId) &&
             context.sourceMessageId in sourceMessageIds &&
-            context.memoryId?.matches(Regex("mem-[0-9a-f]{64}")) == true &&
+            context.memoryId != null &&
             context.origin == DataOrigin.MEMORY && context.role == MessageRole.SYSTEM &&
             context.status == "COMPLETED" && context.text.isNotBlank() &&
             context.classification == sourceClassification &&

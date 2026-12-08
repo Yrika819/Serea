@@ -5,6 +5,7 @@ import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
+import java.util.UUID
 
 /** Durable, synthetic-only JobScheduler trigger for the Room outbox. */
 internal class SyntheticMemoryOutboxScheduler(
@@ -47,6 +48,8 @@ internal class SyntheticMemoryOutboxScheduler(
         val extras = PersistableBundle().apply {
             putString(EXTRA_DATABASE_NAME, databaseName)
             putString(EXTRA_KEY_ALIAS, keyAlias)
+            // Distinguish a replaced JobInfo from a late onStopJob callback for the previous schedule.
+            putString(EXTRA_SCHEDULE_TOKEN, UUID.randomUUID().toString())
         }
         val builder = JobInfo.Builder(jobId, ComponentName(appContext, SyntheticMemoryOutboxJobService::class.java))
             .setExtras(extras)
@@ -68,6 +71,7 @@ internal class SyntheticMemoryOutboxScheduler(
         internal const val STARTUP_JOB_ID = 0x534103
         internal const val EXTRA_DATABASE_NAME = "syntheticMemoryDatabaseName"
         internal const val EXTRA_KEY_ALIAS = "syntheticMemoryKeyAlias"
+        internal const val EXTRA_SCHEDULE_TOKEN = "syntheticMemoryScheduleToken"
         internal const val PERIODIC_INTERVAL_MS = 15 * 60 * 1000L
         private const val ONE_SHOT_DEADLINE_MS = 30_000L
         private const val RETRY_BACKOFF_MS = 10_000L

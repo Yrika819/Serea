@@ -169,9 +169,11 @@ class EmbeddedCoreCloudChatIntegrationTest {
 
     @Test fun coreReadinessPrecedesGatedUsageCredentialAndLoopbackDispatch() = runBlocking {
         val now = System.currentTimeMillis()
+        // Keep the reviewed catalog snapshot in its validity window independently of the live egress clock.
+        val catalogNow = Instant.parse("2026-12-02T00:00:00Z").toEpochMilli()
         val usageDao = RecordingUsageDao(events)
         val core = EmbeddedCoreAdapter({ "synthetic-cloud-core" }, RecordingCore(events))
-        val port = EmbeddedCoreCloudChatComposition.create(core, cloudPort(usageDao, now))
+        val port = EmbeddedCoreCloudChatComposition.create(core, cloudPort(usageDao, catalogNow))
 
         try {
             val result = port.send(request(now))

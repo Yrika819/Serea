@@ -204,6 +204,15 @@ jobs:
           - case_name: native-memory-process-death
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
             mode: native-memory-process-death
+          - case_name: memory-management-api
+            test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
+            mode: instrumentation
+          - case_name: formal-memory-runtime-outbox
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: instrumentation
+          - case_name: formal-memory-process-death
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: formal-memory-process-death
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -1201,8 +1210,8 @@ jobs:
             echo "api26_and_api35_emulator_job=$EMULATOR_RESULT"
             echo "android_dependency_audit=$AUDIT_RESULT"
             echo "instrumentation_gate_output=$INSTRUMENTATION_RESULT"
-            echo 'api26_expected_junit_cases=114 (Original Required Set 103 plus Additional Tests 11; both identity manifests verified against source and JUnit XML)'
-            echo 'api35_expected_junit_cases=114 (Original Required Set 103 plus Additional Tests 11; both identity manifests verified against source and JUnit XML)'
+            echo 'api26_expected_junit_cases=136 (Original Required Set 104 plus Additional Tests 32; both identity manifests verified against source and JUnit XML)'
+            echo 'api35_expected_junit_cases=136 (Original Required Set 104 plus Additional Tests 32; both identity manifests verified against source and JUnit XML)'
             echo 'physical_pixel7a_reacceptance=NOT_RUN (Mac Local MCP v3 handoff required)'
             echo 'apk_source_sha256_and_certificate=search for provenance.txt in build/ and api-tests-and-process-death/'
             echo 'device_steps_and_pass_fail=search for pixel7a-reacceptance.md in api-tests-and-process-death/'
@@ -1366,7 +1375,7 @@ jobs:
             echo 'FAIL: changed documentation validation did not pass.'
             exit 1
           fi
-          echo 'PASS: API 26 and API 35 each passed Original Required Set 103/103 and Additional Tests 11/11 with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
+          echo 'PASS: API 26 and API 35 each passed Original Required Set 104/104 and Additional Tests 32/32 with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
       - name: Verify final PR merge-result freshness
         if: ${{ always() && github.event_name == 'pull_request' }}
         env:

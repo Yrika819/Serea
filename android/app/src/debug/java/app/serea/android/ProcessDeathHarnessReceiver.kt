@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import app.serea.android.KeystoreAesGcm
 import app.serea.android.tasks.EncryptedTaskRepository
@@ -14,6 +16,7 @@ import app.serea.android.tasks.TasksDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.lang.reflect.InvocationTargetException
 
 /** Debug-only ADB harness endpoint. It is absent from release builds. */
 class ProcessDeathHarnessReceiver : BroadcastReceiver() {
@@ -31,6 +34,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 check(intent.action == ACTION) { "Unsupported harness action" }
                 validateTargetPackage(context, phase)
                 validateDisposableDevice()
+                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) validateFormalMemoryProcessDeathDevice()
                 if (phase == "local-model-consent-seed") {
                     operation = "seed ephemeral fake local-model consent"
                     seedLocalModelConsent(context)
@@ -82,6 +86,15 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 if (phase in DESTRUCTIVE_PHASES && !updateCompatibilityPhase) {
                     verifyProcessDeathAuthorization(context, token)
                 }
+                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) {
+                    operation = phase
+                    val harness = Class.forName("app.serea.android.SyntheticFormalMemoryProcessDeathHarness")
+                    harness.getMethod("run", Context::class.java, String::class.java, String::class.java, String::class.java)
+                        .invoke(null, context, phase, token, requestId)
+                    if (phase == "formal-rust-delete-verify") consumeProcessDeathAuthorization(context, token)
+                    Log.i(TAG, "PASS:$token:$phase:$requestId")
+                    return@Thread
+                }
                 val database = SereaHistoryDatabase.open(context)
                 val repository = ConversationRepository(database.historyDao(), KeystoreAesGcm("serea-history-v1"))
                 runBlocking(Dispatchers.IO) {
@@ -120,7 +133,8 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 Log.i(TAG, "PASS:$token:$phase:$requestId")
             } catch (error: Throwable) {
                 // Keep logs useful without printing fixture values or exception messages.
-                Log.e(TAG, "FAIL:$token:$phase:$requestId:${error.javaClass.simpleName}:$operation")
+                val reportedError = (error as? InvocationTargetException)?.targetException ?: error
+                Log.e(TAG, "FAIL:$token:$phase:$requestId:${reportedError.javaClass.simpleName}:$operation")
             } finally {
                 pending.finish()
             }
@@ -142,6 +156,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
             "campaign-seed-and-claim" -> PERSONAL_BETA_PACKAGE
             "seed-sentinel", "verify-sentinel" -> DEBUG_DEMO_PACKAGE
             "native-memory-seed", "native-memory-verify" -> ISOLATED_PACKAGE
+            in FORMAL_MEMORY_PROCESS_DEATH_PHASES -> ISOLATED_PACKAGE
             "campaign-seed", "process-death-seed", "campaign-consume", "prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify" -> ISOLATED_PACKAGE
             else -> error("Unknown harness phase")
         }
@@ -159,6 +174,15 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         check(hardware in setOf("ranchu", "goldfish") &&
             (fingerprint.contains("generic") || fingerprint.contains("sdk_gphone"))) {
             "Refusing harness operations on a physical or unrecognized Android device"
+        }
+    }
+
+    private fun validateFormalMemoryProcessDeathDevice() {
+        check(Build.VERSION.SDK_INT == 35) {
+            "Formal Memory process-death phases require the disposable API 35 emulator"
+        }
+        check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) {
+            "Formal Memory process-death phases require a 4 KB page-size emulator"
         }
     }
 
@@ -555,7 +579,17 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         private const val PROCESS_DEATH_AUTHORIZATION = "serea-process-death-authorization"
         private const val DEBUG_SENTINEL_AUTHORIZATION = "serea-debug-sentinel-authorization"
         private const val LOCAL_MODEL_CONSENT_MARKER = "g10-a-test-consent-id"
-        private val DESTRUCTIVE_PHASES = setOf("prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify", "local-model-consent-seed", "local-model-consent-verify", "native-memory-seed", "native-memory-verify")
+        private val FORMAL_MEMORY_PROCESS_DEATH_PHASES = setOf(
+            "formal-outbox-seed", "formal-outbox-verify",
+            "formal-outbox-claim-seed", "formal-outbox-claim-verify",
+            "formal-outbox-auth-seed", "formal-outbox-auth-verify",
+            "formal-room-delete-seed", "formal-room-delete-verify",
+            "formal-rust-delete-seed", "formal-rust-delete-verify",
+        )
+        private val DESTRUCTIVE_PHASES = setOf(
+            "prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify",
+            "local-model-consent-seed", "local-model-consent-verify", "native-memory-seed", "native-memory-verify",
+        ) + FORMAL_MEMORY_PROCESS_DEATH_PHASES
         private const val TASK_COMPLETED_ID = "00000000-0000-0000-0000-000000000026"
         private const val TASK_TODO_ID = "00000000-0000-0000-0000-000000000035"
         private const val TASK_DELETED_ID = "00000000-0000-0000-0000-000000000099"

@@ -4,7 +4,9 @@ set -euo pipefail
 method="${SEREA_CLOUD_CORE_METHOD:?SEREA_CLOUD_CORE_METHOD must name one exact allowlisted test method}"
 case "$method" in
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
-  'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply') ;;
+  'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
+  'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\
+  'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement') ;;
   *) echo 'Refusing a method outside the exact CI allowlist.' >&2; exit 2 ;;
 esac
 mode="${SEREA_CLOUD_PROBE_MODE:-instrumentation}"
@@ -12,6 +14,8 @@ case "$mode" in
   instrumentation) ;;
   native-memory-process-death)
     [[ "$method" == 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply' ]] || exit 2 ;;
+  formal-memory-process-death)
+    [[ "$method" == 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement' ]] || exit 2 ;;
   *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
 esac
 target_package='app.serea.android.isolated'
@@ -35,9 +39,11 @@ adb -s "$serial" wait-for-device
 [[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
 [[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
 
-adb root
-adb -s "$serial" wait-for-device
-[[ "$(adb -s "$serial" shell id | tr -d '\r')" == *'uid=0(root)'* ]]
+source "$GITHUB_WORKSPACE/tools/android_emulator_lifecycle.sh"
+if ! serea_restart_adbd_and_require_root "$serial" "$evidence/adb-root.txt" 5; then
+  cat "$evidence/adb-root.txt" >&2
+  exit 1
+fi
 for firewall in iptables ip6tables; do
   adb -s "$serial" shell "$firewall" -I OUTPUT 1 -j REJECT
   adb -s "$serial" shell "$firewall" -I OUTPUT 1 -o lo -j ACCEPT
@@ -113,9 +119,11 @@ for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
 expected = {
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
+    "app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration",
+    "app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement",
 }
 if set(record["methods"]) != expected:
-    raise SystemExit("Provenance methods differ from the exact Cloud/Core integration allowlist")
+    raise SystemExit("Provenance methods differ from the exact Cloud/Core/Memory integration allowlist")
 PY
 cleanup_needed=1
 adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-target.txt"
@@ -127,6 +135,10 @@ if [[ "$mode" == native-memory-process-death ]]; then
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
     | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_native_process_death.sh" "$campaign_token" "$evidence"
+elif [[ "$mode" == formal-memory-process-death ]]; then
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
+    | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_formal_memory_process_death.sh" "$campaign_token" "$evidence"
 else
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
     > "$evidence/fresh-namespace-seed.txt" 2>&1

@@ -9,6 +9,165 @@ import java.time.Instant
 
 /** Contract coverage for the offline model path; the fake below never opens a network connection. */
 class LocalFakeRoutingAdversarialTest {
+    @Test fun formalMemoryContextCrossesOnlyLocalEgressAndSettlesUsage() = runBlocking {
+        val now = 50_000L
+        val dao = MemoryUsageDao()
+        val provider = LocalFakeModelChatPort()
+        val contextText = "Synthetic formal Memory preference"
+        val context = ContextMessage(
+            role = MessageRole.SYSTEM,
+            text = contextText,
+            classification = DataClassification.PERSONAL,
+            sourceMessageId = "source-message-1",
+            origin = DataOrigin.MEMORY,
+            conversationId = "source-conversation",
+            sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
+            memoryId = "memory-${"d".repeat(64)}-0",
+            sourceConversationId = "source-conversation",
+            memoryProvenance = MemoryContextProvenance(
+                ownerId = "own_${"0".repeat(31)}1",
+                operationId = "memory-op-${"a".repeat(32)}",
+                identityDigest = "b".repeat(64),
+                lineageDigest = "c".repeat(64),
+                sourceConversationId = "source-conversation",
+                targetConversationId = "local-memory-chat",
+                sourceMessageIds = listOf("source-message-1"),
+                sourceGeneration = 2,
+                contractVersion = 1,
+                sourceClassification = DataClassification.PERSONAL,
+                sourceOrigin = DataOrigin.USER_AUTHORED,
+                expiresAtMillis = Long.MAX_VALUE,
+                contentSha256 = sha256Utf8(contextText),
+                contractFamily = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+            ),
+        )
+        val sendId = "formal-memory-send"
+        val body = "Synthetic local follow-up"
+        val contract = EgressContract(
+            conversationId = "local-memory-chat",
+            currentMessageId = sendId,
+            origin = DataOrigin.USER_AUTHORED,
+            classification = DataClassification.PUBLIC,
+            destination = ChatEgressGate.LOCAL_DEMO_DESTINATION,
+            plannedBody = body,
+            context = listOf(context),
+            preparation = PayloadPreparation.RAW,
+            explicitSendIntentAtMillis = null,
+            expiresAtMillis = null,
+            selectedModelId = ChatEgressGate.LOCAL_DEMO_MODEL_ID,
+            target = EgressTarget.LOCAL_DEMO,
+            plannedBodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val authorization = object : MemoryContextDispatchAuthorization {
+            private var crossed = false
+            override suspend fun consume(request: ModelChatRequest): Boolean {
+                crossed = request.context == listOf(context) && request.egressContract?.target == EgressTarget.LOCAL_DEMO
+                return crossed
+            }
+            override suspend fun cancel() = Unit
+            override fun crossedBoundary() = crossed
+        }
+        val memoryDispatchFence = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                if (request.context.any { it.carriesMemoryMetadata() } &&
+                    request.memoryDispatchAuthorization?.consume(request) != true) {
+                    throw PreDispatchModelChatFailure("Synthetic Memory dispatch authorization was denied.")
+                }
+                return provider.send(request)
+            }
+        }
+        val checked = EgressCheckedModelChatPort(
+            UsageControlledModelChatPort(memoryDispatchFence, UsageRepository(dao) { now }),
+            clock = { now },
+            expectedTarget = EgressTarget.LOCAL_DEMO,
+        )
+        val response = checked.send(ModelChatRequest(
+            conversationId = "local-memory-chat",
+            message = body,
+            sendId = sendId,
+            classification = DataClassification.PUBLIC,
+            context = listOf(context),
+            egressContract = contract,
+            selectedModelId = ChatEgressGate.LOCAL_DEMO_MODEL_ID,
+            memoryDispatchAuthorization = authorization,
+            bodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        ))
+        assertEquals("local fixture response", response.text)
+        assertEquals(1, provider.calls)
+        assertEquals(true, authorization.crossedBoundary())
+        assertEquals(UsageLedgerState.SETTLED.name, dao.reservation(sendId)?.state)
+    }
+
+    @Test fun formalMemoryContextIsDeniedForCloudBeforeUsageAndProvider() = runBlocking {
+        val now = 50_000L
+        val dao = MemoryUsageDao()
+        val provider = LocalFakeModelChatPort()
+        val sendId = "formal-memory-cloud-denied"
+        val contextText = "Synthetic formal Memory preference"
+        val memory = ContextMessage(
+            role = MessageRole.SYSTEM,
+            text = contextText,
+            classification = DataClassification.PERSONAL,
+            sourceMessageId = "memory-source-message",
+            origin = DataOrigin.MEMORY,
+            conversationId = "memory-source-conversation",
+            sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
+            memoryId = "memory-${"d".repeat(64)}-0",
+            sourceConversationId = "memory-source-conversation",
+            memoryProvenance = MemoryContextProvenance(
+                ownerId = "own_${"0".repeat(31)}1",
+                operationId = "memory-op-${"a".repeat(32)}",
+                identityDigest = "b".repeat(64),
+                lineageDigest = "c".repeat(64),
+                sourceConversationId = "memory-source-conversation",
+                targetConversationId = "memory-cloud-chat",
+                sourceMessageIds = listOf("memory-source-message"),
+                sourceGeneration = 2,
+                contractVersion = 1,
+                sourceClassification = DataClassification.PERSONAL,
+                sourceOrigin = DataOrigin.USER_AUTHORED,
+                expiresAtMillis = Long.MAX_VALUE,
+                contentSha256 = sha256Utf8(contextText),
+                contractFamily = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+            ),
+        )
+        val contract = EgressContract(
+            conversationId = "memory-cloud-chat",
+            currentMessageId = sendId,
+            origin = DataOrigin.USER_AUTHORED,
+            classification = DataClassification.PUBLIC,
+            destination = "https://ollama.com/api/chat",
+            plannedBody = "Synthetic cloud follow-up",
+            context = listOf(memory),
+            preparation = PayloadPreparation.RAW,
+            explicitSendIntentAtMillis = now,
+            expiresAtMillis = now + 30_000,
+            selectedModelId = "synthetic/cloud-model-v1",
+            target = EgressTarget.CLOUD,
+            plannedBodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val request = ModelChatRequest(
+            conversationId = contract.conversationId,
+            message = contract.plannedBody,
+            sendId = sendId,
+            classification = contract.classification,
+            context = contract.context,
+            egressContract = contract,
+            selectedModelId = contract.selectedModelId,
+            bodySourceLineage = contract.plannedBodySourceLineage,
+        )
+        val egress = EgressCheckedModelChatPort(
+            UsageControlledModelChatPort(provider, UsageRepository(dao) { now }),
+            clock = { now },
+            expectedTarget = EgressTarget.CLOUD,
+        )
+
+        assertEquals(EgressContractDecision.SOURCE_LINEAGE_DENIED, ChatEgressGate.evaluate(contract, now).decision)
+        assertThrows(ModelChatFailure::class.java) { runBlocking { egress.send(request) } }
+        assertNull("Memory-origin context is denied before Usage reservation", dao.reservation(sendId))
+        assertEquals("Memory-origin context never reaches the provider", 0, provider.calls)
+    }
+
     @Test fun importedGoogleCurrentBodyIsDeniedBeforeUsageAndProvider() = runBlocking {
         val now = 50_000L
         val dao = MemoryUsageDao()

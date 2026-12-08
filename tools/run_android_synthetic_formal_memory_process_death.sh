@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+token="${1:?campaign token required}"
+evidence="${2:?evidence directory required}"
+[[ "$token" =~ ^[A-Za-z0-9-]{1,120}$ ]]
+[[ "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]]
+source "$(dirname "$0")/assert_disposable_android_emulator.sh"
+[[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
+[[ "$(adb shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
+package='app.serea.android.isolated'
+receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
+action='app.serea.android.action.PROCESS_DEATH_HARNESS'
+run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+[[ "$run_id" =~ ^[0-9]+-[0-9]+$ ]]
+
+pid() { adb shell pidof "$package" 2>/dev/null | tr -d '\r' | xargs || true; }
+
+phase() {
+  local phase="$1" request_id="formal-${1}-${run_id}" logs
+  adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
+    --es phase "$phase" --es token "$token" --es requestId "$request_id" 2>&1 \
+    | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || true
+  for _ in $(seq 1 45); do
+    logs="$(adb logcat -d -s SereaProcessDeath:V 2>/dev/null)"
+    if grep -F "FAIL:$token:$phase:$request_id:" <<< "$logs" >/dev/null; then
+      printf '%s\n' "$logs" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-receiver.log"
+      echo "FAIL $phase" >&2; return 1
+    fi
+    if grep -F "PASS:$token:$phase:$request_id" <<< "$logs" >/dev/null; then
+      printf '%s\n' "$logs" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-receiver.log"
+      return 0
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$logs" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-receiver.log"
+  echo "TIMEOUT $phase" >&2; return 1
+}
+
+kill_phase() {
+  local phase="$1" boundary="$2" before="$3" request_id="formal-${1}-${run_id}" logs observed=0 after=''
+  [[ "$before" =~ ^[0-9]+$ ]]
+  adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
+    --es phase "$phase" --es token "$token" --es requestId "$request_id" 2>&1 \
+    | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || true
+  for _ in $(seq 1 45); do
+    logs="$(adb logcat -d -s SereaFormalMemoryDeath:V 2>/dev/null)"
+    if grep -F "BOUNDARY:$boundary:$request_id" <<< "$logs" >/dev/null; then observed=1; break; fi
+    if adb logcat -d -s SereaProcessDeath:V 2>/dev/null \
+      | grep -F "FAIL:$token:$phase:$request_id:" >/dev/null; then break; fi
+    sleep 1
+  done
+  printf '%s\n' "$logs" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-boundary.log"
+  [[ "$observed" == 1 ]] || { echo "Boundary $boundary was not observed" >&2; return 1; }
+  for _ in $(seq 1 30); do
+    after="$(pid)"
+    [[ "$after" != "$before" ]] && break
+    sleep 1
+  done
+  [[ "$after" != "$before" ]] || { echo "Original target PID survived $phase" >&2; return 1; }
+  printf 'boundary=%s\nrequest_id=%s\noriginal_pid=%s\nafter_kill_pid=%s\n' \
+    "$boundary" "$request_id" "$before" "$after" > "$evidence/formal-${phase}-process-status.txt"
+}
+
+phase campaign-consume
+current_pid="$(pid)"
+[[ "$current_pid" =~ ^[0-9]+$ ]]
+
+kill_phase formal-outbox-seed OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK "$current_pid"
+phase formal-outbox-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$current_pid" ]]
+printf 'original_pid=%s\nrecovery_pid=%s\n' "$current_pid" "$recovered_pid" > "$evidence/formal-outbox-recovery-status.txt"
+
+claim_seed_pid="$recovered_pid"
+kill_phase formal-outbox-claim-seed OUTBOX_CLAIMED_BEFORE_OWNER_AUTH "$claim_seed_pid"
+phase formal-outbox-claim-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$claim_seed_pid" ]]
+printf 'original_pid=%s\nrecovery_pid=%s\n' "$claim_seed_pid" "$recovered_pid" > "$evidence/formal-outbox-claim-recovery-status.txt"
+
+auth_seed_pid="$recovered_pid"
+kill_phase formal-outbox-auth-seed OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE "$auth_seed_pid"
+phase formal-outbox-auth-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$auth_seed_pid" ]]
+printf 'original_pid=%s\nrecovery_pid=%s\n' "$auth_seed_pid" "$recovered_pid" > "$evidence/formal-outbox-auth-recovery-status.txt"
+
+kill_phase formal-room-delete-seed ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST "$recovered_pid"
+phase formal-room-delete-verify
+recovered_pid="$(pid)"
+[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-room-delete-seed-process-status.txt")" ]]
+printf 'recovery_pid=%s\n' "$recovered_pid" > "$evidence/formal-room-delete-recovery-status.txt"
+
+kill_phase formal-rust-delete-seed RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK "$recovered_pid"
+phase formal-rust-delete-verify
+final_pid="$(pid)"
+[[ "$final_pid" =~ ^[0-9]+$ && "$final_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-rust-delete-seed-process-status.txt")" ]]
+printf 'PASS formal Room/Rust outbox and deletion process-death recovery\nfinal_pid=%s\nboundaries=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK,OUTBOX_CLAIMED_BEFORE_OWNER_AUTH,OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE,ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST,RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK\n' \
+  "$final_pid" > "$evidence/formal-memory-process-death-status.txt"

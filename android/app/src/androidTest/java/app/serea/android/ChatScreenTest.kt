@@ -481,6 +481,17 @@ class ChatScreenTest {
         }
     }
 
+    @Test fun memoryManagementSettingsRemainExplicitlyDisabled() {
+        compose.onNodeWithTag("open_settings").performClick()
+        compose.onNodeWithTag("memory-management-status")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains("Memoryは無効です", substring = true)
+        compose.onNodeWithTag("memory-forget-all")
+            .performScrollTo()
+            .assertIsNotEnabled()
+    }
+
     @Test fun settingsPreventScreenshotsWhileCredentialFieldIsAvailable() {
         awaitComposerEnabled()
         compose.onNodeWithTag("open_settings").performClick()

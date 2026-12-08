@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn memory_relation_debug_redacts_referenced_ids() {
-        let sources = vec![source("message-a", "Synthetic candidate source.")];
+        let sources = [source("message-a", "Synthetic candidate source.")];
         let candidate = MemoryCandidate::new(
             "memory-candidate".into(),
             "synthetic candidate".into(),

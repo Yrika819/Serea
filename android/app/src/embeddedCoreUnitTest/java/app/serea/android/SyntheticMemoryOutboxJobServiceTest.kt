@@ -20,6 +20,7 @@ class SyntheticMemoryOutboxJobServiceTest {
                 staleFinishCalls++
             },
         )
+        assertSame(null, runs.removeIfOwner(41) { it === staleRun })
         assertEquals(0, staleFinishCalls)
         assertTrue(runs.finishIfOwner(41, currentRun, mayFinish = { true }) { })
         assertTrue(runs.isEmpty())

@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.withLock
 internal class SyntheticMemoryOutboxJobService : JobService() {
     private data class ActiveRun(
         val generation: Long,
+        val scheduleToken: String,
         val mayFinish: AtomicBoolean = AtomicBoolean(true),
         var job: Job? = null,
     )
@@ -37,7 +38,12 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
     private val nextRunGeneration = AtomicLong(0)
 
     override fun onStartJob(params: JobParameters): Boolean {
-        val run = ActiveRun(nextRunGeneration.incrementAndGet())
+        val scheduleToken = params.extras.getString(SyntheticMemoryOutboxScheduler.EXTRA_SCHEDULE_TOKEN)
+            ?: run {
+                Log.w(TAG, "Synthetic outbox job start rejected; schedule identity missing")
+                return false
+            }
+        val run = ActiveRun(nextRunGeneration.incrementAndGet(), scheduleToken)
         val previous = activeRuns.replace(params.jobId, run)
         Log.i(
             TAG,
@@ -77,10 +83,20 @@ internal class SyntheticMemoryOutboxJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        activeRuns.remove(params.jobId)?.let { run ->
-            run.mayFinish.set(false)
-            run.job?.cancel()
+        Log.i(TAG, "SYNTHETIC_OUTBOX_STOP:START:jobId=${params.jobId}")
+        val scheduleToken = params.extras.getString(SyntheticMemoryOutboxScheduler.EXTRA_SCHEDULE_TOKEN)
+        if (scheduleToken == null) {
+            Log.i(TAG, "SYNTHETIC_OUTBOX_STOP:TERMINAL:stopResult=MISSING_TOKEN:identityMatches=false")
+            return false
         }
+        val run = activeRuns.removeIfOwner(params.jobId) { it.scheduleToken == scheduleToken }
+        if (run == null) {
+            Log.i(TAG, "SYNTHETIC_OUTBOX_STOP:TERMINAL:stopResult=STALE_OR_MISSING:identityMatches=false")
+            return false
+        }
+        run.mayFinish.set(false)
+        run.job?.cancel()
+        Log.i(TAG, "SYNTHETIC_OUTBOX_STOP:TERMINAL:stopResult=OWNER:identityMatches=true")
         return true
     }
 
@@ -175,7 +191,9 @@ internal class ActiveJobRunRegistry<R : Any> {
         activeRuns.put(jobId, run)
     }
 
-    fun remove(jobId: Int): R? = synchronized(lock) {
+    fun removeIfOwner(jobId: Int, isOwner: (R) -> Boolean): R? = synchronized(lock) {
+        val current = activeRuns[jobId] ?: return@synchronized null
+        if (!isOwner(current)) return@synchronized null
         activeRuns.remove(jobId)
     }
 

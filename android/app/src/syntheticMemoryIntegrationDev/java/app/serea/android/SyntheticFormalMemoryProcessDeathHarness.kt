@@ -2,6 +2,7 @@ package app.serea.android
 
 import android.content.Context
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import java.time.Instant
 import java.util.UUID
@@ -19,7 +20,7 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
     private const val TAG = "SereaFormalMemoryDeath"
     private const val PREFS = "synthetic-formal-memory-process-death-v1"
     private const val HISTORY_KEY_ALIAS = "serea-history-v1"
-    private const val LEASE_DURATION_MS = 1_000L
+    private const val LEASE_DURATION_MS = 10_000L
 
     @JvmStatic
     fun run(context: Context, phase: String, token: String, requestId: String) = runBlocking {
@@ -255,15 +256,24 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         )
         delay(LEASE_DURATION_MS + 250L)
         val workPort = requireOutboxValue(purpose, "work-port-present", runtime.session.memoryRuntimeOutboxWorkPort)
+        val processStartedElapsedMs = SystemClock.elapsedRealtime()
         val report = workPort.processDue()
+        val processDurationMs = (SystemClock.elapsedRealtime() - processStartedElapsedMs).coerceIn(0L, 60_000L)
+        val outcomeCounts = report.outcomes
+            .groupingBy { it.name }
+            .eachCount()
+            .entries
+            .sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
+            .ifEmpty { "NONE" }
+        Log.i(
+            TAG,
+            "OUTBOX_RECOVERY_STATE:purpose=$purpose:report:outcomes=$outcomeCounts:enumerated=${report.enumerated}:durationMs=$processDurationMs",
+        )
         requireOutboxInvariant(
             purpose,
             "acknowledged-outcome",
             report.outcomes == listOf(MemoryRuntimeProcessingOutcome.ACKNOWLEDGED),
-        )
-        Log.i(
-            TAG,
-            "OUTBOX_RECOVERY_STATE:purpose=$purpose:report:outcomeCount=${report.outcomes.size}:reportOutcome=${report.outcomes.joinToString()}:enumerated=${report.enumerated}",
         )
         val recovered = requireOutboxValue(purpose, "recovered-row-present", dao.memoryRuntimeOperation(operationId))
         requireOutboxInvariant(purpose, "recovered-row-state", recovered.state == "ACKNOWLEDGED" && recovered.attempts == 2)

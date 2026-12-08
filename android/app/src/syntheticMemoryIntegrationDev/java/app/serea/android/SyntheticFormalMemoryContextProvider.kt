@@ -22,6 +22,7 @@ internal class SyntheticFormalMemoryContextProvider(
         var acceptedCandidateCount = 0
         var generationMatches = false
         var selectedSourceMatchesTarget = false
+        var terminalResult = "ERROR"
         var firstRejection: String? = null
         fun reject(reason: String) {
             if (firstRejection == null) firstRejection = reason
@@ -31,11 +32,13 @@ internal class SyntheticFormalMemoryContextProvider(
             val now = clock.nowMs()
             if (!validId(conversationId) || now < 0) {
                 reject("invalid-target-or-clock")
+                terminalResult = "EMPTY"
                 return emptyList()
             }
             val result = memory.search(query) as? MemoryManagementReadResult.Ready
             if (result == null) {
                 reject("memory-search-unavailable")
+                terminalResult = "EMPTY"
                 return emptyList()
             }
             candidateCount = result.snapshot.records.size
@@ -43,6 +46,7 @@ internal class SyntheticFormalMemoryContextProvider(
             generationMatches = result.snapshot.generation > 0 && coreGeneration == result.snapshot.generation
             if (!generationMatches) {
                 reject("core-generation-mismatch")
+                terminalResult = "EMPTY"
                 return emptyList()
             }
             val contexts = database.withTransaction {
@@ -77,14 +81,17 @@ internal class SyntheticFormalMemoryContextProvider(
                 preferred?.let(::listOf) ?: emptyList()
             }
             selectedSourceMatchesTarget = contexts.any { it.sourceConversationId == conversationId }
+            terminalResult = if (contexts.isEmpty()) "EMPTY" else "ACCEPTED"
             if (contexts.isEmpty() && firstRejection == null) {
                 reject(if (candidateCount == 0) "no-memory-candidates" else "no-eligible-candidate")
             }
             return contexts
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            terminalResult = "CANCELLED"
             throw cancelled
         } catch (failure: Exception) {
             reject("context-provider-exception")
+            terminalResult = "ERROR"
             throw failure
         } finally {
             Log.i(
@@ -93,7 +100,7 @@ internal class SyntheticFormalMemoryContextProvider(
             )
             Log.i(
                 TAG,
-                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:TERMINAL:result=${if (acceptedCandidateCount > 0) "ACCEPTED" else "EMPTY"}",
+                "SYNTHETIC_FORMAL_MEMORY_CONTEXT:TERMINAL:result=$terminalResult",
             )
         }
     }

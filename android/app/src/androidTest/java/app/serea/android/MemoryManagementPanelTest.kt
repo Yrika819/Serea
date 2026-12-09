@@ -48,6 +48,45 @@ class MemoryManagementPanelTest {
         }
     }
 
+    private class RetryRepository : MemoryManagementRepository {
+        var listCalls = 0
+            private set
+
+        override suspend fun list(): MemoryManagementReadResult {
+            listCalls += 1
+            return if (listCalls == 1) {
+                MemoryManagementReadResult.Failed
+            } else {
+                MemoryManagementReadResult.Ready(
+                    MemoryManagementSnapshot(
+                        2,
+                        listOf(MemoryManagementRecord("memory-recovered", "Synthetic recovered item", "SEMANTIC", "PERSONAL", 10, null)),
+                    ),
+                )
+            }
+        }
+
+        override suspend fun search(query: String) = list()
+        override suspend fun delete(memoryId: String, expectedGeneration: Long) = MemoryManagementMutationResult.Failed
+        override suspend fun forget(expectedGeneration: Long) = MemoryManagementMutationResult.Failed
+    }
+
+    @Test fun unavailableManagementCanBeRetriedAndRecover() {
+        val repository = RetryRepository()
+        val controller = MemoryManagementController(repository)
+        compose.setContent { SereaTheme { MemoryManagementPanel(controller) } }
+
+        compose.waitUntil(10_000) {
+            runCatching { compose.onNodeWithText("Memory管理を利用できません。Owner認証またはStorageを確認してください。").assertIsDisplayed() }.isSuccess
+        }
+        compose.onNodeWithTag("memory-management-retry").assertIsEnabled().performClick()
+        compose.waitUntil(10_000) {
+            runCatching { compose.onNodeWithText("保存済みMemory: 1件").assertIsDisplayed() }.isSuccess
+        }
+        compose.onNodeWithTag("memory-record-memory-recovered").assertIsDisplayed()
+        assertEquals(2, repository.listCalls)
+    }
+
     @Test fun syntheticOwnerCanSearchDeleteAndForgetWithFreshGeneration() {
         val repository = SyntheticRepository()
         val controller = MemoryManagementController(repository)

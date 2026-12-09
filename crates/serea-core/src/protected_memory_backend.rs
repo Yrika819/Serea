@@ -910,7 +910,8 @@ mod tests {
     };
     use crate::memory_extraction::{
         MemoryExtractionSource, MemoryModelError, MemoryProposal, MemoryProposalModel,
-        extract_candidates_for_owner,
+        MemoryRelation, MemoryRelationshipModel, extract_candidates_for_owner,
+        resolve_candidate_relations,
     };
     use rusqlite::{Connection, params};
     use serea_protocol::DataClass;
@@ -1533,6 +1534,240 @@ mod tests {
                 prepared[1].receipt.clone(),
             ),
             Err(MemoryApiError::StaleGeneration),
+        );
+    }
+
+    struct SyntheticRelationshipModel(String);
+
+    impl MemoryRelationshipModel for SyntheticRelationshipModel {
+        fn relate(
+            &self,
+            candidates: &[MemoryCandidate],
+            _existing: &[MemoryCandidate],
+        ) -> Result<Vec<MemoryRelation>, MemoryModelError> {
+            if candidates.len() != 3 {
+                return Err(MemoryModelError::Failed);
+            }
+            Ok(vec![
+                MemoryRelation::DuplicateOf(self.0.clone()),
+                MemoryRelation::ConflictsWith(self.0.clone()),
+                MemoryRelation::New,
+            ])
+        }
+    }
+
+    #[test]
+    fn synthetic_conversations_extract_register_retrieve_and_delete_independently() {
+        let conversations = [
+            (
+                "conversation-winter-tea",
+                "message-winter-tea",
+                "assistant-winter-tea",
+                "During long winters I brew cardamom tea beside the fireplace.",
+            ),
+            (
+                "conversation-music-room",
+                "message-music-room",
+                "assistant-music-room",
+                "The upstairs music room has a walnut harpsichord and blue curtains.",
+            ),
+            (
+                "conversation-paper-craft",
+                "message-paper-craft",
+                "assistant-paper-craft",
+                "On quiet Sundays I fold origami cranes from recycled paper.",
+            ),
+        ];
+        let sources = conversations
+            .iter()
+            .map(|(conversation, message, _, text)| {
+                MemoryExtractionSource::new(
+                    OWNER,
+                    conversation,
+                    message,
+                    DataClass::Personal,
+                    MemorySourceOrigin::UserAuthored,
+                    (*text).to_owned(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let candidates = extract_candidates_for_owner(
+            &SyntheticOwnerAuth,
+            OWNER,
+            &GenericSyntheticProposalModel,
+            &sources,
+            1,
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), conversations.len());
+
+        let (existing, existing_preflight, existing_receipt) = fixture();
+        let related = resolve_candidate_relations(
+            OWNER,
+            candidates.clone(),
+            std::slice::from_ref(&existing),
+            &SyntheticRelationshipModel(existing.memory_id().to_owned()),
+        )
+        .unwrap();
+        assert_eq!(related.len(), 3);
+        assert_eq!(
+            related[0].relation,
+            MemoryRelation::DuplicateOf(existing.memory_id().to_owned())
+        );
+        assert_eq!(
+            related[1].relation,
+            MemoryRelation::ConflictsWith(existing.memory_id().to_owned())
+        );
+        assert_eq!(related[2].relation, MemoryRelation::New);
+
+        let database = TempDb::new();
+        let mut api = MemoryApi::new(backend(database.path()));
+        let prepared = conversations
+            .iter()
+            .zip(candidates)
+            .map(
+                |((conversation, user_message, assistant_message, _), candidate)| {
+                    let preflight = preflight_memory_operation(
+                        OWNER,
+                        conversation,
+                        user_message,
+                        assistant_message,
+                        1,
+                        1,
+                        candidate.provenance(),
+                    )
+                    .unwrap();
+                    let receipt = MemoryOperationReceipt::new(
+                        format!("operation-{conversation}"),
+                        *preflight.identity().as_bytes(),
+                        *preflight.lineage_identity().as_bytes(),
+                        preflight.source_generation(),
+                        1,
+                        preflight.contract_version(),
+                    )
+                    .unwrap();
+                    (candidate, preflight, receipt)
+                },
+            )
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                existing.clone(),
+                &existing_preflight,
+                existing_receipt.clone(),
+            ),
+            Ok(existing_receipt.clone()),
+        );
+        let (new_candidate, new_preflight, new_receipt) = &prepared[2];
+        assert_eq!(
+            api.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                new_candidate.clone(),
+                new_preflight,
+                new_receipt.clone(),
+            ),
+            Ok(new_receipt.clone()),
+        );
+        drop(api);
+
+        let mut reopened = MemoryApi::new(backend(database.path()));
+        for (candidate, preflight, receipt) in [
+            (&existing, &existing_preflight, &existing_receipt),
+            (new_candidate, new_preflight, new_receipt),
+        ] {
+            assert_eq!(
+                reopened.register(
+                    capability(MemoryAuthorizationPurpose::MemoryRegister),
+                    candidate.clone(),
+                    preflight,
+                    receipt.clone(),
+                ),
+                Ok(receipt.clone()),
+            );
+        }
+        for query in ["cardamom", "harpsichord"] {
+            assert!(
+                reopened
+                    .search(
+                        capability(MemoryAuthorizationPurpose::MemorySearch),
+                        &MemorySearchRequest::new(query.to_owned(), 1, 8).unwrap(),
+                    )
+                    .unwrap()
+                    .candidates
+                    .is_empty(),
+                "duplicate and conflict proposals must not be auto-registered",
+            );
+        }
+        assert_eq!(
+            reopened
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("origami".to_owned(), 1, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates,
+            vec![new_candidate.clone()],
+        );
+
+        let (deleted, _, receipt) = &prepared[2];
+        let conflicting_replay = MemoryCandidate::new(
+            deleted.memory_id().to_owned(),
+            "A different synthetic fact must not replace a committed memory.".to_owned(),
+            deleted.kind(),
+            deleted.provenance().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.register(
+                capability(MemoryAuthorizationPurpose::MemoryRegister),
+                conflicting_replay,
+                &prepared[2].1,
+                receipt.clone(),
+            ),
+            Err(MemoryApiError::ReceiptMismatch),
+        );
+        assert_eq!(
+            reopened.delete(
+                capability(MemoryAuthorizationPurpose::MemoryDelete),
+                deleted.memory_id(),
+                1,
+            ),
+            Ok(2),
+        );
+        assert!(
+            reopened
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("origami".to_owned(), 2, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        assert_eq!(
+            reopened
+                .search(
+                    capability(MemoryAuthorizationPurpose::MemorySearch),
+                    &MemorySearchRequest::new("coastal".to_owned(), 2, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates,
+            vec![existing],
+            "deleting one extracted memory must preserve the existing unrelated item",
+        );
+        assert_eq!(
+            reopened
+                .list(
+                    capability(MemoryAuthorizationPurpose::MemoryList),
+                    &MemoryListRequest::new(2, None, 8).unwrap(),
+                )
+                .unwrap()
+                .candidates()
+                .len(),
+            1,
         );
     }
 

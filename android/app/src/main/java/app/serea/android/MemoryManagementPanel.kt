@@ -57,10 +57,16 @@ internal fun MemoryManagementPanel(controller: MemoryManagementController) {
                 "Memoryを確認しています。",
                 modifier = Modifier.testTag("memory-management-status"),
             )
-            MemoryManagementUiState.Unavailable -> Text(
-                "Memory管理を利用できません。Owner認証またはStorageを確認してください。",
-                modifier = Modifier.testTag("memory-management-status"),
-            )
+            MemoryManagementUiState.Unavailable -> {
+                Text(
+                    "Memory管理を利用できません。Owner認証またはStorageを確認してください。",
+                    modifier = Modifier.testTag("memory-management-status"),
+                )
+                TextButton(
+                    onClick = { scope.launch { controller.refresh() } },
+                    modifier = Modifier.testTag("memory-management-retry"),
+                ) { Text("再試行") }
+            }
             is MemoryManagementUiState.Ready -> {
                 val ready = state as MemoryManagementUiState.Ready
                 Text(

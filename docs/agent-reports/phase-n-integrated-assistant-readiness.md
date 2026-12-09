@@ -31,6 +31,30 @@ Status: **IN PROGRESS** (living acceptance ledger; do not treat inherited Phase 
 
 The dependency path is normal Chat composition (no Memory ports) versus explicit synthetic Gate C composition → completed-turn observer → Room outbox → authenticated formal Core API → protected storage → authorized list/search/context/delete/Forget. Deletion/revocation journals and generation fences run through the synthetic runtime JobService. Phase M already included the #264–#280 PR HEAD commits transitively; they were not re-applied, avoiding duplicate history and implementation.
 
+Live PR/base/head audit (all listed PRs were OPEN+Draft at the N0 check; each exact head SHA is an ancestor of Phase M HEAD `309b445f6f883be417c771248a642b82f3e1a11a`):
+
+| PR | Head / SHA | GitHub base | Inclusion/decision |
+|---|---|---|---|
+| #264 | `cloud/serea-v13-c01-provider-reliability-identity` / `24c8e6a1ccd4` | `serea-v13-s1-01b-core-reliability` | Included via ancestry |
+| #265 | `cloud/serea-v13-c02-multi-provider-foundation` / `12efc37c16d1` | #264 | Included via ancestry |
+| #266 | `cloud/serea-v13-c03-routing-usage` / `7f5e165d8834` | #265 | Included via ancestry |
+| #267 | `cloud/serea-v13-c04-adaptive-context` / `8fef15004e80` | #266 | Included via ancestry |
+| #268 | `cloud/serea-v13-c05-memory-foundation` / `61c718e23502` | #267 | Included via ancestry |
+| #269 | `cloud/serea-v13-c06-memory-lifecycle` / `c0f3d46de455` | #268 | Included via ancestry |
+| #270 | `cloud/serea-v13-android-formal-inventory` / `30b6e6e92d38` | #267 | Parallel inventory branch; included via ancestry |
+| #271 | `cloud/serea-v13-c07-memory-retrieval` / `35afb9abb03e` | #269 | Included via ancestry |
+| #272 | `cloud/serea-v13-c08-integration-readiness` / `c102ed64ce72` | #271 | Included via ancestry |
+| #273 | `cloud/serea-v13-c08b-core-memory-integration` / `3eb1a9eb1561` | #272 | Included via ancestry |
+| #274 | `cloud/serea-v13-c09a-real-ai-readiness` / `64e65673f9f9` | #273 | Included via ancestry; no real AI activation implied |
+| #275 | `cloud/serea-v13-c09b-ollama-live-readiness` / `c42ef7156388` | #274 | Included via ancestry; synthetic readiness only |
+| #276 | `serea-v13-s1-02-cloud-core` / `e1dfbd0f6684` | `serea-v13-s1-01b-core-reliability` | Separate S1-02 branch; included via ancestry |
+| #277 | `integration/cloud-embedded-core-20261128` / `c1afd1ad3bcf` | `main` | Integration candidate containing prior branches; included via ancestry |
+| #278 | `codex/chat-memory-synthetic-integration-20261129` / `1f0ad4256d12` | #277 | Included via ancestry |
+| #279 | `codex/chat-memory-durable-outbox-20261130` / `16d9b5f71efc` | #278 | Included via ancestry |
+| #280 | `codex/phase-m-production-memory-foundation-20261203` / `309b445f6f88` | #279 | Phase M integration base; included via ancestry |
+
+No effective commit from these PR heads is excluded. Because each head is already reachable from the Phase M base, no cherry-pick, merge, close, retarget, force-push, or duplicate implementation was performed. PRs #264–#280 are preserved open and Draft. File-level differences between branches represent their existing staged progression; the ancestry proof means the current valid changes are present in the integration base without reapplying file overlaps.
+
 Phase N changes currently in scope:
 - `crates/serea-core/src/protected_memory_backend.rs`: one synthetic lifecycle test through generic extraction, formal protected API, persistence reopen, query-specific retrieval, idempotent replay, conflicting replay refusal, duplicate/conflict relation proposals, and generation-fenced item deletion while preserving other conversation memories.
 - `android/app/src/main/java/app/serea/android/MemoryManagementPanel.kt`: explicit retry action for the existing generic Unavailable state.
@@ -62,7 +86,7 @@ The normal Settings management panel already distinguishes Disabled, Loading, Un
 - `cargo fmt --all -- --check` passed; `cargo test -p serea-core --features p7-memory-integration-dev --lib` passed 24/24; `cargo clippy -p serea-core --features p7-memory-integration-dev --all-targets -- -D warnings` passed.
 - Isolated Kotlin/Embedded Core/Android instrumentation compilation passed with `:app:compileIsolatedAndroidTestKotlin -PsereaEmbeddedCore=true -PsereaEmbeddedCoreSyntheticMemoryIntegrationDev=true`; `:app:lintIsolated` passed; and `:app:testIsolatedUnitTest` passed **600/600** (52 JUnit XML files, 0 failures/errors/skips) with those flags. Each Android task logged the expected internal `SEREA_LOCAL_BUILD_DIR`. No AVD was started.
 - The initial Gradle invocation inherited an unsupported host JDK 26 parser version (`IllegalArgumentException: 26.0.2.1`); switching only the command environment to the already-installed Temurin 17 resolved the compiler environment. No model setting was changed.
-- `tools/verify_android_instrumentation.py` source/manifests consistency check: Required 104, Additional 33, Non-required 33, source 170; exact set equality PASS. Docs validator scans 284 Markdown files: PASS. Same-HEAD GitHub CI, including formal API matrix, exact synthetic runtime/process-death methods, UI instrumentation, APK/provenance attestation and required cross-platform checks: **PENDING** this branch's push/PR.
+- `tools/verify_android_instrumentation.py` source/manifests consistency check: Required 104, Additional 33, Non-required 33, source 170; exact set equality PASS. Docs validator scans 284 Markdown files: PASS. First Draft PR run `48280089764` on SHA `be86b03ce71da2a3eeabca8f02cba4cb2e45bef0`: Android Build/Lint/Instrumentation Compile, Android Documentation, Integration, Security, Dependency Audit, host probe, joined-chat-memory API 35, memory-management-api API 35, Formal Memory Process Death API 35, native Memory process-death API 35 and other exact dev-runtime fence jobs passed. Android Formal API 26/35 instrumentation was still running when inspected. Android Unit failed in `Instrumentation JUnit verifier regression tests`: its regression test retained the previous 136/32 counts after the manifest was correctly increased. Updated `tests/android_instrumentation_results_tests.py` to 137/33 and locally reran that suite: 14/14 pass. This was an internal test-inventory synchronization issue, not a product/unit failure; same-SHA CI did **not** pass and is not presented as complete. The corrected next head requires fresh CI.
 
 ## N7 — acceptance/self-review/risks
 

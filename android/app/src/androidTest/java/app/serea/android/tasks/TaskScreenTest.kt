@@ -1,5 +1,7 @@
 package app.serea.android.tasks
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsEnabled
@@ -20,10 +22,12 @@ import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
@@ -101,29 +105,55 @@ class TaskScreenTest {
         }
     }
 
-    @Test fun taskSearchFiltersByTitleAndDescriptionAndShowsAnEmptyResult() {
-        val now = Instant.parse("2026-10-20T00:00:00Z")
-        val repository = FakeRepository().apply {
-            seed(Task("00000000-0000-0000-0000-000000000001", "Buy Milk", "from the market", TaskStatus.TODO,
-                TaskPriority.NORMAL, now, now))
-            seed(Task("00000000-0000-0000-0000-000000000002", "Review", "Discuss café plans", TaskStatus.TODO,
-                TaskPriority.NORMAL, now, now))
+    @Test fun taskSearchFiltersAndOverdueReminderDenialRemainVisible() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+        notificationManager.createNotificationChannel(
+            NotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL, "Synthetic reminders", NotificationManager.IMPORTANCE_NONE),
+        )
+        try {
+            val now = Instant.parse("2026-10-20T00:00:00Z")
+            val dueAt = Instant.parse("2026-10-19T09:00:00Z")
+            val overdueTask = Task(
+                "00000000-0000-0000-0000-000000000003", "Overdue timed task", "", TaskStatus.TODO,
+                TaskPriority.NORMAL, now, now, dueDate = LocalDate.of(2026, 10, 19),
+                dueTime = LocalTime.of(9, 0), timeZoneId = "UTC",
+            )
+            val repository = FakeRepository().apply {
+                seed(Task("00000000-0000-0000-0000-000000000001", "Buy Milk", "from the market", TaskStatus.TODO,
+                    TaskPriority.NORMAL, now, now))
+                seed(Task("00000000-0000-0000-0000-000000000002", "Review", "Discuss café plans", TaskStatus.TODO,
+                    TaskPriority.NORMAL, now, now))
+                seed(overdueTask)
+            }
+            val plan = TaskDeadlineReminderPlan(overdueTask.id, overdueTask.revision, dueAt.toEpochMilli())
+            val delivery = runBlocking {
+                TaskDeadlineReminderDelivery(repository, AndroidTaskDeadlineNotificationSink(context)).deliver(plan, now)
+            }
+            assertEquals(TaskDeadlineDeliveryResult.PERMISSION_BLOCKED, delivery)
+
+            show(repository)
+            val disabledWarning = "期限時刻の通知が無効です。許可すると、この端末でローカル通知を受け取れます。省電力中は遅れる場合があります。"
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(disabledWarning).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(disabledWarning).assertIsDisplayed()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isNotEmpty() }
+
+            compose.onNodeWithTag("task_search").performTextInput("milk")
+            compose.onNodeWithText("Buy Milk").assertIsDisplayed()
+            assertTrue(compose.onAllNodesWithText("Review").fetchSemanticsNodes().isEmpty())
+
+            compose.onNodeWithTag("task_search").performTextClearance()
+            compose.onNodeWithTag("task_search").performTextInput("CAFÉ")
+            compose.onNodeWithText("Review").assertIsDisplayed()
+            assertTrue(compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isEmpty())
+
+            compose.onNodeWithTag("task_search").performTextClearance()
+            compose.onNodeWithTag("task_search").performTextInput("missing")
+            compose.onNodeWithTag("task_search_empty").assertIsDisplayed()
+        } finally {
+            notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
         }
-        show(repository)
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isNotEmpty() }
-
-        compose.onNodeWithTag("task_search").performTextInput("milk")
-        compose.onNodeWithText("Buy Milk").assertIsDisplayed()
-        assertTrue(compose.onAllNodesWithText("Review").fetchSemanticsNodes().isEmpty())
-
-        compose.onNodeWithTag("task_search").performTextClearance()
-        compose.onNodeWithTag("task_search").performTextInput("CAFÉ")
-        compose.onNodeWithText("Review").assertIsDisplayed()
-        assertTrue(compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isEmpty())
-
-        compose.onNodeWithTag("task_search").performTextClearance()
-        compose.onNodeWithTag("task_search").performTextInput("missing")
-        compose.onNodeWithTag("task_search_empty").assertIsDisplayed()
     }
 
     @Test fun emptyCreateEditCompleteAndReopenAreReachable() {

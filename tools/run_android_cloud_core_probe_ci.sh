@@ -35,7 +35,11 @@ if [[ "${SEREA_DISPOSABLE_CI_EMULATOR}" != 1 || "${GITHUB_ACTIONS:-}" != true ]]
   exit 2
 fi
 
-mapfile -t devices < <(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }')
+device_output="$(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }')"
+devices=()
+if [[ -n "$device_output" ]]; then
+  while IFS= read -r device; do devices+=("$device"); done <<< "$device_output"
+fi
 if [[ "${#devices[@]}" -ne 1 || ! "${devices[0]}" =~ ^emulator-[0-9]+$ ]]; then
   echo 'Expected exactly one connected CI emulator.' >&2
   exit 2
@@ -44,6 +48,27 @@ serial="${devices[0]}"
 adb -s "$serial" wait-for-device
 [[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
 [[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == "$expected_page_size" ]]
+
+if [[ "$expected_page_size" == 16384 ]]; then
+  # Do not install/run the probe unless the guest has 768 MiB available before any package installation.
+  minimum_16kb_available_kb=786432
+  if ! memory_info="$(adb -s "$serial" shell cat /proc/meminfo 2>&1 | tr -d '\r')"; then
+    printf 'status=NOT_EXECUTED_MEMORY_READ_FAILED\n%s\n' "$memory_info" > "$evidence/memory-preflight.txt"
+    echo 'Unable to read guest memory before installing the diagnostic packages.' >&2
+    exit 2
+  fi
+  available_kb="$(printf '%s\n' "$memory_info" | awk '$1 == "MemAvailable:" { print $2; exit }')"
+  {
+    printf 'page_size_bytes=%s\nminimum_16kb_available_kb=%s\n' "$expected_page_size" "$minimum_16kb_available_kb"
+    printf '%s\n' "$memory_info"
+  } > "$evidence/memory-preflight.txt"
+  if [[ ! "$available_kb" =~ ^[0-9]+$ ]] || (( available_kb < minimum_16kb_available_kb )); then
+    printf 'status=NOT_EXECUTED_INSUFFICIENT_MEMORY observed_available_kb=%s\n' "${available_kb:-unavailable}" >> "$evidence/memory-preflight.txt"
+    echo "Insufficient 16KB emulator memory before installation: ${available_kb:-unavailable} KiB available; require ${minimum_16kb_available_kb} KiB." >&2
+    exit 2
+  fi
+  printf 'status=PASS observed_available_kb=%s\n' "$available_kb" >> "$evidence/memory-preflight.txt"
+fi
 
 source "$GITHUB_WORKSPACE/tools/android_emulator_lifecycle.sh"
 if ! serea_restart_adbd_and_require_root "$serial" "$evidence/adb-root.txt" 5; then

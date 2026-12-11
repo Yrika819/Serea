@@ -73,6 +73,55 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('Unsupported expected Android page size', result.stderr)
 
+    def test_16kb_memory_preflight_fails_before_package_install(self):
+        script = ROOT / 'tools/run_android_cloud_core_probe_ci.sh'
+        method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            fake_bin = temp / 'bin'
+            fake_bin.mkdir()
+            adb_log = temp / 'adb.log'
+            fake_adb = fake_bin / 'adb'
+            fake_adb.write_text('''#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$ADB_CALL_LOG"
+if [[ "$1" == devices ]]; then
+  printf 'List of devices attached\\nemulator-5554\\tdevice\\n'
+  exit 0
+fi
+[[ "$1" == -s && "$2" == emulator-5554 ]]
+shift 2
+case "$*" in
+  wait-for-device) ;;
+  'shell getprop ro.build.version.sdk') printf '35\\n' ;;
+  'shell getconf PAGE_SIZE') printf '16384\\n' ;;
+  'shell cat /proc/meminfo') printf 'MemTotal: 2097152 kB\\nMemAvailable: 262144 kB\\n' ;;
+  *) echo "Unexpected adb command: $*" >&2; exit 90 ;;
+esac
+''')
+            fake_adb.chmod(0o755)
+            evidence = temp / 'evidence'
+            environment = dict(
+                os.environ,
+                PATH=f'{fake_bin}:/usr/bin:/bin',
+                ADB_CALL_LOG=str(adb_log),
+                GITHUB_ACTIONS='true',
+                GITHUB_WORKSPACE=str(ROOT),
+                SEREA_DISPOSABLE_CI_EMULATOR='1',
+                SEREA_CLOUD_CORE_METHOD=method,
+                SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE='16384',
+                SEREA_CLOUD_PROBE_MODE='instrumentation',
+                SEREA_CLOUD_PROBE_EVIDENCE_DIR=str(evidence),
+            )
+            result = subprocess.run(['/bin/bash', str(script)], env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('Insufficient 16KB emulator memory', result.stderr)
+            preflight = (evidence / 'memory-preflight.txt').read_text()
+            self.assertIn('status=NOT_EXECUTED_INSUFFICIENT_MEMORY', preflight)
+            self.assertIn('observed_available_kb=262144', preflight)
+            self.assertNotIn('install', adb_log.read_text())
+            self.assertNotIn('pm list packages', adb_log.read_text())
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
@@ -91,6 +140,11 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
             self.assertIn('page_size_label: 16KB', row)
             self.assertIn('expected_page_size: 16384', row)
             self.assertIn('system_image_target: google_apis_ps16k', row)
+            self.assertIn('emulator_memory_mb: 4096', row)
+        self.assertIn("format('-memory {0}', matrix.emulator_memory_mb)", workflow)
+        self.assertIn('minimum_16kb_available_kb=786432', script)
+        self.assertIn('MemAvailable:', script)
+        self.assertIn('memory-preflight.txt', script)
         self.assertIn(loopback_method, script)
         self.assertIn(death_method, script)
         self.assertIn('EmbeddedCoreCloudChatIntegrationTest;', verifier)

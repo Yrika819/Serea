@@ -531,7 +531,11 @@ internal class CloudProviderModelChatPort(
             if (failure is ProviderPreDispatchFailure || !failure.mayHaveDispatched) {
                 throw PreDispatchModelChatFailure(failure.message ?: "The local provider request was rejected before dispatch.")
             }
-            throw ProviderModelChatFailure(failure.kind, failure.message ?: "Cloud request failed.")
+            throw ProviderModelChatFailure(
+                failure.kind,
+                failure.message ?: "Cloud request failed.",
+                mayHaveDispatched = failure.mayHaveDispatched,
+            )
         }
     }
 }

@@ -250,6 +250,8 @@ data class ChatUiState(
     val history: List<StoredConversation> = emptyList(),
     val errorMessage: String? = null,
     val historyPersistenceWarnings: Map<String, String> = emptyMap(),
+    /** In-memory only; only typed failures known not to have executed can be retried. */
+    val retryableFailedMessageIds: Set<String> = emptySet(),
     val statusMessage: String? = null,
     val deleteConfirmation: String = "",
     val deleteTargetId: String = "",
@@ -278,12 +280,17 @@ data class ModelChatRequest(
 data class ModelChatResponse(val text: String, val usage: ProviderUsage? = null)
 
 interface ModelChatPort {
-    /** Must complete within request.timeoutMillis; throws ModelChatFailure on a definite failure. */
+    /** Must complete within the request timeout and preserve provider dispatch uncertainty in typed failures. */
     suspend fun send(request: ModelChatRequest): ModelChatResponse
 }
 
 open class ModelChatFailure(message: String) : Exception(message)
-internal class ProviderModelChatFailure(val kind: ProviderFailureKind, message: String) : ModelChatFailure(message)
+/** Provider result failures must preserve whether request bytes may have reached the remote service. */
+internal class ProviderModelChatFailure(
+    val kind: ProviderFailureKind,
+    message: String,
+    val mayHaveDispatched: Boolean = true,
+) : ModelChatFailure(message)
 
 /** A local validation failed before the provider adapter could dispatch a request. */
 internal class PreDispatchModelChatFailure(message: String) : ModelChatFailure(message)
@@ -462,16 +469,31 @@ internal class ChatViewModel(
         deleteAllHistory()
     }
 
-    fun sendMessage() {
+    fun canRetryFailedMessage(messageId: String): Boolean {
         val snapshot = mutableState.value
-        val messageText = snapshot.input.trim()
+        val message = snapshot.conversation.messages.firstOrNull { it.id == messageId } ?: return false
+        return isRetryEligible(message, snapshot)
+    }
+
+    fun retryFailedMessage(messageId: String) {
+        if (canRetryFailedMessage(messageId)) sendMessage(retryFailedMessageId = messageId)
+    }
+
+    fun sendMessage() = sendMessage(retryFailedMessageId = null)
+
+    private fun sendMessage(retryFailedMessageId: String?) {
+        val snapshot = mutableState.value
+        val retrySource = retryFailedMessageId?.let { id -> snapshot.conversation.messages.firstOrNull { it.id == id } }
+        if (retryFailedMessageId != null && (retrySource == null || !isRetryEligible(retrySource, snapshot))) return
+        val messageText = retrySource?.text ?: snapshot.input.trim()
         if (messageText.isEmpty() || snapshot.isLoading || snapshot.isRestoring || snapshot.showingHistory) return
         if (messageText.length > ChatContextBuilder.MAX_INPUT_CHARS) {
             mutableState.update { it.copy(errorMessage = "Message exceeds the ${ChatContextBuilder.MAX_INPUT_CHARS}-character local limit.") }
             return
         }
-        val googleLineage = snapshot.editorSourceLineage.intersect(setOf(DataOrigin.GMAIL, DataOrigin.CALENDAR))
-        val googleHandoffAuthorization = pendingLocalDemoGoogleHandoffAuthorization
+        val sourceLineage = retrySource?.sourceLineage ?: snapshot.editorSourceLineage
+        val googleLineage = sourceLineage.intersect(setOf(DataOrigin.GMAIL, DataOrigin.CALENDAR))
+        val googleHandoffAuthorization = if (retrySource == null) pendingLocalDemoGoogleHandoffAuthorization else null
         if (googleLineage.isNotEmpty() &&
             (googleLineage.size != 1 || googleHandoffAuthorization == null || googleHandoffAuthorization.origin !in googleLineage)) {
             mutableState.update { it.copy(errorMessage = "Google handoff is stale or changed. Select the source again and confirm local processing.") }
@@ -482,18 +504,18 @@ internal class ChatViewModel(
             mutableState.update { it.copy(errorMessage = "Google handoff no longer matches this draft. Select the source again.") }
             return
         }
-        pendingLocalDemoGoogleHandoffAuthorization = null
+        if (retrySource == null) pendingLocalDemoGoogleHandoffAuthorization = null
         val conversationId = snapshot.conversation.id
         val userMessage = ChatMessage(UUID.randomUUID().toString(), MessageRole.USER, messageText, nextMessageTime(snapshot.conversation), status = "PENDING",
             origin = DataOrigin.USER_AUTHORED, conversationId = conversationId,
-            sourceLineage = snapshot.editorSourceLineage.ifEmpty { setOf(DataOrigin.UNKNOWN) })
+            sourceLineage = sourceLineage.ifEmpty { setOf(DataOrigin.UNKNOWN) })
         activeMessageId = userMessage.id
         mutableState.update {
             it.copy(
                 conversation = it.conversation.copy(messages = it.conversation.messages + userMessage),
-                editorValue = TextFieldValue(),
-                editorSourceLineage = emptySet(),
-                editorInputGeneration = it.editorInputGeneration + 1,
+                editorValue = if (retrySource == null) TextFieldValue() else it.editorValue,
+                editorSourceLineage = if (retrySource == null) emptySet() else it.editorSourceLineage,
+                editorInputGeneration = if (retrySource == null) it.editorInputGeneration + 1 else it.editorInputGeneration,
                 isLoading = true,
                 isFinalizing = false,
                 errorMessage = null,
@@ -663,14 +685,28 @@ internal class ChatViewModel(
                 refreshHistory()
             } catch (_: TimeoutCancellationException) {
                 markUnknown(userMessage, conversationId, "The request timed out. Its remote outcome is unknown; retry explicitly.")
+            } catch (cancelled: PreDispatchModelChatCancellation) {
+                markFailed(userMessage, conversationId,
+                    "Request cancelled before dispatch; no provider request was sent.", retryable = true)
             } catch (cancelled: CancellationException) {
                 if (!turnFinalized) {
                     withContext(NonCancellable) { markUnknown(userMessage, conversationId, "Request cancelled. A transmitted request may still have completed remotely.") }
                 }
+            } catch (failure: PreDispatchModelChatFailure) {
+                markFailureOrUnknown(userMessage, conversationId, failure.message ?: "The request was rejected before dispatch.", retryable = true)
+            } catch (failure: ProviderModelChatFailure) {
+                if (failure.mayHaveDispatched) {
+                    markUnknown(userMessage, conversationId,
+                        failure.message ?: "The remote outcome is uncertain. Check Usage before sending again.")
+                } else {
+                    markFailureOrUnknown(userMessage, conversationId,
+                        failure.message ?: "The request was rejected before dispatch.", retryable = true)
+                }
             } catch (failure: ModelChatFailure) {
                 markFailureOrUnknown(userMessage, conversationId, failure.message ?: "The model request failed.")
             } catch (_: UsageLimitExceededException) {
-                markFailureOrUnknown(userMessage, conversationId, "ローカルの日次または月次Soft Limitを超えました。設定で上限を確認してください。")
+                markFailureOrUnknown(userMessage, conversationId,
+                    "ローカルの日次または月次Soft Limitを超えました。設定で上限を確認してください。", retryable = true)
             } catch (_: Exception) {
                 markFailureOrUnknown(userMessage, conversationId, "Demo response failed. Please try again.")
             } finally {
@@ -701,7 +737,8 @@ internal class ChatViewModel(
                 it.editorInputGeneration + 1
             },
             isLoading = false, isFinalizing = false, showingHistory = false,
-            isRestoring = false, errorMessage = null, statusMessage = null) }
+            isRestoring = false, errorMessage = null, statusMessage = null,
+            retryableFailedMessageIds = emptySet()) }
     }
 
     fun showHistory() {
@@ -892,11 +929,13 @@ internal class ChatViewModel(
             val persistenceWarning = if (statusPersisted) null else
                 "The saved history status for this message could not be updated; reopen history to reconcile."
             mutableState.update { current ->
+                val retryableIds = current.retryableFailedMessageIds - message.id
                 val warnings = current.historyPersistenceWarnings.toMutableMap().apply {
                     if (persistenceWarning == null) remove(message.id) else put(message.id, persistenceWarning)
                 }
                 if (current.conversation.id != conversationId) {
-                    if (warnings == current.historyPersistenceWarnings) current else current.copy(historyPersistenceWarnings = warnings)
+                    if (warnings == current.historyPersistenceWarnings && retryableIds == current.retryableFailedMessageIds) current
+                    else current.copy(historyPersistenceWarnings = warnings, retryableFailedMessageIds = retryableIds)
                 } else {
                     val ownsActiveRequest = activeMessageId == message.id
                     current.copy(
@@ -906,21 +945,41 @@ internal class ChatViewModel(
                             .map { if (it.id == message.id) it.copy(status = "OUTCOME_UNKNOWN") else it }),
                         errorMessage = if (ownsActiveRequest && statusPersisted) reason else current.errorMessage,
                         historyPersistenceWarnings = warnings,
+                        retryableFailedMessageIds = retryableIds,
                     )
                 }
             }
         }
     }
-    private suspend fun markFailureOrUnknown(message: ChatMessage, conversationId: String, reason: String) {
+    private fun isRetryEligible(message: ChatMessage, state: ChatUiState): Boolean =
+        !state.isLoading && !state.isFinalizing && !state.isRestoring && !state.showingHistory &&
+            message.id !in state.historyPersistenceWarnings &&
+            message.id in state.retryableFailedMessageIds &&
+            message.conversationId == state.conversation.id &&
+            message.role == MessageRole.USER && message.status == "FAILED" &&
+            message.origin == DataOrigin.USER_AUTHORED &&
+            message.sourceLineage == setOf(DataOrigin.USER_AUTHORED)
+
+    private suspend fun markFailureOrUnknown(
+        message: ChatMessage,
+        conversationId: String,
+        reason: String,
+        retryable: Boolean = false,
+    ) {
         if (currentCoroutineContext().isActive) {
-            markFailed(message, conversationId, reason)
+            markFailed(message, conversationId, reason, retryable)
         } else {
             withContext(NonCancellable) {
                 markUnknown(message, conversationId, "Request cancelled. A transmitted request may still have completed remotely.")
             }
         }
     }
-    private suspend fun markFailed(message: ChatMessage, conversationId: String, reason: String = "Demo response failed. Please try again.") {
+    private suspend fun markFailed(
+        message: ChatMessage,
+        conversationId: String,
+        reason: String = "Demo response failed. Please try again.",
+        retryable: Boolean = false,
+    ) {
         val ownsActiveRequest = activeMessageId == message.id && mutableState.value.conversation.id == conversationId
         if (ownsActiveRequest) {
             finalizingMessageIds += message.id
@@ -940,6 +999,9 @@ internal class ChatViewModel(
                 val persistenceWarning = if (statusPersisted) null else
                     "The failure status for this message could not be saved; reopen history to check the saved record."
                 mutableState.update { current ->
+                    val retryableIds = current.retryableFailedMessageIds.toMutableSet().apply {
+                        if (statusPersisted && retryable) add(message.id) else remove(message.id)
+                    }
                     val warnings = current.historyPersistenceWarnings.toMutableMap().apply {
                         if (persistenceWarning == null) remove(message.id) else put(message.id, persistenceWarning)
                     }
@@ -954,6 +1016,7 @@ internal class ChatViewModel(
                                 .map { if (it.id == message.id) it.copy(status = "FAILED") else it }),
                             errorMessage = if (stillOwnsActiveRequest) reason else current.errorMessage,
                             historyPersistenceWarnings = warnings,
+                            retryableFailedMessageIds = retryableIds,
                         )
                     }
                 }
@@ -1586,6 +1649,12 @@ internal fun ChatScreen(
                                 Text(if (message.role == MessageRole.USER) "あなた · ${message.status}" else if (diagnosticOnly) "Mock AI応答" else "デモ応答",
                                     style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                                 Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                                if (chatViewModel.canRetryFailedMessage(message.id)) {
+                                    TextButton(
+                                        onClick = { chatViewModel.retryFailedMessage(message.id) },
+                                        modifier = Modifier.testTag("chat_retry_${message.id}"),
+                                    ) { Text("このメッセージを再試行") }
+                                }
                             }
                         }
                     }

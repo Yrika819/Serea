@@ -204,6 +204,12 @@ jobs:
           - case_name: native-memory-process-death
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
             mode: native-memory-process-death
+          - case_name: native-memory-process-death-16k
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: native-memory-process-death
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
           - case_name: memory-management-api
             test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
             mode: instrumentation

@@ -5,9 +5,14 @@ token="${1:?campaign token required}"
 evidence="${2:?evidence directory required}"
 [[ "$token" =~ ^[A-Za-z0-9-]{1,120}$ ]]
 [[ "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]]
+expected_page_size="${SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE:-4096}"
+case "$expected_page_size" in
+  4096|16384) ;;
+  *) echo 'Unsupported expected Android page size; allowed values are 4096 and 16384.' >&2; exit 2 ;;
+esac
 source "$(dirname "$0")/assert_disposable_android_emulator.sh"
 [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
-[[ "$(adb shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
+[[ "$(adb shell getconf PAGE_SIZE | tr -d '\r')" == "$expected_page_size" ]]
 package='app.serea.android.isolated'
 receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
 action='app.serea.android.action.PROCESS_DEATH_HARNESS'

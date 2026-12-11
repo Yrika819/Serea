@@ -73,21 +73,51 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('Unsupported expected Android page size', result.stderr)
 
-    def test_ci_has_a_verified_core_loopback_probe_on_api35_16kb(self):
+    def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
+        native_script = (ROOT / 'tools/run_android_synthetic_native_process_death.sh').read_text()
         verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
-        method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
-        self.assertIn('case_name: core-loopback-16k', workflow)
-        self.assertIn('system_image_target: google_apis_ps16k', workflow)
-        self.assertIn('expected_page_size: 16384', workflow)
-        self.assertIn(method, script)
+        loopback_method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
+        death_method = 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'
+        for case_name, method in (
+            ('core-loopback-16k', loopback_method),
+            ('native-memory-process-death-16k', death_method),
+        ):
+            self.assertIn(f'case_name: {case_name}', workflow)
+            row = workflow.split(f'case_name: {case_name}', 1)[1].split('case_name:', 1)[0]
+            self.assertIn(method, row)
+            self.assertIn('page_size_label: 16KB', row)
+            self.assertIn('expected_page_size: 16384', row)
+            self.assertIn('system_image_target: google_apis_ps16k', row)
+        self.assertIn(loopback_method, script)
+        self.assertIn(death_method, script)
         self.assertIn('EmbeddedCoreCloudChatIntegrationTest;', verifier)
         self.assertIn('fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage', verifier)
-        row = workflow.split('case_name: core-loopback-16k', 1)[1].split('case_name:', 1)[0]
-        self.assertIn(method, row)
+        self.assertIn('EmbeddedCoreChatHistoryIntegrationTest;', verifier)
+        self.assertIn('completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply', verifier)
         self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', workflow)
         self.assertIn('expected_page_size', script)
+        self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', native_script)
+        self.assertIn('expected_page_size', native_script)
+
+    def test_native_process_death_rejects_unsupported_page_size_before_adb(self):
+        script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'
+        environment = dict(
+            os.environ,
+            GITHUB_ACTIONS='true',
+            SEREA_DISPOSABLE_CI_EMULATOR='1',
+            SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE='8192',
+            PATH='/nonexistent',
+        )
+        result = subprocess.run(
+            ['/bin/bash', str(script), 's1b1234567890', str(ROOT / 'tmp-evidence')],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Unsupported expected Android page size', result.stderr)
 
     def test_process_death_refuses_non_ci_and_invalid_tokens_before_adb(self):
         script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'

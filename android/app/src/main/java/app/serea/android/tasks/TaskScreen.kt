@@ -89,7 +89,7 @@ fun TaskScreen(viewModel: TaskViewModel) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val needsTimedReminder = state.tasks.any { TaskDeadlineReminderPlanner.plan(it, state.now) != null }
+    val needsTimedReminder = state.tasks.any(TaskDeadlineReminderPlanner::hasTimedDeadline)
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

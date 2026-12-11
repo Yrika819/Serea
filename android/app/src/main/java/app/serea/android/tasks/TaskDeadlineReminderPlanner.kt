@@ -18,6 +18,10 @@ data class TaskDeadlineReminderPlan(
 object TaskDeadlineReminderPlanner {
     internal fun hasExistingDatabaseFile(databaseFile: File): Boolean = databaseFile.isFile
 
+    /** Includes overdue tasks so a disabled-notification warning remains visible after a missed alert. */
+    fun hasTimedDeadline(task: Task): Boolean =
+        task.status == TaskStatus.TODO && task.dueDate != null && task.dueTime != null
+
     fun plan(task: Task, now: Instant): TaskDeadlineReminderPlan? {
         if (task.status != TaskStatus.TODO) return null
         val deadline = task.dueInstantOrNull() ?: return null

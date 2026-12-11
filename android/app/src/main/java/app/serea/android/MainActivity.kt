@@ -600,14 +600,11 @@ internal class ChatViewModel(
                 } else {
                     baseRequest.copy(memoryDispatchAuthorization = memoryAuthorization)
                 }
+                val streamBuffer = ChatStreamDeltaBuffer()
                 val reply = try {
                     withTimeout(request.timeoutMillis) {
                         modelChat.send(request) { delta ->
-                            if (delta.isNotEmpty()) mutableState.update { current ->
-                                val preview = current.streamingPreview
-                                if (current.conversation.id != conversationId || preview?.sendId != userMessage.id) current
-                                else current.copy(streamingPreview = preview.copy(text = preview.text + delta))
-                            }
+                            streamBuffer.append(delta)?.let { publishStreamingDelta(conversationId, userMessage.id, it) }
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -617,6 +614,7 @@ internal class ChatViewModel(
                     memoryAuthorization?.cancel()
                     throw failure
                 }
+                streamBuffer.flush()?.let { publishStreamingDelta(conversationId, userMessage.id, it) }
                 if (memoryAuthorization != null && !memoryAuthorization.crossedBoundary() &&
                     !memoryAuthorization.wasOmitted()) {
                     memoryAuthorization.cancel()
@@ -951,6 +949,15 @@ internal class ChatViewModel(
     private fun nextMessageTime(conversation: Conversation): Instant = maxOf(
         Instant.now(), (conversation.messages.maxOfOrNull { it.createdAt } ?: Instant.EPOCH).plusMillis(1),
     )
+    private fun publishStreamingDelta(conversationId: String, sendId: String, delta: String) {
+        if (delta.isEmpty()) return
+        mutableState.update { current ->
+            val preview = current.streamingPreview
+            if (current.conversation.id != conversationId || preview?.sendId != sendId) current
+            else current.copy(streamingPreview = preview.copy(text = preview.text + delta))
+        }
+    }
+
     private suspend fun markUnknown(message: ChatMessage, conversationId: String, reason: String) {
         withContext(NonCancellable) {
             val statusPersisted = tryPersistUnknownStatus(message.id, conversationId)

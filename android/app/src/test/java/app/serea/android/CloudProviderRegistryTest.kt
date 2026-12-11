@@ -537,6 +537,31 @@ class CloudProviderRegistryTest {
         assertEquals(2, provider.sendCount)
     }
 
+    @Test fun cloudChatAdapterPreservesPossibleProviderDispatchForRetrySafety() = runBlocking {
+        val provider = SyntheticProvider("synthetic-a", setOf("user"), destination = ollamaDestination)
+            .apply { failAfterDispatch = true }
+        val modelId = "synthetic-a/model-v1"
+        val base = request(modelId, "dispatch-uncertain")
+        val approvedContract = requireNotNull(base.egressContract).copy(
+            destination = provider.destination,
+            selectedModelId = modelId,
+            plannedBodySourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val routed = base.copy(selectedModelId = modelId, egressContract = approvedContract)
+        val port = CloudProviderModelChatPort(
+            catalog(), CloudProviderRegistry(listOf(provider), setOf("synthetic-a")),
+            clock = { now }, enabled = true,
+        )
+
+        val failure = try {
+            port.send(routed)
+            null
+        } catch (caught: ProviderModelChatFailure) { caught }
+
+        assertTrue("A dispatched provider failure must retain its uncertain outcome.", failure?.mayHaveDispatched == true)
+        assertEquals(1, provider.sendCount)
+    }
+
     @Test fun modelAndProviderOutputLimitsRejectBeforeReservationOrDispatch() = runBlocking {
         val a = SyntheticProvider("synthetic-a", setOf("user"), maxOutputTokens = 16)
         val b = SyntheticProvider("synthetic-b", setOf("user"), maxOutputTokens = 128)

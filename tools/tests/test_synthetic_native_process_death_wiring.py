@@ -60,6 +60,34 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('native-process-death-status.txt', native_script)
         self.assertIn('verify_cloud_core_probe_apks.py', workflow)
 
+    def test_cloud_core_ci_rejects_unsupported_page_size_before_adb(self):
+        script = ROOT / 'tools/run_android_cloud_core_probe_ci.sh'
+        environment = dict(
+            os.environ,
+            SEREA_CLOUD_CORE_METHOD='app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage',
+            SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE='8192',
+            SEREA_CLOUD_PROBE_MODE='instrumentation',
+            PATH='/nonexistent',
+        )
+        result = subprocess.run(['/bin/bash', str(script)], env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Unsupported expected Android page size', result.stderr)
+
+    def test_ci_has_an_exact_embedded_core_owner_test_on_api35_16kb(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
+        verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
+        method = 'app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement'
+        self.assertIn('case_name: core-adapter-owner-16k', workflow)
+        self.assertIn('system_image_target: google_apis_ps16k', workflow)
+        self.assertIn('expected_page_size: 16384', workflow)
+        self.assertIn(method, workflow)
+        self.assertIn(method, script)
+        self.assertIn('EmbeddedCoreAdapterTest;', verifier)
+        self.assertIn('processOwnerSurvivesAdapterReplacement', verifier)
+        self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', workflow)
+        self.assertIn('expected_page_size', script)
+
     def test_process_death_refuses_non_ci_and_invalid_tokens_before_adb(self):
         script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'
         with tempfile.TemporaryDirectory() as evidence:

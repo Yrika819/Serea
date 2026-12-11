@@ -188,7 +188,7 @@ jobs:
             android/app/schemas/**/*.json
 
   android-cloud-core-loopback:
-    name: Android Embedded Core Runtime (${{ matrix.case_name }}) (API 35 / 4KB)
+    name: Android Embedded Core Runtime (${{ matrix.case_name }}) (API 35 / ${{ matrix.page_size_label || '4KB' }})
     needs: [android-changes, android-build, android-host-probe]
     if: needs.android-changes.outputs.android == 'true' && needs.android-build.result == 'success' && needs.android-host-probe.result == 'success'
     strategy:
@@ -213,6 +213,12 @@ jobs:
           - case_name: formal-memory-process-death
             test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
             mode: formal-memory-process-death
+          - case_name: core-adapter-owner-16k
+            test_method: app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -231,8 +237,8 @@ jobs:
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools emulator
-      - name: Install API 35, build tools, and pinned NDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'system-images;android-35;google_apis;x86_64'
+      - name: Install API 35, build tools, pinned NDK, and the selected page-size image
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'system-images;android-35;${{ matrix.system_image_target || 'google_apis' }};x86_64'
       - name: Install Android Rust targets and pinned build tools
         run: |
           set -euo pipefail
@@ -292,13 +298,14 @@ jobs:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
           SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
           SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
+          SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE: ${{ matrix.expected_page_size || 4096 }}
           SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
         timeout-minutes: 45
         with:
           api-level: 35
-          target: google_apis
+          target: ${{ matrix.system_image_target || 'google_apis' }}
           arch: x86_64
-          profile: pixel_7
+          profile: ${{ matrix.emulator_profile || 'pixel_7' }}
           emulator-boot-timeout: 900
           disable-linux-hw-accel: false
           working-directory: android

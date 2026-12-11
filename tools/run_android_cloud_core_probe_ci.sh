@@ -6,7 +6,8 @@ case "$method" in
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
   'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\
-  'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement') ;;
+  'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement'|\
+  'app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement') ;;
   *) echo 'Refusing a method outside the exact CI allowlist.' >&2; exit 2 ;;
 esac
 mode="${SEREA_CLOUD_PROBE_MODE:-instrumentation}"
@@ -17,6 +18,12 @@ case "$mode" in
   formal-memory-process-death)
     [[ "$method" == 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement' ]] || exit 2 ;;
   *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
+esac
+expected_page_size="${SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE:-4096}"
+case "$expected_page_size" in
+  4096) profile='api35-4k' ;;
+  16384) profile='api35-16k' ;;
+  *) echo 'Unsupported expected Android page size; allowed values are 4096 and 16384.' >&2; exit 2 ;;
 esac
 target_package='app.serea.android.isolated'
 test_package='app.serea.android.isolated.test'
@@ -37,7 +44,7 @@ fi
 serial="${devices[0]}"
 adb -s "$serial" wait-for-device
 [[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
-[[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
+[[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == "$expected_page_size" ]]
 
 source "$GITHUB_WORKSPACE/tools/android_emulator_lifecycle.sh"
 if ! serea_restart_adbd_and_require_root "$serial" "$evidence/adb-root.txt" 5; then
@@ -96,8 +103,8 @@ finish() {
   else
     adb -s "$serial" logcat -d -v threadtime > "$evidence/logcat.txt" 2>&1
   fi
-  printf 'exit_code=%s\nserial=%s\nprofile=api35-4k\nmode=%s\nmethod=%s\n' \
-    "$result" "$serial" "$mode" "$method" > "$evidence/runtime-summary.txt"
+  printf 'exit_code=%s\nserial=%s\nprofile=%s\nexpected_page_size=%s\nmode=%s\nmethod=%s\n' \
+    "$result" "$serial" "$profile" "$expected_page_size" "$mode" "$method" > "$evidence/runtime-summary.txt"
   exit "$result"
 }
 trap finish EXIT
@@ -121,6 +128,7 @@ expected = {
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
     "app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration",
     "app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement",
+    "app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement",
 }
 if set(record["methods"]) != expected:
     raise SystemExit("Provenance methods differ from the exact Cloud/Core/Memory integration allowlist")

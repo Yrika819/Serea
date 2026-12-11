@@ -7,7 +7,7 @@ import org.junit.Test
 class ChatStreamDeltaBufferTest {
     @Test fun rapidProviderPiecesCoalesceUntilTheNextPublishInterval() {
         var now = 1_000L
-        val buffer = ChatStreamDeltaBuffer(nowMs = { now }, minimumIntervalMs = 50)
+        val buffer = ChatStreamDeltaBuffer(nowMillis = { now }, minimumPublishIntervalMillis = 50)
 
         assertEquals("first", buffer.append("first"))
         assertNull(buffer.append(" "))
@@ -20,7 +20,7 @@ class ChatStreamDeltaBufferTest {
 
     @Test fun completionFlushesTheFinalCoalescedDeltaExactlyOnce() {
         var now = 2_000L
-        val buffer = ChatStreamDeltaBuffer(nowMs = { now }, minimumIntervalMs = 50)
+        val buffer = ChatStreamDeltaBuffer(nowMillis = { now }, minimumPublishIntervalMillis = 50)
 
         assertEquals("A", buffer.append("A"))
         assertNull(buffer.append("B"))

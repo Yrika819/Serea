@@ -56,7 +56,7 @@ internal class AndroidTaskDeadlineReminderIndex(context: Context, private val ci
             check(editor.remove(KEY_PLANS).commit()) { "Task reminder index could not be persisted." }
             return
         }
-        val plaintext = plans.joinToString("\\n") { "${it.taskId}|${it.taskRevision}|${it.triggerAtEpochMillis}" }
+        val plaintext = plans.joinToString("\n") { "${it.taskId}|${it.taskRevision}|${it.triggerAtEpochMillis}" }
             .toByteArray(Charsets.UTF_8)
         val encrypted = cipher.encrypt(CIPHER_RECORD_ID, plaintext)
         check(editor.putString(KEY_PLANS, encrypted).commit()) { "Task reminder index could not be persisted." }

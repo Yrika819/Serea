@@ -7,13 +7,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.Instant
 import org.junit.Assert.assertFalse
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class TaskDeadlineReminderPermissionTest {
     @Test fun revokedNotificationPermissionNeverReportsAnAlertAsDelivered() {
-        if (Build.VERSION.SDK_INT < 33) return
+        assumeTrue("POST_NOTIFICATIONS runtime permission exists on API 33+.", Build.VERSION.SDK_INT >= 33)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val packageName = context.packageName

@@ -40,27 +40,31 @@ phase() {
 }
 
 phase campaign-consume
-before="$(adb shell pidof "$package" | tr -d '\r' | xargs)"
-[[ "$before" =~ ^[0-9]+$ ]]
 seed_request="native-native-memory-seed-${run_id}"
-# This broadcast intentionally terminates its own isolated target after native save and before Room ack.
+# The seed broadcast may relaunch a cached process; capture the PID at the native-save boundary,
+# not from the earlier campaign-consume process, which the OS may reclaim under memory pressure.
 adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
   --es phase native-memory-seed --es token "$token" --es requestId "$seed_request" \
   2>&1 | sed "s/$token/[REDACTED]/g" > "$evidence/native-seed-broadcast.txt" || true
-saved=0
+seed_pid=''
+seed_log=''
 for _ in $(seq 1 45); do
-  if adb logcat -d -s SereaNativeDeath:V | grep -F "NATIVE_SAVED:$seed_request" >/dev/null; then saved=1; break; fi
-  if adb logcat -d -s SereaProcessDeath:V | grep -F "FAIL:$token:native-memory-seed:$seed_request:" >/dev/null; then break; fi
+  seed_log="$(adb logcat -d -s SereaNativeDeath:V 2>/dev/null | grep -F "NATIVE_SAVED:$seed_request:" | tail -n 1)" || seed_log=''
+  seed_pid="${seed_log##*:}"
+  if [[ "$seed_pid" =~ ^[0-9]+$ ]]; then break; fi
+  if adb logcat -d -s SereaProcessDeath:V 2>/dev/null | grep -F "FAIL:$token:native-memory-seed:$seed_request:" >/dev/null; then break; fi
   sleep 1
 done
-[[ "$saved" == 1 ]] || { echo 'Native-save boundary not observed' >&2; exit 1; }
-for _ in $(seq 1 30); do
-  after="$(adb shell pidof "$package" 2>/dev/null | tr -d '\r' | xargs || true)"
-  [[ "$after" != "$before" ]] && break
-  sleep 1
-done
-[[ "$after" != "$before" ]] || { echo 'Original target process survived the termination boundary' >&2; exit 1; }
+[[ "$seed_pid" =~ ^[0-9]+$ ]] || { echo 'Native-save boundary/PID not observed' >&2; exit 1; }
+printf '%s\n' "$seed_log" | sed "s/$token/[REDACTED]/g" > "$evidence/native-memory-seed-native-log.txt"
 phase native-memory-verify
-after_verify="$(adb shell pidof "$package" | tr -d '\r' | xargs)"
-[[ "$after_verify" =~ ^[0-9]+$ && "$after_verify" != "$before" ]]
-printf 'PASS native-save-before-ack process restart and retry\noriginal_pid=%s\nrecovery_pid=%s\n' "$before" "$after_verify" > "$evidence/native-process-death-status.txt"
+verify_request="native-native-memory-verify-${run_id}"
+recovery_log="$(adb logcat -d -s SereaNativeDeath:V 2>/dev/null | grep -F "NATIVE_RECOVERED:$verify_request:" | tail -n 1)" || recovery_log=''
+recovery_pid="${recovery_log##*:}"
+[[ "$recovery_pid" =~ ^[0-9]+$ && "$recovery_pid" != "$seed_pid" ]] || {
+  echo 'Native memory verification did not report a different recovery process.' >&2
+  exit 1
+}
+printf '%s\n' "$recovery_log" | sed "s/$token/[REDACTED]/g" > "$evidence/native-memory-verify-native-log.txt"
+printf 'PASS native-save-before-ack process restart and retry\nseed_pid=%s\nrecovery_pid=%s\n' \
+  "$seed_pid" "$recovery_pid" > "$evidence/native-process-death-status.txt"

@@ -77,6 +77,7 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
         native_script = (ROOT / 'tools/run_android_synthetic_native_process_death.sh').read_text()
+        native_harness = (ROOT / 'android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticNativeProcessDeathHarness.kt').read_text()
         verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
         loopback_method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
         death_method = 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'
@@ -100,6 +101,11 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('expected_page_size', script)
         self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', native_script)
         self.assertIn('expected_page_size', native_script)
+        self.assertIn('seed_pid="${seed_log##*:}"', native_script)
+        self.assertIn('recovery_pid="${recovery_log##*:}"', native_script)
+        self.assertNotIn('before="$(adb shell pidof', native_script)
+        self.assertIn('NATIVE_SAVED:$requestId:${Process.myPid()}', native_harness)
+        self.assertIn('NATIVE_RECOVERED:$requestId:${Process.myPid()}', native_harness)
         self.assertIn('"$method" "$mode" "$expected_page_size"', script)
         self.assertIn('run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${expected_page_size}"', native_script)
 
@@ -154,9 +160,6 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
             if version.returncode != 0:
                 if platform.system() == 'Darwin':
                     self.skipTest('macOS Bash 3 mock process-death loop is unreliable; Linux CI exercises the real Bash 5 guard')
-                # Bash 3 cannot execute the real guard's mapfile. Exercise only the
-                # host state machine with an explicit test double; Linux CI still
-                # executes the real guard with Bash 5, and guard refusal is tested above.
                 script = root / production_script.name
                 script.write_text(production_script.read_text().replace('sleep 1', ':'))
                 (root / 'assert_disposable_android_emulator.sh').write_text(
@@ -172,16 +175,24 @@ if [ "$1" = "shell" ] && [ "$2" = "getprop" ]; then
 fi
 if [ "$1" = "shell" ] && [ "$2" = "getconf" ]; then echo 4096; exit 0; fi
 if [ "$1" = "shell" ] && [ "$2" = "pidof" ]; then
-  if [ -f "$MOCK_STATE" ] && [ "$MOCK_CASE" != "same-pid" ]; then echo 456; else echo 123; fi; exit 0
+  [ -f "$MOCK_STATE" ] || exit 1
+  if [ "$MOCK_CASE" = "same-pid" ]; then echo 123; else echo 456; fi
+  exit 0
 fi
 if [ "$1" = "shell" ] && [ "$2" = "am" ]; then
-  case "$*" in *'phase native-memory-seed'*) : > "$MOCK_STATE";; esac
+  case "$*" in *'phase native-memory-seed'*) : > "$MOCK_STATE";; *'phase native-memory-verify'*) : > "$MOCK_VERIFY";; esac
   echo "$*" >> "$MOCK_BROADCASTS"; exit 0
 fi
 if [ "$1" = "logcat" ]; then
   case "$*" in
-    *SereaNativeDeath*) [ -f "$MOCK_STATE" ] && [ "$MOCK_CASE" != "missing-boundary" ] && echo 'NATIVE_SAVED:native-native-memory-seed-123-1';;
-    *SereaProcessDeath*) echo 'PASS:fixture-token:campaign-consume:native-campaign-consume-123-1'; echo 'PASS:fixture-token:native-memory-verify:native-native-memory-verify-123-1';;
+    *SereaNativeDeath*)
+      if [ -f "$MOCK_STATE" ] && [ "$MOCK_CASE" != "missing-boundary" ]; then
+        echo 'NATIVE_SAVED:native-native-memory-seed-123-1-4096:123'
+        if [ -f "$MOCK_VERIFY" ]; then
+          if [ "$MOCK_CASE" = "same-pid" ]; then echo 'NATIVE_RECOVERED:native-native-memory-verify-123-1-4096:123'; else echo 'NATIVE_RECOVERED:native-native-memory-verify-123-1-4096:456'; fi
+        fi
+      fi;;
+    *SereaProcessDeath*) echo 'PASS:fixture-token:campaign-consume:native-campaign-consume-123-1-4096'; echo 'PASS:fixture-token:native-memory-verify:native-native-memory-verify-123-1-4096';;
   esac
   exit 0
 fi
@@ -195,22 +206,26 @@ exit 2
                 evidence = root / scenario
                 evidence.mkdir()
                 state = root / f'{scenario}.state'
+                verify_state = root / f'{scenario}.verify'
                 broadcasts = root / f'{scenario}.broadcasts'
                 environment = dict(os.environ, CI='true', GITHUB_ACTIONS='true', GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1',
                                    SEREA_DISPOSABLE_CI_EMULATOR='1', EXPECTED_API_LEVEL='35', ANDROID_SERIAL='',
-                                   MOCK_STATE=str(state), MOCK_BROADCASTS=str(broadcasts), MOCK_CASE=scenario,
+                                   MOCK_STATE=str(state), MOCK_VERIFY=str(verify_state), MOCK_BROADCASTS=str(broadcasts), MOCK_CASE=scenario,
                                    PATH=f'{root}:/usr/bin:/bin:/usr/sbin:/sbin')
                 result = subprocess.run(['/bin/bash', str(script), 'fixture-token', str(evidence)], env=environment, capture_output=True, text=True, timeout=20)
                 if scenario == 'success':
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn('original_pid=123', (evidence / 'native-process-death-status.txt').read_text())
+                    self.assertIn('seed_pid=123', (evidence / 'native-process-death-status.txt').read_text())
                     self.assertIn('recovery_pid=456', (evidence / 'native-process-death-status.txt').read_text())
                     for path in evidence.iterdir():
                         self.assertNotIn('fixture-token', path.read_text())
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((evidence / 'native-process-death-status.txt').exists())
-                    self.assertNotIn('phase native-memory-verify', broadcasts.read_text())
+                    if scenario == 'missing-boundary':
+                        self.assertNotIn('phase native-memory-verify', broadcasts.read_text())
+                    else:
+                        self.assertIn('phase native-memory-verify', broadcasts.read_text())
 
     def test_unknown_or_mismatched_probe_mode_is_rejected(self):
         script = ROOT / 'tools/run_android_cloud_core_probe_ci.sh'

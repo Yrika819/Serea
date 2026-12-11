@@ -285,7 +285,7 @@ class TaskScreenTest {
         compose.waitUntil(5_000) { !viewModel.state.value.saving }
 
         compose.waitUntil(5_000) { runBlocking { repository.get("00000000-0000-0000-0000-000000000001")?.title == "Task A saved" } }
-        compose.onNodeWithTag("task_operation_notice").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("task_operation_notice").assertIsDisplayed()
         compose.onNodeWithTag("task_operation_notice").assertTextContains("保存が完了しました。", substring = true)
         compose.waitUntil(5_000) {
             val config = compose.onNodeWithTag("task_title").fetchSemanticsNode().config
@@ -316,7 +316,7 @@ class TaskScreenTest {
         compose.onNodeWithTag("task_title").performTextInput("Task B newer draft")
         repository.allowUpdate!!.complete(Unit)
         compose.waitUntil(5_000) { !viewModel.state.value.saving }
-        compose.onNodeWithTag("task_operation_notice").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("task_operation_notice").assertIsDisplayed()
         compose.onNodeWithTag("task_operation_notice").assertTextContains("保存に失敗しました", substring = true)
         assertTrue(viewModel.state.value.operationNoticeIsError)
         val newerDraft = compose.onNodeWithTag("task_title").fetchSemanticsNode().config

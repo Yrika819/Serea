@@ -287,32 +287,9 @@ private fun TaskEditorDialog(
         title = { Text(if (task == null) "新しいタスク" else "タスクを編集") },
         text = {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 420.dp).imePadding()
-                    .verticalScroll(rememberScrollState()).testTag("task_editor_scroll"),
+                Modifier.fillMaxWidth().heightIn(max = 420.dp).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedTextField(draft.title, { onDraftChange(draft.copy(title = it)); titleError = null }, enabled = !editorSaving, label = { Text("タイトル") }, isError = titleError != null, supportingText = titleError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_title"))
-                OutlinedTextField(draft.description, { onDraftChange(draft.copy(description = it)) }, enabled = !editorSaving, label = { Text("説明・メモ") }, modifier = Modifier.fillMaxWidth().testTag("task_description"))
-                TextButton(onClick = { priorityExpanded = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_priority")) { Text("優先度: ${priorityLabel(TaskPriority.valueOf(draft.priorityName))}") }
-                DropdownMenu(expanded = priorityExpanded, onDismissRequest = { priorityExpanded = false }) {
-                    TaskPriority.entries.forEach { item -> DropdownMenuItem(text = { Text(priorityLabel(item)) }, enabled = !editorSaving, onClick = { onDraftChange(draft.copy(priorityName = item.name)); priorityExpanded = false }) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(draft.dueDate, { onDraftChange(draft.copy(dueDate = it)); clearDateErrors() }, enabled = !editorSaving, label = { Text("期限日（YYYY-MM-DD）") }, isError = dateError != null, supportingText = dateError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_date"))
-                    TextButton(onClick = { datePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_date_picker_open")) { Text("日付を選択") }
-                }
-                Text(if (draft.dueDate.isBlank()) "日付のみの期限にもできます。" else "時刻を空欄にすると、この日付の終日タスクになります。", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(draft.dueTime, { onDraftChange(draft.copy(dueTime = it)); timeError = null }, enabled = !editorSaving, label = { Text("期限時刻（24時間制・任意）") }, isError = timeError != null, supportingText = timeError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_time"))
-                    TextButton(onClick = { timePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_time_picker_open")) { Text("時刻を選択") }
-                }
-                if (draft.dueDate.isNotBlank()) {
-                    OutlinedTextField(draft.timeZoneId, { onDraftChange(draft.copy(timeZoneId = it)); zoneError = null }, enabled = !editorSaving, label = { Text("タイムゾーン（IANA）") }, isError = zoneError != null, supportingText = { Text(zoneError ?: "例: Asia/Tokyo。現在の候補: ${ZoneId.systemDefault().id}", Modifier.semantics { if (zoneError != null) liveRegion = LiveRegionMode.Polite }) }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_timezone"))
-                }
-                when {
-                    editorSaving -> Text("保存中です。画面を閉じても処理は続行します。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_saving"))
-                    mutationInFlight -> Text("別のタスク操作が完了するまで保存できません。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_waiting"))
-                }
                 operationNotice?.let { notice ->
                     Text(
                         notice,
@@ -320,7 +297,35 @@ private fun TaskEditorDialog(
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_operation_notice"),
                     )
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("task_editor_error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                Column(
+                    Modifier.fillMaxWidth().weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()).testTag("task_editor_scroll"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(draft.title, { onDraftChange(draft.copy(title = it)); titleError = null }, enabled = !editorSaving, label = { Text("タイトル") }, isError = titleError != null, supportingText = titleError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_title"))
+                    OutlinedTextField(draft.description, { onDraftChange(draft.copy(description = it)) }, enabled = !editorSaving, label = { Text("説明・メモ") }, modifier = Modifier.fillMaxWidth().testTag("task_description"))
+                    TextButton(onClick = { priorityExpanded = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_priority")) { Text("優先度: ${priorityLabel(TaskPriority.valueOf(draft.priorityName))}") }
+                    DropdownMenu(expanded = priorityExpanded, onDismissRequest = { priorityExpanded = false }) {
+                        TaskPriority.entries.forEach { item -> DropdownMenuItem(text = { Text(priorityLabel(item)) }, enabled = !editorSaving, onClick = { onDraftChange(draft.copy(priorityName = item.name)); priorityExpanded = false }) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(draft.dueDate, { onDraftChange(draft.copy(dueDate = it)); clearDateErrors() }, enabled = !editorSaving, label = { Text("期限日（YYYY-MM-DD）") }, isError = dateError != null, supportingText = dateError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_date"))
+                        TextButton(onClick = { datePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_date_picker_open")) { Text("日付を選択") }
+                    }
+                    Text(if (draft.dueDate.isBlank()) "日付のみの期限にもできます。" else "時刻を空欄にすると、この日付の終日タスクになります。", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(draft.dueTime, { onDraftChange(draft.copy(dueTime = it)); timeError = null }, enabled = !editorSaving, label = { Text("期限時刻（24時間制・任意）") }, isError = timeError != null, supportingText = timeError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_time"))
+                        TextButton(onClick = { timePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_time_picker_open")) { Text("時刻を選択") }
+                    }
+                    if (draft.dueDate.isNotBlank()) {
+                        OutlinedTextField(draft.timeZoneId, { onDraftChange(draft.copy(timeZoneId = it)); zoneError = null }, enabled = !editorSaving, label = { Text("タイムゾーン（IANA）") }, isError = zoneError != null, supportingText = { Text(zoneError ?: "例: Asia/Tokyo。現在の候補: ${ZoneId.systemDefault().id}", Modifier.semantics { if (zoneError != null) liveRegion = LiveRegionMode.Polite }) }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_timezone"))
+                    }
+                    when {
+                        editorSaving -> Text("保存中です。画面を閉じても処理は続行します。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_saving"))
+                        mutationInFlight -> Text("別のタスク操作が完了するまで保存できません。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_waiting"))
+                    }
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("task_editor_error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                }
             }
         },
         confirmButton = {

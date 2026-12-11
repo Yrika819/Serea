@@ -100,6 +100,8 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('expected_page_size', script)
         self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', native_script)
         self.assertIn('expected_page_size', native_script)
+        self.assertIn('"$method" "$mode" "$expected_page_size"', script)
+        self.assertIn('run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${expected_page_size}"', native_script)
 
     def test_native_process_death_rejects_unsupported_page_size_before_adb(self):
         script = ROOT / 'tools/run_android_synthetic_native_process_death.sh'

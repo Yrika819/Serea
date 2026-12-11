@@ -16,8 +16,8 @@ source "$(dirname "$0")/assert_disposable_android_emulator.sh"
 package='app.serea.android.isolated'
 receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
 action='app.serea.android.action.PROCESS_DEATH_HARNESS'
-run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
-[[ "$run_id" =~ ^[0-9]+-[0-9]+$ ]]
+run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${expected_page_size}"
+[[ "$run_id" =~ ^[0-9]+-[0-9]+-(4096|16384)$ ]]
 
 phase() {
   local phase="$1" request_id="native-${1}-${run_id}" logs

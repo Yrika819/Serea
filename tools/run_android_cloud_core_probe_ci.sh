@@ -136,7 +136,7 @@ adb -s "$serial" install --no-streaming "$target_apk" | tee "$evidence/install-t
 adb -s "$serial" install --no-streaming "$test_apk" | tee "$evidence/install-test.txt"
 [[ "$(adb -s "$serial" shell pm path "$target_package" | tr -d '\r')" == package:* ]]
 [[ "$(adb -s "$serial" shell pm path "$test_package" | tr -d '\r')" == package:* ]]
-campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s|%s' "$method" "$mode" | sha256sum | cut -c1-10)"
+campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s|%s|%s' "$method" "$mode" "$expected_page_size" | sha256sum | cut -c1-10)"
 if [[ "$mode" == native-memory-process-death ]]; then
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
     | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"

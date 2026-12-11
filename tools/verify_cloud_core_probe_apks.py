@@ -22,8 +22,6 @@ REQUIRED_METHODS = (
      "genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration"),
     ("Lapp/serea/android/SyntheticFormalMemoryRuntimeNativeIntegrationTest;",
      "formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement"),
-    ("Lapp/serea/android/core/EmbeddedCoreAdapterTest;",
-     "processOwnerSurvivesAdapterReplacement"),
 )
 METHODS = tuple(
     descriptor.replace("/", ".").removesuffix(";").removeprefix("L") + "#" + name

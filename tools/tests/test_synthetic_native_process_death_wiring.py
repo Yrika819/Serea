@@ -73,18 +73,19 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('Unsupported expected Android page size', result.stderr)
 
-    def test_ci_has_an_exact_embedded_core_owner_test_on_api35_16kb(self):
+    def test_ci_has_a_verified_core_loopback_probe_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
         verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
-        method = 'app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement'
-        self.assertIn('case_name: core-adapter-owner-16k', workflow)
+        method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
+        self.assertIn('case_name: core-loopback-16k', workflow)
         self.assertIn('system_image_target: google_apis_ps16k', workflow)
         self.assertIn('expected_page_size: 16384', workflow)
-        self.assertIn(method, workflow)
         self.assertIn(method, script)
-        self.assertIn('EmbeddedCoreAdapterTest;', verifier)
-        self.assertIn('processOwnerSurvivesAdapterReplacement', verifier)
+        self.assertIn('EmbeddedCoreCloudChatIntegrationTest;', verifier)
+        self.assertIn('fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage', verifier)
+        row = workflow.split('case_name: core-loopback-16k', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(method, row)
         self.assertIn('SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE', workflow)
         self.assertIn('expected_page_size', script)
 

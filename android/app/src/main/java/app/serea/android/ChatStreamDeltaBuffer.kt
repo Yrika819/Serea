@@ -1,13 +1,11 @@
 package app.serea.android
 
-import android.os.SystemClock
-
 /**
  * Coalesces provider token fragments before publishing Chat state. The first fragment is immediate;
  * subsequent updates are throttled to one per interval, with an explicit final flush on completion.
  */
 internal class ChatStreamDeltaBuffer(
-    private val nowMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val minimumPublishIntervalMillis: Long = DEFAULT_MINIMUM_PUBLISH_INTERVAL_MILLIS,
 ) {
     init {

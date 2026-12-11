@@ -537,6 +537,40 @@ class CloudProviderRegistryTest {
         assertEquals(2, provider.sendCount)
     }
 
+    @Test fun cloudStreamingDeltasSurviveRoutingEgressUsageAndProviderBoundaries() = runBlocking {
+        val provider = SyntheticProvider("synthetic-a", setOf("user"), supportsStreaming = true)
+            .apply { deltas = listOf("first ", "second") }
+        val dao = MemoryUsageDao()
+        val port = composition(catalog(), registry(provider, SyntheticProvider("synthetic-b", setOf("user"))),
+            dao, "synthetic-a/model-v1", "streamed-send")
+        val received = mutableListOf<String>()
+
+        val response = port.send(request("synthetic-a/model-v1", "streamed-send"), received::add)
+
+        assertEquals(listOf("first ", "second"), received)
+        assertEquals("reply from synthetic-a", response.text)
+        assertEquals(UsageLedgerState.COMPLETED.name, dao.reservation("streamed-send")?.state)
+    }
+
+    @Test fun partialStreamFailureStillPreservesUncertainProviderOutcome() = runBlocking {
+        val provider = SyntheticProvider("synthetic-a", setOf("user"), supportsStreaming = true)
+            .apply { deltas = listOf("partial"); failAfterDispatch = true }
+        val modelId = "synthetic-a/model-v1"
+        val sendId = "partial-stream-failure"
+        val dao = MemoryUsageDao()
+        val port = composition(catalog(), registry(provider, SyntheticProvider("synthetic-b", setOf("user"))), dao, modelId, sendId)
+        val received = mutableListOf<String>()
+
+        val failure = try {
+            port.send(request(modelId, sendId), received::add)
+            null
+        } catch (caught: ProviderModelChatFailure) { caught }
+
+        assertEquals(listOf("partial"), received)
+        assertTrue(failure?.mayHaveDispatched == true)
+        assertEquals(UsageLedgerState.OUTCOME_UNKNOWN.name, dao.reservation(sendId)?.state)
+    }
+
     @Test fun cloudChatAdapterPreservesPossibleProviderDispatchForRetrySafety() = runBlocking {
         val provider = SyntheticProvider("synthetic-a", setOf("user"), destination = ollamaDestination)
             .apply { failAfterDispatch = true }
@@ -717,6 +751,7 @@ class CloudProviderRegistryTest {
         var failAfterDispatch = false
         var lastOutputTokenLimit: Int? = null
         var replyUsage: ProviderUsage? = ProviderUsage(1, 1)
+        var deltas: List<String> = emptyList()
         var pause: CompletableDeferred<Unit>? = null
         var pauseEntered: CompletableDeferred<Unit>? = null
         var markDispatchBeforePause = false
@@ -733,6 +768,7 @@ class CloudProviderRegistryTest {
                 pauseEntered?.complete(Unit)
                 pauseGate.await()
             }
+            deltas.forEach(onDelta)
             if (failAfterDispatch) throw ProviderFailure(ProviderFailureKind.NETWORK)
             return CloudReply("reply from $providerId", replyUsage)
         }

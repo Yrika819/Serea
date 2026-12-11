@@ -236,6 +236,8 @@ data class Conversation(
     val deletedAt: Instant? = null,
 )
 
+data class ChatStreamPreview(val conversationId: String, val sendId: String, val text: String = "")
+
 data class ChatUiState(
     val conversation: Conversation = Conversation(id = UUID.randomUUID().toString()),
     val editorValue: TextFieldValue = TextFieldValue(),
@@ -244,6 +246,8 @@ data class ChatUiState(
     val editorInputGeneration: Long = 0,
     val editorSelectionCorrectionGeneration: Long = 0,
     val isLoading: Boolean = false,
+    /** Transient provider deltas; never written to history or used as completed context. */
+    val streamingPreview: ChatStreamPreview? = null,
     val isFinalizing: Boolean = false,
     val isRestoring: Boolean = false,
     val showingHistory: Boolean = false,
@@ -282,6 +286,13 @@ data class ModelChatResponse(val text: String, val usage: ProviderUsage? = null)
 interface ModelChatPort {
     /** Must complete within the request timeout and preserve provider dispatch uncertainty in typed failures. */
     suspend fun send(request: ModelChatRequest): ModelChatResponse
+
+    /** Older and local-only ports may emit the completed response as one final delta. */
+    suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+        val response = send(request)
+        if (response.text.isNotEmpty()) onDelta(response.text)
+        return response
+    }
 }
 
 open class ModelChatFailure(message: String) : Exception(message)
@@ -517,6 +528,7 @@ internal class ChatViewModel(
                 editorSourceLineage = if (retrySource == null) emptySet() else it.editorSourceLineage,
                 editorInputGeneration = if (retrySource == null) it.editorInputGeneration + 1 else it.editorInputGeneration,
                 isLoading = true,
+                streamingPreview = ChatStreamPreview(conversationId, userMessage.id),
                 isFinalizing = false,
                 errorMessage = null,
             )
@@ -589,7 +601,15 @@ internal class ChatViewModel(
                     baseRequest.copy(memoryDispatchAuthorization = memoryAuthorization)
                 }
                 val reply = try {
-                    withTimeout(request.timeoutMillis) { modelChat.send(request) }
+                    withTimeout(request.timeoutMillis) {
+                        modelChat.send(request) { delta ->
+                            if (delta.isNotEmpty()) mutableState.update { current ->
+                                val preview = current.streamingPreview
+                                if (current.conversation.id != conversationId || preview?.sendId != userMessage.id) current
+                                else current.copy(streamingPreview = preview.copy(text = preview.text + delta))
+                            }
+                        }
+                    }
                 } catch (cancelled: CancellationException) {
                     memoryAuthorization?.cancel()
                     throw cancelled
@@ -668,6 +688,7 @@ internal class ChatViewModel(
                                 conversation = current.conversation.copy(messages = current.conversation.messages
                                     .map { if (it.id == userMessage.id) it.copy(status = "COMPLETED") else it } + assistant),
                                 isLoading = if (ownsActiveRequest) false else current.isLoading,
+                                streamingPreview = current.streamingPreview.takeUnless { it?.sendId == userMessage.id },
                                 isFinalizing = if (ownsActiveRequest) false else current.isFinalizing,
                                 errorMessage = if (ownsActiveRequest) null else current.errorMessage,
                             )
@@ -720,7 +741,13 @@ internal class ChatViewModel(
         val id = activeMessageId ?: return
         if (id in finalizingMessageIds) return
         activeJob?.cancel()
-        mutableState.update { it.copy(isLoading = false, errorMessage = "Request cancelled. A transmitted request may still have completed remotely.") }
+        mutableState.update { current ->
+            current.copy(
+                isLoading = false,
+                streamingPreview = current.streamingPreview.takeUnless { it?.sendId == id },
+                errorMessage = "Request cancelled. A transmitted request may still have completed remotely.",
+            )
+        }
     }
 
     fun newConversation() {
@@ -736,7 +763,7 @@ internal class ChatViewModel(
             } else {
                 it.editorInputGeneration + 1
             },
-            isLoading = false, isFinalizing = false, showingHistory = false,
+            isLoading = false, streamingPreview = null, isFinalizing = false, showingHistory = false,
             isRestoring = false, errorMessage = null, statusMessage = null,
             retryableFailedMessageIds = emptySet()) }
     }
@@ -747,12 +774,13 @@ internal class ChatViewModel(
             mutableState.update { it.copy(errorMessage = "応答の保存中は履歴を開けません。") }
             return
         }
+        if (mutableState.value.isLoading) cancelCurrent()
         val generation = ++selectionGeneration
         viewModelScope.launch {
             try {
                 val conversations = historyRepository?.list().orEmpty()
                 if (generation != selectionGeneration) return@launch
-                mutableState.update { it.copy(history = conversations, showingHistory = true, isLoading = false, isFinalizing = false) }
+                mutableState.update { it.copy(history = conversations, showingHistory = true, isLoading = false, streamingPreview = null, isFinalizing = false) }
             } catch (_: HistoryUnavailableException) {
                 if (generation == selectionGeneration) mutableState.update { it.copy(errorMessage = "Saved history is unavailable because its encryption key or data is invalid.") }
             } catch (_: Exception) {
@@ -794,7 +822,7 @@ internal class ChatViewModel(
                     }
                     it.copy(
                         conversation = Conversation(saved.id, messages, Instant.ofEpochMilli(saved.createdAt)),
-                        showingHistory = false, isLoading = false, isFinalizing = false,
+                        showingHistory = false, isLoading = false, streamingPreview = null, isFinalizing = false,
                         historyPersistenceWarnings = warnings,
                     )
                 }
@@ -934,8 +962,14 @@ internal class ChatViewModel(
                     if (persistenceWarning == null) remove(message.id) else put(message.id, persistenceWarning)
                 }
                 if (current.conversation.id != conversationId) {
-                    if (warnings == current.historyPersistenceWarnings && retryableIds == current.retryableFailedMessageIds) current
-                    else current.copy(historyPersistenceWarnings = warnings, retryableFailedMessageIds = retryableIds)
+                    val preview = current.streamingPreview.takeUnless { it?.sendId == message.id }
+                    if (warnings == current.historyPersistenceWarnings && retryableIds == current.retryableFailedMessageIds &&
+                        preview == current.streamingPreview) current
+                    else current.copy(
+                        streamingPreview = preview,
+                        historyPersistenceWarnings = warnings,
+                        retryableFailedMessageIds = retryableIds,
+                    )
                 } else {
                     val ownsActiveRequest = activeMessageId == message.id
                     current.copy(
@@ -944,6 +978,7 @@ internal class ChatViewModel(
                         conversation = current.conversation.copy(messages = current.conversation.messages
                             .map { if (it.id == message.id) it.copy(status = "OUTCOME_UNKNOWN") else it }),
                         errorMessage = if (ownsActiveRequest && statusPersisted) reason else current.errorMessage,
+                        streamingPreview = current.streamingPreview.takeUnless { it?.sendId == message.id },
                         historyPersistenceWarnings = warnings,
                         retryableFailedMessageIds = retryableIds,
                     )
@@ -1006,7 +1041,9 @@ internal class ChatViewModel(
                         if (persistenceWarning == null) remove(message.id) else put(message.id, persistenceWarning)
                     }
                     if (current.conversation.id != conversationId) {
-                        if (warnings == current.historyPersistenceWarnings) current else current.copy(historyPersistenceWarnings = warnings)
+                        val preview = current.streamingPreview.takeUnless { it?.sendId == message.id }
+                        if (warnings == current.historyPersistenceWarnings && preview == current.streamingPreview) current
+                        else current.copy(streamingPreview = preview, historyPersistenceWarnings = warnings)
                     } else {
                         val stillOwnsActiveRequest = activeMessageId == message.id
                         current.copy(
@@ -1015,6 +1052,7 @@ internal class ChatViewModel(
                             conversation = current.conversation.copy(messages = current.conversation.messages
                                 .map { if (it.id == message.id) it.copy(status = "FAILED") else it }),
                             errorMessage = if (stillOwnsActiveRequest) reason else current.errorMessage,
+                            streamingPreview = current.streamingPreview.takeUnless { it?.sendId == message.id },
                             historyPersistenceWarnings = warnings,
                             retryableFailedMessageIds = retryableIds,
                         )
@@ -1658,10 +1696,21 @@ internal fun ChatScreen(
                             }
                         }
                     }
+                    state.streamingPreview?.takeIf { it.conversationId == state.conversation.id && it.text.isNotEmpty() }?.let { preview ->
+                        item(key = "streaming-${preview.sendId}") {
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium) {
+                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                    Text("応答を受信中", style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                                    Text(preview.text, style = MaterialTheme.typography.bodyLarge)
+                                }
+                            }
+                        }
+                    }
                     if (state.isLoading) item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
                         CircularProgressIndicator(modifier = Modifier.padding(4.dp), strokeWidth = 2.dp)
-                        Text(if (state.isFinalizing) "応答を保存しています…" else if (diagnosticOnly) "Mock AI応答を準備しています…" else "Demo応答を準備しています…",
+                        Text(if (state.isFinalizing) "応答を保存しています…" else if (state.streamingPreview?.text?.isNotEmpty() == true) "応答を受信しています…" else if (diagnosticOnly) "Mock AI応答を準備しています…" else "Demo応答を準備しています…",
                             modifier = Modifier.padding(top = 8.dp))
                     } }
                 }

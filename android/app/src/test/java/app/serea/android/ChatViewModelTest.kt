@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import java.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -19,6 +20,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -744,6 +746,69 @@ class ChatViewModelTest {
         assertEquals(0, calls)
         assertTrue(vm.state.value.errorMessage!!.contains("local limit"))
         assertTrue(vm.state.value.conversation.messages.isEmpty())
+    }
+
+    @Test fun chatStreamsTransientPreviewAndReplacesItWithTheCompletedResponse() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val response = CompletableDeferred<ModelChatResponse>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                return response.await()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("stream a response")
+        vm.sendMessage()
+        runCurrent()
+
+        val emitDelta = callback.await()
+        emitDelta("partial ")
+        runCurrent()
+        assertEquals("partial ", vm.state.value.streamingPreview?.text)
+        assertTrue(vm.state.value.conversation.messages.none { it.text == "partial " })
+
+        response.complete(ModelChatResponse("Complete response."))
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+        assertEquals("COMPLETED", vm.state.value.conversation.messages.last().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun chatCancellationClearsPartialStreamAndDropsLateProviderChunks() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("cancel a streamed response")
+        vm.sendMessage()
+        runCurrent()
+        val emitDelta = callback.await()
+        emitDelta("partial content")
+        runCurrent()
+        assertEquals("partial content", vm.state.value.streamingPreview?.text)
+
+        vm.cancelCurrent()
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.single().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
     }
 
     @Test fun definiteUserFailureCanBeRetriedWithoutOverwritingComposerDraft() = runTest(dispatcher) {

@@ -549,7 +549,7 @@ class CloudProviderRegistryTest {
 
         assertEquals(listOf("first ", "second"), received)
         assertEquals("reply from synthetic-a", response.text)
-        assertEquals(UsageLedgerState.COMPLETED.name, dao.reservation("streamed-send")?.state)
+        assertEquals(UsageLedgerState.SETTLED.name, dao.reservation("streamed-send")?.state)
     }
 
     @Test fun partialStreamFailureStillPreservesUncertainProviderOutcome() = runBlocking {

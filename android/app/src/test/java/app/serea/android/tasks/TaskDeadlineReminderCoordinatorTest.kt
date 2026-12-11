@@ -1,0 +1,105 @@
+package app.serea.android.tasks
+
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TaskDeadlineReminderCoordinatorTest {
+    private val now = Instant.parse("2026-10-20T00:00:00Z")
+    private val task = Task(
+        "00000000-0000-0000-0000-000000000001", "Private task title", "description",
+        TaskStatus.TODO, TaskPriority.NORMAL, now, now,
+        LocalDate.parse("2026-10-25"), LocalTime.of(18, 0), "Asia/Tokyo",
+    )
+
+    @Test fun reconcileSchedulesFutureDeadlineAndReplacesChangedRevision() {
+        val index = FakeIndex()
+        val backend = FakeBackend()
+        val coordinator = TaskDeadlineReminderCoordinator(index, backend)
+
+        coordinator.reconcile(listOf(task), now)
+        assertEquals(setOf(TaskDeadlineReminderPlanner.plan(task, now)), index.plans)
+        assertEquals(listOf(TaskDeadlineReminderPlanner.plan(task, now)), backend.scheduled)
+        coordinator.reconcile(listOf(task), now)
+        assertEquals("An unchanged refresh must not reset the OS alarm.", 1, backend.scheduled.size)
+        coordinator.reconcile(listOf(task), now, forceReschedule = true)
+        assertEquals("Boot/time-change recovery must restore the OS alarm.", 2, backend.scheduled.size)
+
+        val revised = task.copy(
+            dueDate = LocalDate.parse("2026-10-26"),
+            revision = task.revision + 1,
+            updatedAt = now.plusSeconds(1),
+        )
+        coordinator.reconcile(listOf(revised), now)
+        assertEquals(listOf(task.id), backend.cancelled)
+        assertEquals(listOf(task.id), backend.dismissed)
+        assertEquals(TaskDeadlineReminderPlanner.plan(revised, now), backend.scheduled.last())
+        assertEquals(setOf(TaskDeadlineReminderPlanner.plan(revised, now)), index.plans)
+    }
+
+    @Test fun completedOrDeletedTasksCancelTheirAlarmAndNotification() {
+        val index = FakeIndex(setOf(TaskDeadlineReminderPlanner.plan(task, now)!!))
+        val backend = FakeBackend()
+        val coordinator = TaskDeadlineReminderCoordinator(index, backend)
+        val completed = task.copy(status = TaskStatus.COMPLETED, completedAt = now, revision = task.revision + 1)
+
+        coordinator.reconcile(listOf(completed), now)
+        assertEquals(listOf(task.id), backend.cancelled)
+        assertEquals(listOf(task.id), backend.dismissed)
+        assertTrue(index.plans.isEmpty())
+
+        index.plans = setOf(TaskDeadlineReminderPlanner.plan(task, now)!!)
+        backend.clear()
+        coordinator.reconcile(emptyList(), now)
+        assertEquals(listOf(task.id), backend.cancelled)
+        assertEquals(listOf(task.id), backend.dismissed)
+        assertTrue(index.plans.isEmpty())
+    }
+
+    @Test fun overdueRefreshDoesNotRescheduleOrDismissAlreadyDeliveredNotification() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan))
+        val backend = FakeBackend()
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(task), plan.triggerAtEpochMillis.let(Instant::ofEpochMilli).plusSeconds(60))
+
+        assertTrue(backend.scheduled.isEmpty())
+        assertTrue(backend.cancelled.isEmpty())
+        assertTrue(backend.dismissed.isEmpty())
+        assertEquals(setOf(plan), index.plans)
+    }
+
+    @Test fun failedScheduleLeavesOldIndexForRetry() {
+        val oldPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val revised = task.copy(dueDate = LocalDate.parse("2026-10-26"), revision = task.revision + 1)
+        val index = FakeIndex(setOf(oldPlan))
+        val backend = FakeBackend(failSchedule = true)
+
+        assertThrows(IllegalStateException::class.java) {
+            TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(revised), now)
+        }
+        assertEquals(setOf(oldPlan), index.plans)
+    }
+
+    private class FakeIndex(var plans: Set<TaskDeadlineReminderPlan> = emptySet()) : TaskDeadlineReminderIndex {
+        override fun read(): Set<TaskDeadlineReminderPlan> = plans.toSet()
+        override fun replace(plans: Set<TaskDeadlineReminderPlan>) { this.plans = plans.toSet() }
+    }
+
+    private class FakeBackend(private val failSchedule: Boolean = false) : TaskDeadlineReminderBackend {
+        val scheduled = mutableListOf<TaskDeadlineReminderPlan>()
+        val cancelled = mutableListOf<String>()
+        val dismissed = mutableListOf<String>()
+
+        override fun schedule(plan: TaskDeadlineReminderPlan) {
+            if (failSchedule) throw IllegalStateException("Synthetic alarm failure.")
+            scheduled += plan
+        }
+        override fun cancel(taskId: String) { cancelled += taskId }
+        override fun dismissNotification(taskId: String) { dismissed += taskId }
+        fun clear() { scheduled.clear(); cancelled.clear(); dismissed.clear() }
+    }
+}

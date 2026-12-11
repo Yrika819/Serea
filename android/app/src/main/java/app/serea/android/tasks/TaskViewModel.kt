@@ -32,6 +32,7 @@ data class TaskUiState(
     val deleteTargetId: String? = null,
     val deleteTargetRevision: Long? = null,
     val error: String? = null,
+    val reminderError: String? = null,
     val message: String? = null,
 )
 
@@ -60,6 +61,7 @@ class TaskViewModel(
     private val repository: TaskRepository,
     private val clock: () -> Instant = Instant::now,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val reminderReconciler: TaskDeadlineReminderReconciler = TaskDeadlineReminderReconciler.NONE,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(TaskUiState(now = clock()))
     val state: StateFlow<TaskUiState> = mutableState.asStateFlow()
@@ -78,7 +80,10 @@ class TaskViewModel(
         viewModelScope.launch {
             try {
                 val latest = withContext(ioDispatcher) { repository.list() }
-                if (generation == listGeneration.get()) mutableState.value = mutableState.value.copy(tasks = latest, now = clock(), loading = false)
+                val reminderError = reconcileReminders(latest)
+                if (generation == listGeneration.get()) mutableState.value = mutableState.value.copy(
+                    tasks = latest, now = clock(), loading = false, reminderError = reminderError,
+                )
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 if (generation == listGeneration.get()) {
@@ -254,6 +259,15 @@ class TaskViewModel(
         }
     }
 
+    private suspend fun reconcileReminders(tasks: List<Task>): String? = try {
+        withContext(ioDispatcher) { reminderReconciler.reconcile(tasks, clock()) }
+        null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        "タスクリマインダーを設定できませんでした。通知設定を確認して再読み込みしてください。"
+    }
+
     private fun Exception.toTaskUserMessage(): String = when (this) {
         is TaskConflictException -> message ?: "Task changed elsewhere."
         is TaskNotFoundException -> message ?: "Task no longer exists."
@@ -272,8 +286,11 @@ class TaskViewModel(
         mutableState.value = mutableState.value.copy(loading = true)
         try {
             val latest = withContext(ioDispatcher) { repository.list() }
+            val reminderError = reconcileReminders(latest)
             if (mutation == mutationGeneration.get() && generation == listGeneration.get()) {
-                mutableState.value = mutableState.value.copy(tasks = latest, now = clock(), loading = false)
+                mutableState.value = mutableState.value.copy(
+                    tasks = latest, now = clock(), loading = false, reminderError = reminderError,
+                )
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -293,9 +310,15 @@ class TaskViewModel(
     }
 
     companion object {
-        fun factory(repository: TaskRepository, clock: () -> Instant = Instant::now, ioDispatcher: CoroutineDispatcher = Dispatchers.IO) = object : ViewModelProvider.Factory {
+        fun factory(
+            repository: TaskRepository,
+            clock: () -> Instant = Instant::now,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+            reminderReconciler: TaskDeadlineReminderReconciler = TaskDeadlineReminderReconciler.NONE,
+        ) = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T = TaskViewModel(repository, clock, ioDispatcher) as T
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                TaskViewModel(repository, clock, ioDispatcher, reminderReconciler) as T
         }
     }
 }

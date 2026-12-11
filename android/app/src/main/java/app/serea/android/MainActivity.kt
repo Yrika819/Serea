@@ -106,7 +106,10 @@ class MainActivity : ComponentActivity() {
         )
     }
     internal val shellTaskViewModel: app.serea.android.tasks.TaskViewModel by viewModels {
-        app.serea.android.tasks.TaskViewModel.factory(taskRepository, taskClock)
+        app.serea.android.tasks.TaskViewModel.factory(
+            taskRepository, taskClock,
+            reminderReconciler = app.serea.android.tasks.AndroidTaskDeadlineReminderService(this),
+        )
     }
     internal val shellCredentials: CredentialRepository get() = credentials
     internal val shellUsage: UsageRepository get() = usage

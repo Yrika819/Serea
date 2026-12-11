@@ -101,6 +101,31 @@ class TaskScreenTest {
         }
     }
 
+    @Test fun taskSearchFiltersByTitleAndDescriptionAndShowsAnEmptyResult() {
+        val now = Instant.parse("2026-10-20T00:00:00Z")
+        val repository = FakeRepository().apply {
+            seed(Task("00000000-0000-0000-0000-000000000001", "Buy Milk", "from the market", TaskStatus.TODO,
+                TaskPriority.NORMAL, now, now))
+            seed(Task("00000000-0000-0000-0000-000000000002", "Review", "Discuss café plans", TaskStatus.TODO,
+                TaskPriority.NORMAL, now, now))
+        }
+        show(repository)
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isNotEmpty() }
+
+        compose.onNodeWithTag("task_search").performTextInput("milk")
+        compose.onNodeWithText("Buy Milk").assertIsDisplayed()
+        assertTrue(compose.onAllNodesWithText("Review").fetchSemanticsNodes().isEmpty())
+
+        compose.onNodeWithTag("task_search").performTextClearance()
+        compose.onNodeWithTag("task_search").performTextInput("CAFÉ")
+        compose.onNodeWithText("Review").assertIsDisplayed()
+        assertTrue(compose.onAllNodesWithText("Buy Milk").fetchSemanticsNodes().isEmpty())
+
+        compose.onNodeWithTag("task_search").performTextClearance()
+        compose.onNodeWithTag("task_search").performTextInput("missing")
+        compose.onNodeWithTag("task_search_empty").assertIsDisplayed()
+    }
+
     @Test fun emptyCreateEditCompleteAndReopenAreReachable() {
         val repository = FakeRepository()
         show(repository)

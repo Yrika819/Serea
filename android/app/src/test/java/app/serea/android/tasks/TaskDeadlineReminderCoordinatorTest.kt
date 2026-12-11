@@ -1,20 +1,33 @@
 package app.serea.android.tasks
 
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class TaskDeadlineReminderCoordinatorTest {
+    @get:Rule val temporaryFolder = TemporaryFolder()
     private val now = Instant.parse("2026-10-20T00:00:00Z")
     private val task = Task(
         "00000000-0000-0000-0000-000000000001", "Private task title", "description",
         TaskStatus.TODO, TaskPriority.NORMAL, now, now,
         LocalDate.parse("2026-10-25"), LocalTime.of(18, 0), "Asia/Tokyo",
     )
+
+    @Test fun systemReconciliationDoesNotInitializeAnAbsentTaskDatabase() {
+        val database = File(temporaryFolder.root, TasksDatabase.DATABASE_NAME)
+        assertFalse(TaskDeadlineReminderPlanner.hasExistingDatabaseFile(database))
+
+        assertTrue(database.createNewFile())
+        assertTrue(TaskDeadlineReminderPlanner.hasExistingDatabaseFile(database))
+    }
 
     @Test fun reconcileSchedulesFutureDeadlineAndReplacesChangedRevision() {
         val index = FakeIndex()

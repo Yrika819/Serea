@@ -227,6 +227,11 @@ class TaskDeadlineReminderReceiver : BroadcastReceiver() {
 class TaskDeadlineReminderReconcileReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action !in RECONCILE_ACTIONS) return
+        // A first-install/package-replaced broadcast has no user tasks to restore. Do not create
+        // the database as a side effect before the Tasks feature has ever been used.
+        if (!TaskDeadlineReminderPlanner.hasExistingDatabaseFile(
+                context.getDatabasePath(TasksDatabase.DATABASE_NAME),
+            )) return
         val pendingResult = goAsync()
         TaskDeadlineReceiverScope.io.launch {
             try {

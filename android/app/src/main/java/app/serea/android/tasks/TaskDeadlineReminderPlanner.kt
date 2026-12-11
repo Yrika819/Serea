@@ -1,5 +1,6 @@
 package app.serea.android.tasks
 
+import java.io.File
 import java.time.Instant
 
 /** Stable projection of a timed, open task onto a one-shot Android deadline alert. */
@@ -15,6 +16,8 @@ data class TaskDeadlineReminderPlan(
  * this plan is disposable platform scheduling metadata, not a second task lifecycle.
  */
 object TaskDeadlineReminderPlanner {
+    internal fun hasExistingDatabaseFile(databaseFile: File): Boolean = databaseFile.isFile
+
     fun plan(task: Task, now: Instant): TaskDeadlineReminderPlan? {
         if (task.status != TaskStatus.TODO) return null
         val deadline = task.dueInstantOrNull() ?: return null

@@ -125,7 +125,7 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
     }
 }
 
-private class AndroidTaskDeadlineNotificationSink(private val context: Context) : TaskDeadlineNotificationSink {
+internal class AndroidTaskDeadlineNotificationSink(private val context: Context) : TaskDeadlineNotificationSink {
     override fun notify(task: Task): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -136,7 +136,7 @@ private class AndroidTaskDeadlineNotificationSink(private val context: Context) 
         if (Build.VERSION.SDK_INT >= 26) {
             if (manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL) == null) {
                 manager.createNotificationChannel(NotificationChannel(
-                    TASK_DEADLINE_NOTIFICATION_CHANNEL, "Task deadlines", NotificationManager.IMPORTANCE_DEFAULT,
+                    TASK_DEADLINE_NOTIFICATION_CHANNEL, "タスクの期限通知", NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply { lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
             }
             if (manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {

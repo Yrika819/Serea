@@ -32,7 +32,7 @@ fun interface TaskDeadlineReminderReconciler {
 
     companion object {
         /** Test-only default; production activities always provide the Android OS projection. */
-        val NONE = TaskDeadlineReminderReconciler { _, _ -> }
+        internal val NONE = TaskDeadlineReminderReconciler { _, _ -> }
     }
 }
 

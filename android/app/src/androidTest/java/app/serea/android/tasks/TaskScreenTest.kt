@@ -295,7 +295,10 @@ class TaskScreenTest {
     }
 
     private fun show(repository: FakeRepository): TaskViewModel {
-        val viewModel = ViewModelProvider(viewModelStore, TaskViewModel.factory(repository))
+        val viewModel = ViewModelProvider(
+            viewModelStore,
+            TaskViewModel.factory(repository, reminderReconciler = TaskDeadlineReminderReconciler.NONE),
+        )
             .get(TaskViewModel::class.java)
         compose.setContent { app.serea.android.SereaTheme { TaskScreen(viewModel) } }
         return viewModel

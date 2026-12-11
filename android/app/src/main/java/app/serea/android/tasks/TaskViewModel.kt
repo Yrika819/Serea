@@ -314,7 +314,7 @@ class TaskViewModel(
             repository: TaskRepository,
             clock: () -> Instant = Instant::now,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-            reminderReconciler: TaskDeadlineReminderReconciler = TaskDeadlineReminderReconciler.NONE,
+            reminderReconciler: TaskDeadlineReminderReconciler,
         ) = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =

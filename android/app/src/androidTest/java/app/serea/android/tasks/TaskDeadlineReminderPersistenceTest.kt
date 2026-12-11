@@ -15,13 +15,19 @@ class TaskDeadlineReminderPersistenceTest {
         val preferences = context.getSharedPreferences("task_deadline_reminder_index", android.content.Context.MODE_PRIVATE)
         val index = AndroidTaskDeadlineReminderIndex(context, KeystoreTaskCipher())
         val previous = index.read()
-        val id = "00000000-0000-0000-0000-000000000098"
-        val plan = TaskDeadlineReminderPlan(id, 7, Instant.parse("2026-10-25T09:00:00Z").toEpochMilli())
+        val firstId = "00000000-0000-0000-0000-000000000098"
+        val secondId = "00000000-0000-0000-0000-000000000097"
+        val plans = listOf(
+            TaskDeadlineReminderPlan(firstId, 7, Instant.parse("2026-10-25T09:00:00Z").toEpochMilli()),
+            TaskDeadlineReminderPlan(secondId, 3, Instant.parse("2026-10-26T16:30:00Z").toEpochMilli()),
+        )
+        val expected = previous + plans
         try {
-            index.replace(previous + plan)
+            index.replace(expected)
             val storedCiphertext = requireNotNull(preferences.getString("plans", null))
-            assertFalse("The persisted alarm index must not contain plaintext task IDs.", storedCiphertext.contains(id))
-            assertEquals(previous + plan, index.read())
+            assertFalse("The persisted alarm index must not contain plaintext task IDs.", storedCiphertext.contains(firstId))
+            assertFalse("The persisted alarm index must not contain plaintext task IDs.", storedCiphertext.contains(secondId))
+            assertEquals(expected, index.read())
         } finally {
             index.replace(previous)
         }

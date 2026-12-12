@@ -274,6 +274,10 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
     .map_err(|_| BridgeError::StorageUnavailable)?;
     core.recover(now, "android-synthetic")
         .map_err(|_| BridgeError::RecoveryFailed)?;
+    // Hold the real initialized Core and database lock inside this synchronous FFI call. The
+    // diagnostic test cancels its Kotlin observer here; the operation itself is not interrupted.
+    #[cfg(feature = "s1b-diagnostic")]
+    diagnostic_gate::checkpoint()?;
     let handle = state.next;
     state.next = handle.checked_add(1).ok_or(BridgeError::Internal)?;
     state.current = Some((handle, core, ownership, path));

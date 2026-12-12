@@ -422,10 +422,14 @@ if (embeddedCoreOptIn) {
         }
         val cargoArgs = mutableListOf("cargo", "ndk", "-t", "x86_64", "-t", "arm64-v8a", "-P", "26", "-o", buildDir.get().dir("jniLibs").asFile.absolutePath, "build", "-p", "serea-android-bridge", "--locked")
         if (offlineDiagnostic) cargoArgs.add("--offline")
+        // Embedded Core is restricted to the isolated diagnostic variant above; keep the
+        // native lifecycle gate out of every product build and available to its exact test.
+        val embeddedCoreFeatures = mutableListOf("s1b-diagnostic")
         if (syntheticMemoryIntegrationDev) {
             check(!offlineDiagnostic) { "Synthetic Memory integration is unavailable in offline diagnostic builds." }
-            cargoArgs.addAll(listOf("--features", "chat-memory-synthetic-integration-dev"))
+            embeddedCoreFeatures.add("chat-memory-synthetic-integration-dev")
         }
+        cargoArgs.addAll(listOf("--features", embeddedCoreFeatures.joinToString(",")))
         commandLine(cargoArgs)
         if (offlineDiagnostic) {
             outputs.dir(buildDir.map { it.dir("jniLibs") })

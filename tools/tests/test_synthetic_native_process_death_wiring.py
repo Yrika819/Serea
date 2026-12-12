@@ -308,8 +308,16 @@ esac
             self.assertIn('page_size_label: 16KB', row)
             self.assertIn('expected_page_size: 16384', row)
             self.assertIn('system_image_target: google_apis_ps16k', row)
-            expected_memory_mb = 6144 if case_name in {'embedded-core-lifecycle-16k', 'native-memory-process-death-16k'} else 4096
+            expected_memory_mb = 6144 if case_name in {
+                'core-cancellation-lifecycle-16k', 'embedded-core-lifecycle-16k',
+                'native-memory-process-death-16k',
+            } else 4096
             self.assertIn(f'emulator_memory_mb: {expected_memory_mb}', row)
+        cancellation_4k = workflow.split('case_name: core-cancellation-lifecycle-4k', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(cancellation_method, cancellation_4k)
+        self.assertIn('page_size_label: 4KB', cancellation_4k)
+        self.assertIn('expected_page_size: 4096', cancellation_4k)
+        self.assertIn('emulator_memory_mb: 6144', cancellation_4k)
         self.assertIn("format('-memory {0}', matrix.emulator_memory_mb)", workflow)
         self.assertIn('minimum_16kb_available_kb=786432', script)
         self.assertIn('MemAvailable:', script)

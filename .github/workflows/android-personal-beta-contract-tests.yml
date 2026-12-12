@@ -44,6 +44,31 @@ jobs:
           EXPECTED_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
 
+      - name: Set up the distribution workflow's Node.js 22 runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install the locked Firebase CLI without lifecycle scripts
+        working-directory: tools/firebase-distribution
+        run: |
+          set -euo pipefail
+          lock_before="$(sha256sum package-lock.json)"
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$lock_before" = "$(sha256sum package-lock.json)"
+          npm ls --all --depth=0
+
+      - name: Smoke-test Firebase CLI help offline, without credentials or deployment
+        working-directory: tools/firebase-distribution
+        run: |
+          set -euo pipefail
+          test "$(./node_modules/.bin/firebase --version)" = '15.39.0'
+          ./node_modules/.bin/firebase --help > "$RUNNER_TEMP/firebase-help.txt"
+          ./node_modules/.bin/firebase appdistribution:distribute --help > "$RUNNER_TEMP/firebase-appdistribution-help.txt"
+          grep -F -- '--app <app_id>' "$RUNNER_TEMP/firebase-appdistribution-help.txt"
+          grep -F -- '--release-notes-file <file>' "$RUNNER_TEMP/firebase-appdistribution-help.txt"
+          grep -F -- '--groups <string>' "$RUNNER_TEMP/firebase-appdistribution-help.txt"
+
       - name: Run mock Firebase and signing contract tests
         run: python3 -m unittest discover -s tests -p android_firebase_distribution_tests.py
 

@@ -344,6 +344,16 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertNotIn("id-token:", workflow)
 
+    def test_contract_workflow_smokes_the_locked_cli_on_release_node_without_credentials(self):
+        workflow = (ROOT / ".github/workflows/android-personal-beta-contract-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("node-version: '22'", workflow)
+        self.assertIn("npm ci --ignore-scripts --no-audit --no-fund", workflow)
+        self.assertIn("firebase appdistribution:distribute --help", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("id-token:", workflow)
+
     def test_firebase_cli_and_transitive_dependencies_are_locked(self):
         package = json.loads((ROOT / "tools/firebase-distribution/package.json").read_text(encoding="utf-8"))
         lock = json.loads((ROOT / "tools/firebase-distribution/package-lock.json").read_text(encoding="utf-8"))

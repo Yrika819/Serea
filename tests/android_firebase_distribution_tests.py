@@ -361,7 +361,7 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         firebase_tools = lock["packages"]["node_modules/firebase-tools"]
         self.assertEqual(firebase_tools["version"], "15.39.0")
         self.assertEqual(firebase_tools["dependencies"]["tar"], "^7.5.21")
-        self.assertEqual(lock["packages"]["node_modules/tar"]["version"], "7.5.22")
+        self.assertEqual(lock["packages"]["node_modules/tar"]["version"], "7.5.24")
         self.assertEqual(lock["packages"]["node_modules/cross-spawn"]["version"], "7.1.2")
         self.assertEqual(lock["packages"]["node_modules/ws"]["version"], "8.23.2")
         self.assertNotIn("node_modules/google-logging-utils", lock["packages"])

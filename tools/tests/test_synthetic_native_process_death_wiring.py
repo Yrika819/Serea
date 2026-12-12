@@ -122,6 +122,24 @@ esac
             self.assertNotIn('install', adb_log.read_text())
             self.assertNotIn('pm list packages', adb_log.read_text())
 
+    def test_core_lifecycle_performance_probe_has_api35_4k_and_16k_runs(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        method = 'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'
+        for case_name, page_size_label in (
+            ('embedded-core-lifecycle-4k', '4KB'),
+            ('embedded-core-lifecycle-16k', '16KB'),
+        ):
+            self.assertIn(f'case_name: {case_name}', workflow)
+            row = workflow.split(f'case_name: {case_name}', 1)[1].split('case_name:', 1)[0]
+            self.assertIn(f'test_method: {method}', row)
+            self.assertIn('mode: instrumentation', row)
+            if page_size_label == '16KB':
+                self.assertIn('expected_page_size: 16384', row)
+                self.assertIn('system_image_target: google_apis_ps16k', row)
+            else:
+                self.assertNotIn('expected_page_size: 16384', row)
+                self.assertNotIn('system_image_target: google_apis_ps16k', row)
+
     def test_task_reminder_os_probe_is_a_separate_api35_inexact_instrumentation_case(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         job = workflow.split('android-cloud-core-loopback:', 1)[1].split('\n  android-', 1)[0]

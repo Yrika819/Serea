@@ -235,6 +235,9 @@ jobs:
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
             emulator_memory_mb: 4096
+          - case_name: embedded-core-lifecycle-4k
+            test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
+            mode: instrumentation
           - case_name: core-cancellation-lifecycle-16k
             test_method: app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces
             mode: instrumentation

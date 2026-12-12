@@ -4,10 +4,13 @@ import android.Manifest
 import android.app.Instrumentation
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +24,7 @@ import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,7 +56,6 @@ class TaskDeadlineReminderOsIntegrationTest {
 
         val tasks = mutableListOf<Task>()
         var reminders: AndroidTaskDeadlineReminderService? = null
-        var notificationAppOpTouched = false
         try {
             if (Build.VERSION.SDK_INT >= 33 && !permissionWasGranted) {
                 instrumentation.uiAutomation.grantRuntimePermission(
@@ -95,50 +98,42 @@ class TaskDeadlineReminderOsIntegrationTest {
             tasks.remove(deliveredTask)
             reminderService.reconcile(runBlocking { repository.list() }, Instant.now())
 
-            if (Build.VERSION.SDK_INT >= 33) {
-                val deniedTask = createTimedTask(repository, "Synthetic denied OS deadline")
-                tasks += deniedTask
+            if (Build.VERSION.SDK_INT >= 26) {
+                // Runtime POST_NOTIFICATIONS revocation kills this instrumentation UID; use the
+                // supported Settings UI here to exercise the distinct channel-disabled path.
+                val channelDisabledTask = createTimedTask(repository, "Synthetic channel-disabled deadline")
+                tasks += channelDisabledTask
                 reminderService.reconcile(runBlocking { repository.list() }, Instant.now())
                 assertTrue(
-                    "The denied-case one-shot alarm must be registered before changing notification access.",
+                    "The channel-disabled case must be scheduled before changing channel settings.",
                     taskDeadlineAlarmPending(instrumentation),
                 )
 
-                // AppOps injection avoids revoking the test UID's runtime permission in-process.
-                // It exercises Android's notification-denied state while retaining the live
-                // AlarmManager and app lifecycle; it is not claimed as an actual PM permission revoke.
-                notificationAppOpTouched = true
-                assertTrue(
-                    setPostNotificationAppOp(instrumentation, context.packageName, "ignore")
-                        .contains("ignore", ignoreCase = true),
-                )
-                assertFalse(notificationManager.areNotificationsEnabled())
-
                 val device = UiDevice.getInstance(instrumentation)
-                val backgroundActivity = ActivityScenario.launch(TasksActivity::class.java)
-                try {
-                    assertTrue(
-                        "TasksActivity must leave the foreground for the OS alarm attempt.",
-                        device.pressHome(),
-                    )
+                disableTaskDeadlineChannel(context, notificationManager, device)
+                assertEquals(
+                    NotificationManager.IMPORTANCE_NONE,
+                    notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+                )
+                assertTrue(
+                    "Disabling one channel must not revoke the app-level notification permission.",
+                    notificationManager.areNotificationsEnabled(),
+                )
 
-                    val consumed = waitUntil(180_000L) {
-                        !taskDeadlineAlarmPending(instrumentation)
-                    }
-                    assertTrue(
-                        "The inexact alarm remained pending throughout the denied-delivery observation window.",
-                        consumed,
-                    )
-                    // AlarmManager removes a one-shot alarm when it dispatches the receiver.
-                    // Give the goAsync delivery path time to finish before inspecting notifications.
-                    SystemClock.sleep(2_000L)
-                    assertFalse(
-                        "Android must not post a task notification while POST_NOTIFICATION is ignored.",
-                        notificationManager.activeNotifications.any { it.tag == deniedTask.id },
-                    )
-                } finally {
-                    backgroundActivity.close()
+                val consumed = waitUntil(180_000L) {
+                    !taskDeadlineAlarmPending(instrumentation)
                 }
+                assertTrue(
+                    "The inexact alarm remained pending throughout the channel-disabled observation window.",
+                    consumed,
+                )
+                // AlarmManager removes a one-shot alarm when it dispatches the receiver.
+                // Give the goAsync delivery path time to finish before inspecting notifications.
+                SystemClock.sleep(2_000L)
+                assertFalse(
+                    "Android must not post a task notification on a disabled channel.",
+                    notificationManager.activeNotifications.any { it.tag == channelDisabledTask.id },
+                )
 
                 val foregroundActivity = ActivityScenario.launch(TasksActivity::class.java)
                 try {
@@ -147,30 +142,23 @@ class TaskDeadlineReminderOsIntegrationTest {
                         "Foreground recovery must show the actionable warning for the still-pending task.",
                         device.wait(Until.hasObject(By.text(warning)), 10_000L),
                     )
-                    assertFalse(notificationManager.areNotificationsEnabled())
+                    assertEquals(
+                        NotificationManager.IMPORTANCE_NONE,
+                        notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+                    )
                 } finally {
                     foregroundActivity.close()
                 }
-
-                setPostNotificationAppOp(instrumentation, context.packageName, "default")
-                notificationAppOpTouched = false
-                assertTrue(notificationManager.areNotificationsEnabled())
             }
         } finally {
+            tasks.forEach { notificationManager.cancel(it.id, 0) }
             try {
-                if (notificationAppOpTouched) {
-                    setPostNotificationAppOp(instrumentation, context.packageName, "default")
-                }
+                tasks.forEach { task -> runBlocking { repository.delete(task.id, task.revision) } }
             } finally {
-                tasks.forEach { notificationManager.cancel(it.id, 0) }
                 try {
-                    tasks.forEach { task -> runBlocking { repository.delete(task.id, task.revision) } }
+                    reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
                 } finally {
-                    try {
-                        reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
-                    } finally {
-                        notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
-                    }
+                    notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
                 }
             }
         }
@@ -204,13 +192,35 @@ class TaskDeadlineReminderOsIntegrationTest {
         executeShellCommand(instrumentation, "dumpsys alarm")
             .contains("app.serea.android.tasks.ACTION_TASK_DEADLINE")
 
-    private fun setPostNotificationAppOp(
-        instrumentation: Instrumentation,
-        packageName: String,
-        mode: String,
-    ): String {
-        executeShellCommand(instrumentation, "cmd appops set $packageName POST_NOTIFICATION $mode")
-        return executeShellCommand(instrumentation, "cmd appops get $packageName POST_NOTIFICATION")
+    private fun disableTaskDeadlineChannel(
+        context: Context,
+        notificationManager: NotificationManager,
+        device: UiDevice,
+    ) {
+        val channelName = "Synthetic deadline integration test"
+        context.startActivity(
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        assertTrue(
+            "The system channel settings page must identify the synthetic channel.",
+            device.wait(Until.hasObject(By.text(channelName)), 10_000L),
+        )
+        val toggle = device.findObject(By.res("com.android.settings:id/switch_widget"))
+            ?: device.findObject(By.res("android:id/switch_widget"))
+            ?: device.findObject(By.clazz("android.widget.Switch"))
+        assertNotNull("The channel settings UI must expose its notification switch.", toggle)
+        assertTrue("The synthetic deadline channel must initially be enabled.", toggle!!.isChecked)
+        toggle.click()
+        assertTrue(
+            "Android must persist the user-disabled channel before the alarm deadline.",
+            waitUntil(10_000L) {
+                notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                    ?.importance == NotificationManager.IMPORTANCE_NONE
+            },
+        )
     }
 
     private fun executeShellCommand(instrumentation: Instrumentation, command: String): String =

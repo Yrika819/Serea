@@ -136,6 +136,8 @@ esac
             if page_size_label == '16KB':
                 self.assertIn('expected_page_size: 16384', row)
                 self.assertIn('system_image_target: google_apis_ps16k', row)
+                if case_name == 'embedded-core-lifecycle-16k':
+                    self.assertIn('emulator_memory_mb: 6144', row)
             else:
                 self.assertNotIn('expected_page_size: 16384', row)
                 self.assertNotIn('system_image_target: google_apis_ps16k', row)
@@ -181,7 +183,8 @@ esac
             self.assertIn('page_size_label: 16KB', row)
             self.assertIn('expected_page_size: 16384', row)
             self.assertIn('system_image_target: google_apis_ps16k', row)
-            self.assertIn('emulator_memory_mb: 4096', row)
+            expected_memory_mb = 6144 if case_name == 'embedded-core-lifecycle-16k' else 4096
+            self.assertIn(f'emulator_memory_mb: {expected_memory_mb}', row)
         self.assertIn("format('-memory {0}', matrix.emulator_memory_mb)", workflow)
         self.assertIn('minimum_16kb_available_kb=786432', script)
         self.assertIn('MemAvailable:', script)

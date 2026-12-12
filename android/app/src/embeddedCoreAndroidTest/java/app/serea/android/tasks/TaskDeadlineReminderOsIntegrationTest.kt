@@ -14,7 +14,6 @@ import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,6 +51,12 @@ class TaskDeadlineReminderOsIntegrationTest {
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ),
             )
+            assertTrue("The disposable CI app must be able to display its synthetic notification.",
+                notificationManager.areNotificationsEnabled())
+            assertTrue("The isolated task-deadline channel must remain enabled.",
+                notificationManager.getNotificationChannel(
+                    TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                )?.importance != NotificationManager.IMPORTANCE_NONE)
 
             val deadline = Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.SECONDS)
             val localDeadline = LocalDateTime.ofInstant(deadline, ZoneOffset.UTC)
@@ -81,12 +86,6 @@ class TaskDeadlineReminderOsIntegrationTest {
             assertTrue("The inexact alarm did not reach the receiver during the CI observation window.",
                 delivered)
 
-            if (Build.VERSION.SDK_INT >= 33) {
-                instrumentation.uiAutomation.revokeRuntimePermission(
-                    context.packageName, Manifest.permission.POST_NOTIFICATIONS,
-                )
-                assertFalse(AndroidTaskDeadlineNotificationSink(context).notify(createdTask))
-            }
         } finally {
             task?.let { notificationManager.cancel(it.id, 0) }
             try {
@@ -95,22 +94,10 @@ class TaskDeadlineReminderOsIntegrationTest {
                 try {
                     reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
                 } finally {
-                    try {
-                        notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
-                    } finally {
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            val permissionIsGranted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-                            if (permissionWasGranted && !permissionIsGranted) {
-                                instrumentation.uiAutomation.grantRuntimePermission(
-                                    context.packageName, Manifest.permission.POST_NOTIFICATIONS,
-                                )
-                            } else if (!permissionWasGranted && permissionIsGranted) {
-                                instrumentation.uiAutomation.revokeRuntimePermission(
-                                    context.packageName, Manifest.permission.POST_NOTIFICATIONS,
-                                )
-                            }
-                        }
-                    }
+                    notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                    // The isolated-app harness uninstalls this namespace after the probe.
+                    // Do not revoke POST_NOTIFICATIONS in-process: Android kills the
+                    // instrumentation UID when a granted runtime permission is revoked.
                 }
             }
         }

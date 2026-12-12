@@ -234,7 +234,7 @@ jobs:
             page_size_label: 16KB
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
-            emulator_memory_mb: 4096
+            emulator_memory_mb: 6144
           - case_name: embedded-core-lifecycle-4k
             test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
             mode: instrumentation
@@ -357,7 +357,7 @@ jobs:
           arch: x86_64
           profile: ${{ matrix.emulator_profile || 'pixel_7' }}
           emulator-boot-timeout: 900
-          # Prior 16KB runs hit guest low-memory kills; allocate 4 GiB and preflight headroom.
+          # Repeated lifecycle stress needs 6 GiB after a 4 GiB guest killed system_server; probes preflight before APK install.
           emulator-options: >-
             -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
             ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}

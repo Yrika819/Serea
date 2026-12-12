@@ -34,7 +34,22 @@ class AndroidPendingAlarmParserTest(unittest.TestCase):
         )
         self.assertTrue(has_pending_alarm(dump, self.ACTION))
 
-    def test_pending_alarm_batches_are_detected_without_counting_history(self):
+    def test_counted_pending_alarm_section_is_detected_without_counting_history(self):
+        pending = (
+            "  51 pending alarms: \n"
+            f"    Alarm{{{self.ACTION}}}\n"
+            "  Recent Wakeup History:\n"
+            "    old alarm\n"
+        )
+        self.assertTrue(has_pending_alarm(pending, self.ACTION))
+        history_only = (
+            "  0 pending alarms: \n"
+            "  Recent Wakeup History:\n"
+            f"    {self.ACTION}\n"
+        )
+        self.assertFalse(has_pending_alarm(history_only, self.ACTION))
+
+    def test_pending_alarm_batches_are_supported_without_matching_per_uid_totals(self):
         pending = (
             "  Pending alarm batches: 1\n"
             f"    Alarm{{{self.ACTION}}}\n"
@@ -42,12 +57,11 @@ class AndroidPendingAlarmParserTest(unittest.TestCase):
             "    old alarm\n"
         )
         self.assertTrue(has_pending_alarm(pending, self.ACTION))
-        history_only = (
-            "  Pending alarm batches: 0\n"
-            "  Recent Wakeup History:\n"
-            f"    {self.ACTION}\n"
-        )
-        self.assertFalse(has_pending_alarm(history_only, self.ACTION))
+        with self.assertRaises(PendingAlarmSectionError):
+            has_pending_alarm(
+                "  Pending alarms per uid: [1000:1]\n" + self.ACTION,
+                self.ACTION,
+            )
 
     def test_missing_pending_section_fails_closed(self):
         with self.assertRaises(PendingAlarmSectionError):
@@ -249,10 +263,14 @@ esac
         self.assertIn('BuildConfig.DEBUG && deliveryResult == TaskDeadlineDeliveryResult.PERMISSION_BLOCKED', receiver)
         self.assertIn('Local task deadline alarm received; notification delivery is currently unavailable.', receiver)
         self.assertIn('receiver-delivery-log.txt', host)
+        self.assertIn('android_package_permission_state.py', host)
+        self.assertIn('check_permission before-instrumentation', host)
+        self.assertIn('check_permission after-revoke', host)
+        self.assertIn('check_permission after-alarm', host)
         self.assertIn('alarm_is_pending "$current_alarm" "$probe_action"', host)
         self.assertNotIn('grep -Fq "$probe_action" <<< "$current_alarm"', host)
         self.assertNotIn(method, runner)
-        for operation in ('pm grant', 'pm revoke', 'pm check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
+        for operation in ('pm grant', 'pm revoke', 'dumpsys package', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
             self.assertIn(operation, host)
         self.assertIn('期限時刻の通知が無効です。', host)
         self.assertIn('Synthetic permission-revocation deadline', host)

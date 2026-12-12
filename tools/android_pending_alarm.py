@@ -4,11 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 
 
 class PendingAlarmSectionError(ValueError):
     """Raised when dumpsys output does not expose the pending alarm section."""
+
+
+def _is_pending_alarm_heading(line: str) -> bool:
+    normalized = line.strip().lower()
+    return (
+        normalized.startswith(("pending alarms:", "pending alarm batches:"))
+        or re.fullmatch(r"[\d,]+\s+pending alarms:\s*", normalized) is not None
+    )
 
 
 def has_pending_alarm(dump: str, action: str) -> bool:
@@ -17,9 +26,7 @@ def has_pending_alarm(dump: str, action: str) -> bool:
     lines = dump.splitlines()
     try:
         start = next(
-            index
-            for index, line in enumerate(lines)
-            if line.strip().lower().startswith(("pending alarms:", "pending alarm batches:"))
+            index for index, line in enumerate(lines) if _is_pending_alarm_heading(line)
         )
     except StopIteration as error:
         candidates = [

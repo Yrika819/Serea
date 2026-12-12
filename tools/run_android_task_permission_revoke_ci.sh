@@ -33,10 +33,16 @@ alarm_is_pending() {
 }
 
 check_permission() {
-  local state
-  if ! state="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" 2>&1 | tr -d '\r')"; then
+  local phase="$1" package_dump state
+  if ! package_dump="$(adb -s "$serial" shell dumpsys package "$target_package" 2>&1 | tr -d '\r')"; then
+    printf 'query_failed=dumpsys package failed during %s\n' "$phase" >> "$evidence/permission-state.txt"
+    echo 'Android package permission-state query failed.' >&2
+    return 1
+  fi
+  printf '%s\n' "$package_dump" > "$evidence/package-dump-$phase.txt"
+  if ! state="$(printf '%s\n' "$package_dump" | python3 -B "$GITHUB_WORKSPACE/tools/android_package_permission_state.py" --user-id 0 "$permission" 2>&1)"; then
     printf 'query_failed=%s\n' "$state" >> "$evidence/permission-state.txt"
-    echo 'Android permission-state query failed.' >&2
+    echo 'Android runtime permission state was absent or ambiguous.' >&2
     return 1
   fi
   printf '%s\n' "$state"
@@ -44,7 +50,7 @@ check_permission() {
 
 adb -s "$serial" shell pm grant "$target_package" "$permission" \
   | tee "$evidence/permission-grant.txt"
-permission_before="$(check_permission)"
+permission_before="$(check_permission before-instrumentation)"
 printf 'before_instrumentation=%s\n' "$permission_before" > "$evidence/permission-state.txt"
 [[ "$permission_before" == granted ]]
 
@@ -98,7 +104,7 @@ printf 'pid_before_revoke=%s\n' "$pid_before" > "$evidence/process-death.txt"
 
 adb -s "$serial" shell pm revoke "$target_package" "$permission" \
   | tee "$evidence/permission-revoke.txt"
-permission_after="$(check_permission)"
+permission_after="$(check_permission after-revoke)"
 printf 'after_revoke=%s\n' "$permission_after" >> "$evidence/permission-state.txt"
 [[ "$permission_after" == denied ]]
 
@@ -167,7 +173,7 @@ grep -Fq "$receiver_marker" <<< "$receiver_log" || {
   exit 1
 }
 
-permission_after_alarm="$(check_permission)"
+permission_after_alarm="$(check_permission after-alarm)"
 [[ "$permission_after_alarm" == denied ]]
 notification_dump="$(adb -s "$serial" shell dumpsys notification --noredact 2>&1 | tr -d '\r')"
 printf '%s\n' "$notification_dump" > "$evidence/notification-state.txt"

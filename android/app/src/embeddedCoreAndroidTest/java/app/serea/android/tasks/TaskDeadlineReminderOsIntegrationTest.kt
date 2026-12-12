@@ -181,14 +181,21 @@ class TaskDeadlineReminderOsIntegrationTest {
                 ),
             )
             assertFalse(
-                "A fired alarm in the Android 15 pending-batch format must not be mistaken for pending.",
+                "A fired alarm in history must not be mistaken for one of Android 15's counted pending alarms.",
                 pendingAlarmSectionContainsAction(
-                    "Pending alarm batches: 0\nRecent Wakeup History:\n  app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                    "51 pending alarms: \nRecent Wakeup History:\n  app.serea.android.tasks.ACTION_TASK_DEADLINE",
                     "app.serea.android.tasks.ACTION_TASK_DEADLINE",
                 ),
             )
             assertTrue(
-                "An alarm in Android 15's current pending-batch section must be detected.",
+                "An alarm in Android 15's count-prefixed pending list must be detected.",
+                pendingAlarmSectionContainsAction(
+                    "51 pending alarms: \n    Alarm{app.serea.android.tasks.ACTION_TASK_DEADLINE}\nRecent Wakeup History:\n  none",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
+            assertTrue(
+                "The pending alarm batches header variant remains supported.",
                 pendingAlarmSectionContainsAction(
                     "Pending alarm batches: 1\n    Alarm{app.serea.android.tasks.ACTION_TASK_DEADLINE}\nRecent Wakeup History:\n  none",
                     "app.serea.android.tasks.ACTION_TASK_DEADLINE",
@@ -335,7 +342,9 @@ class TaskDeadlineReminderOsIntegrationTest {
         val lines = dump.lineSequence().toList()
         val pendingStart = lines.indexOfFirst { line ->
             val heading = line.trim().lowercase(Locale.ROOT)
-            heading.startsWith("pending alarms:") || heading.startsWith("pending alarm batches:")
+            heading.startsWith("pending alarms:") ||
+                heading.startsWith("pending alarm batches:") ||
+                Regex("[\\d,]+\\s+pending alarms:\\s*").matches(heading)
         }
         check(pendingStart >= 0) {
             val candidates = lines.filter {

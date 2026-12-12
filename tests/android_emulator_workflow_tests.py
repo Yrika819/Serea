@@ -2128,8 +2128,16 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
     def test_synthetic_outbox_recovery_runs_across_isolated_process_death(self) -> None:
         receiver = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text(encoding="utf-8")
         harness = (ROOT / "tools/run_android_process_death_harness.sh").read_text(encoding="utf-8")
-        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox', receiver)
-        self.assertRegex(receiver, r'if \(context\.packageName == ISOLATED_PACKAGE\)\s*\{\s*stage\("verify synthetic outbox recovery"\)\s*verifySyntheticOutbox\(context, token\)\s*\}')
+        prepare_seed = receiver.split('private suspend fun prepare(', 1)[1].split('private suspend fun verify(', 1)[0]
+        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) {', prepare_seed)
+        self.assertIn('prepareSyntheticLongHistories(context, repository, token, base)', prepare_seed)
+        self.assertIn('prepareSyntheticOutbox(context, token, base)', prepare_seed)
+        verify_seed = receiver.split('private suspend fun verify(', 1)[1].split('private fun syntheticLongHistoryIds(', 1)[0]
+        isolated_verify = verify_seed.split('if (context.packageName == ISOLATED_PACKAGE) {', 1)[1].split('}', 1)[0]
+        self.assertIn('stage("verify synthetic outbox recovery")', isolated_verify)
+        self.assertIn('verifySyntheticOutbox(context, token)', isolated_verify)
+        self.assertLess(isolated_verify.index('verifySyntheticLongHistories'), isolated_verify.index('verifySyntheticLongHistoryViewModel'))
+        self.assertLess(isolated_verify.index('verifySyntheticLongHistoryViewModel'), isolated_verify.index('verifySyntheticOutbox'))
         prepare = receiver.split('private suspend fun prepareSyntheticOutbox(', 1)[1].split('private suspend fun verifySyntheticOutbox(', 1)[0]
         verify = receiver.split('private suspend fun verifySyntheticOutbox(', 1)[1].split('private suspend fun prepareTasks(', 1)[0]
         self.assertIn('recordSyntheticCompletions = true', prepare)

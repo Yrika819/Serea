@@ -5,7 +5,38 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tools.android_pending_alarm import has_pending_alarm, PendingAlarmSectionError
+
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class AndroidPendingAlarmParserTest(unittest.TestCase):
+    ACTION = "app.serea.android.tasks.ACTION_TASK_DEADLINE"
+
+    def test_only_pending_section_counts_not_recent_alarm_history(self):
+        dump = (
+            "Current Alarm Manager state:\n"
+            "  Pending alarms:\n"
+            "    none\n"
+            "  Recent Wakeup History:\n"
+            f"    {self.ACTION}\n"
+            "  Alarm Stats:\n"
+            f"    {self.ACTION}\n"
+        )
+        self.assertFalse(has_pending_alarm(dump, self.ACTION))
+
+    def test_pending_section_detects_action_and_stops_at_next_heading(self):
+        dump = (
+            "  Pending alarms:\n"
+            f"    Alarm{{{self.ACTION}}}\n"
+            "  Recent Wakeup History:\n"
+            "    old alarm\n"
+        )
+        self.assertTrue(has_pending_alarm(dump, self.ACTION))
+
+    def test_missing_pending_section_fails_closed(self):
+        with self.assertRaises(PendingAlarmSectionError):
+            has_pending_alarm("Recent Wakeup History:\n" + self.ACTION, self.ACTION)
 
 
 class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
@@ -190,6 +221,8 @@ esac
         self.assertIn('BuildConfig.DEBUG && deliveryResult == TaskDeadlineDeliveryResult.PERMISSION_BLOCKED', receiver)
         self.assertIn('Local task deadline alarm received; notification delivery is currently unavailable.', receiver)
         self.assertIn('receiver-delivery-log.txt', host)
+        self.assertIn('alarm_is_pending "$current_alarm" "$probe_action"', host)
+        self.assertNotIn('grep -Fq "$probe_action" <<< "$current_alarm"', host)
         self.assertNotIn(method, runner)
         for operation in ('pm grant', 'pm revoke', 'pm check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
             self.assertIn(operation, host)

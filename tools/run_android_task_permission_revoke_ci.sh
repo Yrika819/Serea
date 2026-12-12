@@ -27,6 +27,11 @@ permission_button='通知を許可'
 [[ "$campaign_token" =~ ^[A-Za-z0-9-]{1,120}$ ]]
 mkdir -p "$evidence"
 
+alarm_is_pending() {
+  local dump="$1" action="$2"
+  printf '%s\n' "$dump" | python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action"
+}
+
 adb -s "$serial" shell pm grant "$target_package" "$permission" \
   | tee "$evidence/permission-grant.txt"
 permission_before="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" | tr -d '\r')"
@@ -59,7 +64,7 @@ deadline_seconds=$((deadline_ms / 1000))
 
 alarm_before="$(adb -s "$serial" shell dumpsys alarm 2>&1 | tr -d '\r')"
 printf '%s\n' "$alarm_before" > "$evidence/alarm-before-revoke.txt"
-grep -Fq "$probe_action" <<< "$alarm_before" || {
+alarm_is_pending "$alarm_before" "$probe_action" || {
   echo 'The host could not find the one-shot synthetic alarm before permission revocation.' >&2
   exit 1
 }
@@ -108,7 +113,7 @@ pre_deadline_watchdog=$((SECONDS + 120))
 deadline_reached=0
 while (( SECONDS < pre_deadline_watchdog )); do
   current_alarm="$(adb -s "$serial" shell dumpsys alarm 2>&1 | tr -d '\r')"
-  if ! grep -Fq "$probe_action" <<< "$current_alarm"; then
+  if ! alarm_is_pending "$current_alarm" "$probe_action"; then
     printf '%s\n' "$current_alarm" > "$evidence/alarm-before-deadline.txt"
     echo 'The synthetic alarm disappeared before its scheduled deadline.' >&2
     exit 1
@@ -131,7 +136,7 @@ alarm_deadline=$((SECONDS + 180))
 consumed=0
 while (( SECONDS < alarm_deadline )); do
   current_alarm="$(adb -s "$serial" shell dumpsys alarm 2>&1 | tr -d '\r')"
-  if ! grep -Fq "$probe_action" <<< "$current_alarm"; then
+  if ! alarm_is_pending "$current_alarm" "$probe_action"; then
     consumed=1
     printf '%s\n' "$current_alarm" > "$evidence/alarm-after-dispatch.txt"
     break

@@ -57,7 +57,10 @@ fn native_initialize_gate_holds_open_owner_until_release() {
     }
 
     diagnostic_release().unwrap();
-    let handle = received.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let handle = received
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
     worker.join().unwrap();
     assert!(get_status(handle).unwrap());
     close(handle).unwrap();

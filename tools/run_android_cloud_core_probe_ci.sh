@@ -6,6 +6,7 @@ case "$method" in
   'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'|\
   'app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'|\
+  'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume'|\
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
   'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\

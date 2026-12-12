@@ -248,6 +248,9 @@ jobs:
           - case_name: task-reminder-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification
             mode: instrumentation
+          - case_name: task-reminder-channel-disabled-os-delivery
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume
+            mode: instrumentation
           - case_name: joined-chat-memory-16k
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
             mode: instrumentation

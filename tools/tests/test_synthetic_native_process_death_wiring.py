@@ -155,6 +155,19 @@ esac
         self.assertNotIn('expected_page_size: 16384', row)
         self.assertIn(method, (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text())
 
+    def test_channel_disabled_reminder_probe_uses_a_separate_alarm_quota_case(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        job = workflow.split('android-cloud-core-loopback:', 1)[1].split('\n  android-', 1)[0]
+        self.assertIn('max-parallel: 4', job)
+        method = 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume'
+        self.assertIn('case_name: task-reminder-channel-disabled-os-delivery', workflow)
+        row = workflow.split('case_name: task-reminder-channel-disabled-os-delivery', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(method, row)
+        self.assertIn('mode: instrumentation', row)
+        self.assertNotIn('page_size_label: 16KB', row)
+        self.assertNotIn('expected_page_size: 16384', row)
+        self.assertIn(method, (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text())
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()

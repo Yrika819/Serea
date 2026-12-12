@@ -167,6 +167,37 @@ esac
         self.assertNotIn('page_size_label: 16KB', row)
         self.assertNotIn('expected_page_size: 16384', row)
         self.assertIn(method, (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text())
+        self.assertIn('inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume',
+                      (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text())
+
+    def test_permission_revoke_probe_is_a_bounded_host_orchestrated_exact_case(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        method = 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation'
+        self.assertIn('case_name: task-reminder-permission-revocation-os-delivery', workflow)
+        row = workflow.split('case_name: task-reminder-permission-revocation-os-delivery', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(method, row)
+        self.assertIn('mode: task-notification-permission-revoke', row)
+        self.assertNotIn('expected_page_size: 16384', row)
+
+        probe = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
+        host = (ROOT / 'tools/run_android_task_permission_revoke_ci.sh').read_text()
+        apk_verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
+        runner = (ROOT / 'android/app/src/androidTest/java/app/serea/android/SereaIsolatedAndroidJUnitRunner.kt').read_text()
+        self.assertIn(method, probe)
+        self.assertIn('run_android_task_permission_revoke_ci.sh', probe)
+        self.assertIn('scheduleAlarmBeforeHostPermissionRevocation', apk_verifier)
+        receiver = (ROOT / 'android/app/src/main/java/app/serea/android/tasks/AndroidTaskDeadlineReminders.kt').read_text()
+        self.assertIn('BuildConfig.DEBUG && deliveryResult == TaskDeadlineDeliveryResult.PERMISSION_BLOCKED', receiver)
+        self.assertIn('Local task deadline alarm received; notification delivery is currently unavailable.', receiver)
+        self.assertIn('receiver-delivery-log.txt', host)
+        self.assertNotIn(method, runner)
+        for operation in ('pm grant', 'pm revoke', 'pm check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
+            self.assertIn(operation, host)
+        self.assertIn('期限時刻の通知が無効です。', host)
+        self.assertIn('Synthetic permission-revocation deadline', host)
+        self.assertIn('通知を許可', host)
+        self.assertNotIn('force-stop', host)
+        self.assertNotIn('appops set', host)
 
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()

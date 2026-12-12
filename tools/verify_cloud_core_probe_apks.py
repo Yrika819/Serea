@@ -18,6 +18,10 @@ REQUIRED_METHODS = (
     ("Lapp/serea/android/core/EmbeddedCoreNativeRaceTest;", "cancellationLifecycleRaces"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"),
+    ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
+     "inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume"),
+    ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
+     "scheduleAlarmBeforeHostPermissionRevocation"),
     ("Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;",
 
      "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"),

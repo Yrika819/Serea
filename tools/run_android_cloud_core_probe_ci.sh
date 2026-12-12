@@ -7,6 +7,7 @@ case "$method" in
   'app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume'|\
+  'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation'|\
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
   'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\
@@ -20,6 +21,8 @@ case "$mode" in
     [[ "$method" == 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply' ]] || exit 2 ;;
   formal-memory-process-death)
     [[ "$method" == 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement' ]] || exit 2 ;;
+  task-notification-permission-revoke)
+    [[ "$method" == 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation' ]] || exit 2 ;;
   *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
 esac
 expected_page_size="${SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE:-4096}"
@@ -28,6 +31,10 @@ case "$expected_page_size" in
   16384) profile='api35-16k' ;;
   *) echo 'Unsupported expected Android page size; allowed values are 4096 and 16384.' >&2; exit 2 ;;
 esac
+if [[ "$mode" == task-notification-permission-revoke && "$expected_page_size" != 4096 ]]; then
+  echo 'The host permission-revocation probe is restricted to its API 35 / 4KB exact case.' >&2
+  exit 2
+fi
 target_package='app.serea.android.isolated'
 test_package='app.serea.android.isolated.test'
 runner='app.serea.android.SereaIsolatedAndroidJUnitRunner'
@@ -155,6 +162,8 @@ expected = {
     "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle",
     "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification",
+    "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume",
+    "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation",
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
     "app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration",
@@ -177,6 +186,11 @@ elif [[ "$mode" == formal-memory-process-death ]]; then
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
     | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_synthetic_formal_memory_process_death.sh" "$campaign_token" "$evidence"
+elif [[ "$mode" == task-notification-permission-revoke ]]; then
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
+    > "$evidence/fresh-namespace-seed.txt" 2>&1
+  EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/run_android_task_permission_revoke_ci.sh" \
+    "$serial" "$target_package" "$test_package" "$runner" "$method" "$campaign_token" "$evidence"
 else
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
     > "$evidence/fresh-namespace-seed.txt" 2>&1

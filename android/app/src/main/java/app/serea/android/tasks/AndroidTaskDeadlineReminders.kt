@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import app.serea.android.BuildConfig
 import androidx.core.content.ContextCompat
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -196,8 +197,14 @@ class TaskDeadlineReminderReceiver : BroadcastReceiver() {
             try {
                 val repository = encryptedTaskRepository(context)
                 val plan = TaskDeadlineReminderPlan(taskId, revision, triggerAt)
-                when (TaskDeadlineReminderDelivery(repository, AndroidTaskDeadlineNotificationSink(context))
-                    .deliver(plan, Instant.now())) {
+                val deliveryResult = TaskDeadlineReminderDelivery(
+                    repository,
+                    AndroidTaskDeadlineNotificationSink(context),
+                ).deliver(plan, Instant.now())
+                if (BuildConfig.DEBUG && deliveryResult == TaskDeadlineDeliveryResult.PERMISSION_BLOCKED) {
+                    Log.i(TAG, "Local task deadline alarm received; notification delivery is currently unavailable.")
+                }
+                when (deliveryResult) {
                     TaskDeadlineDeliveryResult.NOT_YET_DUE -> AndroidTaskDeadlineReminderBackend(context)
                         .schedule(plan) // Wall clock/time changes may make an alarm early; preserve it.
                     TaskDeadlineDeliveryResult.DELIVERED,

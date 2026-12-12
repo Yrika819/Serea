@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -219,8 +220,61 @@ class TaskDeadlineReminderOsIntegrationTest {
         }
     }
 
-    private fun createTimedTask(repository: EncryptedTaskRepository, title: String): Task {
-        val deadline = Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.SECONDS)
+    @Test fun scheduleAlarmBeforeHostPermissionRevocation() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        assertEquals(
+            "This probe must run only in the disposable CI application namespace.",
+            "app.serea.android.isolated",
+            context.packageName,
+        )
+        assertTrue("Runtime notification permission is available only on API 33+.", Build.VERSION.SDK_INT >= 33)
+        assertEquals(
+            PackageManager.PERMISSION_GRANTED,
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS),
+        )
+
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        assertNull(notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL))
+        notificationManager.createNotificationChannel(
+            NotificationChannel(
+                TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                "Synthetic permission-revocation integration test",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
+        assertTrue(notificationManager.areNotificationsEnabled())
+
+        val repository = EncryptedTaskRepository(TasksDatabase.open(context).taskDao(), KeystoreTaskCipher())
+        assertTrue(runBlocking { repository.list() }.isEmpty())
+        val task = createTimedTask(repository, "Synthetic permission-revocation deadline", secondsFromNow = 90)
+        AndroidTaskDeadlineReminderService(context).reconcile(runBlocking { repository.list() }, Instant.now())
+        assertTrue(
+            "The synthetic inexact alarm must be pending before the host revokes permission.",
+            taskDeadlineAlarmPending(instrumentation),
+        )
+        val deadlineEpochMs = LocalDateTime.of(
+            requireNotNull(task.dueDate),
+            requireNotNull(task.dueTime),
+        )
+            .toInstant(ZoneOffset.UTC)
+            .toEpochMilli()
+        Log.i(HOST_PERMISSION_REVOKE_LOG_TAG, "TASK_PREPARED_ID=${task.id};DEADLINE_EPOCH_MS=$deadlineEpochMs")
+
+        // Leave the task screen in the background. The host revokes permission only after this
+        // method returns, so Android can kill the real app process without killing the test run.
+        instrumentation.startActivitySync(
+            Intent(context, TasksActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        assertTrue(UiDevice.getInstance(instrumentation).pressHome())
+    }
+
+    private fun createTimedTask(
+        repository: EncryptedTaskRepository,
+        title: String,
+        secondsFromNow: Long = 30,
+    ): Task {
+        val deadline = Instant.now().plusSeconds(secondsFromNow).truncatedTo(ChronoUnit.SECONDS)
         val localDeadline = LocalDateTime.ofInstant(deadline, ZoneOffset.UTC)
         return runBlocking {
             repository.create(
@@ -282,4 +336,8 @@ class TaskDeadlineReminderOsIntegrationTest {
         instrumentation.uiAutomation.executeShellCommand(command).use { descriptor ->
             ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
         }
+
+    private companion object {
+        const val HOST_PERMISSION_REVOKE_LOG_TAG = "SereaTaskPermRevoke"
+    }
 }

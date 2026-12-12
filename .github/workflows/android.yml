@@ -211,7 +211,8 @@ jobs:
             page_size_label: 16KB
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
-            emulator_memory_mb: 4096
+            # 4 GiB allowed the Android low-memory killer to kill the process-death receiver before seeding.
+            emulator_memory_mb: 6144
           - case_name: memory-management-api
             test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
             mode: instrumentation

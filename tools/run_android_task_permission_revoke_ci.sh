@@ -32,9 +32,19 @@ alarm_is_pending() {
   printf '%s\n' "$dump" | python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action"
 }
 
+check_permission() {
+  local state
+  if ! state="$(adb -s "$serial" shell cmd package check-permission "$permission" "$target_package" 2>&1 | tr -d '\r')"; then
+    printf 'query_failed=%s\n' "$state" >> "$evidence/permission-state.txt"
+    echo 'Android permission-state query failed.' >&2
+    return 1
+  fi
+  printf '%s\n' "$state"
+}
+
 adb -s "$serial" shell pm grant "$target_package" "$permission" \
   | tee "$evidence/permission-grant.txt"
-permission_before="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" | tr -d '\r')"
+permission_before="$(check_permission)"
 printf 'before_instrumentation=%s\n' "$permission_before" > "$evidence/permission-state.txt"
 [[ "$permission_before" == granted ]]
 
@@ -88,7 +98,7 @@ printf 'pid_before_revoke=%s\n' "$pid_before" > "$evidence/process-death.txt"
 
 adb -s "$serial" shell pm revoke "$target_package" "$permission" \
   | tee "$evidence/permission-revoke.txt"
-permission_after="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" | tr -d '\r')"
+permission_after="$(check_permission)"
 printf 'after_revoke=%s\n' "$permission_after" >> "$evidence/permission-state.txt"
 [[ "$permission_after" == denied ]]
 
@@ -157,7 +167,7 @@ grep -Fq "$receiver_marker" <<< "$receiver_log" || {
   exit 1
 }
 
-permission_after_alarm="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" | tr -d '\r')"
+permission_after_alarm="$(check_permission)"
 [[ "$permission_after_alarm" == denied ]]
 notification_dump="$(adb -s "$serial" shell dumpsys notification --noredact 2>&1 | tr -d '\r')"
 printf '%s\n' "$notification_dump" > "$evidence/notification-state.txt"
@@ -234,7 +244,7 @@ adb -s "$serial" shell rm -f "$remote_hierarchy"
   echo 'Relaunched Tasks UI did not expose the notification-permission warning.' >&2
   exit 1
 }
-permission_after_resume="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" | tr -d '\r')"
+permission_after_resume="$(check_permission)"
 [[ "$permission_after_resume" == denied ]]
 pid_after_resume="$(adb -s "$serial" shell pidof "$target_package" | tr -d '\r' | awk '{print $1}')"
 [[ "$pid_after_resume" =~ ^[0-9]+$ && "$pid_after_resume" != "$pid_before" ]]

@@ -311,20 +311,22 @@ class UsageLedgerDatabaseTest {
         assertEquals(beforeSummary, usage.summaries())
         assertNotNull(db.usageDao().reservation("kept-send"))
         assertNotNull(db.usageDao().ledger("kept-send"))
-        assertSyntheticWalCapacityFailureIsRecoverable()
+        assertSyntheticSqliteFullRollbackAndWalReopen()
     }
 
-    private fun assertSyntheticWalCapacityFailureIsRecoverable() {
-        val name = "synthetic-wal-capacity-${UUID.randomUUID()}.db"
+    private fun assertSyntheticSqliteFullRollbackAndWalReopen() {
+        // The API 26 WAL page-quota experiment did not yield SQLITE_FULL; use the
+        // rollback journal for deterministic injection, then reopen in WAL mode.
+        val name = "synthetic-sqlite-full-${UUID.randomUUID()}.db"
         try {
             val fileDb = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
-                .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+                .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
                 .allowMainThreadQueries()
                 .build()
             try {
                 val raw = fileDb.openHelper.writableDatabase
-                assertEquals("wal", queryString(raw, "PRAGMA journal_mode"))
-                raw.execSQL("CREATE TABLE synthetic_wal_capacity (payload BLOB NOT NULL)")
+                assertEquals("truncate", queryString(raw, "PRAGMA journal_mode"))
+                raw.execSQL("CREATE TABLE synthetic_sqlite_full (payload BLOB NOT NULL)")
                 val currentPages = queryLong(raw, "PRAGMA page_count")
                 assertEquals(currentPages, queryLong(raw, "PRAGMA max_page_count = $currentPages"))
 
@@ -333,7 +335,7 @@ class UsageLedgerDatabaseTest {
                 fileDb.beginTransaction()
                 try {
                     raw.execSQL(
-                        "INSERT INTO synthetic_wal_capacity(payload) VALUES (?)",
+                        "INSERT INTO synthetic_sqlite_full(payload) VALUES (?)",
                         arrayOf(ByteArray(1024 * 1024) { 0x53.toByte() }),
                     )
                     fileDb.setTransactionSuccessful()
@@ -346,10 +348,13 @@ class UsageLedgerDatabaseTest {
                         if (writeFailure == null) writeFailure = failure else transactionEndFailure = failure
                     }
                 }
-                assertTrue("Bounded SQLite page quota must fail the synthetic write with SQLITE_FULL.", writeFailure is SQLiteFullException)
+                assertTrue(
+                    "Bounded rollback-journal page quota must fail with SQLITE_FULL; observed ${writeFailure?.javaClass?.name ?: "no exception"}.",
+                    writeFailure is SQLiteFullException,
+                )
                 assertNull("The transaction must close cleanly after the injected full-database failure.", transactionEndFailure)
-                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_wal_capacity"))
-                assertWalHealthy(raw)
+                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_sqlite_full"))
+                assertEquals("ok", queryString(raw, "PRAGMA integrity_check"))
             } finally {
                 fileDb.close()
             }
@@ -360,7 +365,7 @@ class UsageLedgerDatabaseTest {
                 .build()
             try {
                 val raw = reopened.openHelper.writableDatabase
-                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_wal_capacity"))
+                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_sqlite_full"))
                 assertWalHealthy(raw)
             } finally {
                 reopened.close()

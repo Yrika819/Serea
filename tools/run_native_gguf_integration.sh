@@ -9,9 +9,14 @@ mkdir -p "$diagnostics_root"
 test -f "$model_path"
 test "$(stat -c %s "$model_path")" = 101016128
 test "$(sha256sum "$model_path" | awk '{print $1}')" = e3131339bf4e8065265593d4fd8f7bb7ff2d3abff1edb5618aa1197b89cad9f5
+expected_page_size="${SEREA_NATIVE_EXPECTED_PAGE_SIZE:-4096}"
+if [[ "$expected_page_size" != "4096" && "$expected_page_size" != "16384" ]]; then
+  printf 'Unsupported Native runtime page-size expectation: %s.\n' "$expected_page_size" >&2
+  exit 2
+fi
 runtime_page_size="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
-if [[ "$runtime_page_size" != "4096" ]]; then
-  printf 'Expected API 35 google_apis x86_64 4 KB runtime pages (4096); got %s.\n' "$runtime_page_size" >&2
+if [[ "$runtime_page_size" != "$expected_page_size" ]]; then
+  printf 'Expected API 35 x86_64 runtime page size (%s); got %s.\n' "$expected_page_size" "$runtime_page_size" >&2
   exit 1
 fi
 

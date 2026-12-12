@@ -224,7 +224,7 @@ esac
         self.assertIn('alarm_is_pending "$current_alarm" "$probe_action"', host)
         self.assertNotIn('grep -Fq "$probe_action" <<< "$current_alarm"', host)
         self.assertNotIn(method, runner)
-        for operation in ('pm grant', 'pm revoke', 'pm check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
+        for operation in ('pm grant', 'pm revoke', 'cmd package check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
             self.assertIn(operation, host)
         self.assertIn('期限時刻の通知が無効です。', host)
         self.assertIn('Synthetic permission-revocation deadline', host)
@@ -253,10 +253,30 @@ esac
         self.assertIn("'build-tools;35.0.0'", workflow)
         self.assertIn('native-apk-16kb-alignment.txt', workflow)
 
+    def test_16kb_native_memory_process_death_uses_observed_safe_guest_memory(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        row = workflow.split('case_name: native-memory-process-death-16k', 1)[1].split('case_name:', 1)[0]
+        self.assertIn('emulator_memory_mb: 6144', row)
+        self.assertIn('low-memory killer to kill the process-death receiver', row)
+
+    def test_real_native_model_lifecycle_runs_in_4k_and_16k_environments(self):
+        workflow = (ROOT / '.github/workflows/g10-b1-native.yml').read_text()
+        self.assertIn('target: google_apis_ps16k', workflow)
+        self.assertIn("SEREA_NATIVE_EXPECTED_PAGE_SIZE: '${{ matrix.runtime_page_size }}'", workflow)
+        self.assertIn('label: 4kb', workflow)
+        self.assertIn('runtime_page_size: 4096', workflow)
+        self.assertIn('label: 16kb', workflow)
+        self.assertIn('runtime_page_size: 16384', workflow)
+        self.assertIn('google_apis_ps16k', workflow)
+        self.assertIn("matrix.runtime_page_size == 16384 && '-memory 6144'", workflow)
+        self.assertIn('run_native_gguf_integration.sh', workflow)
+
     def test_real_native_cancellation_records_the_emulator_page_size(self):
         script = (ROOT / 'tools/run_native_gguf_integration.sh').read_text()
         self.assertIn('adb shell getconf PAGE_SIZE', script)
-        self.assertIn('runtime_page_size" != "4096"', script)
+        self.assertIn('SEREA_NATIVE_EXPECTED_PAGE_SIZE:-4096', script)
+        self.assertIn('expected_page_size" != "4096" && "$expected_page_size" != "16384"', script)
+        self.assertIn('runtime_page_size" != "$expected_page_size"', script)
         self.assertIn('api_level abi runtime_page_size runner_profile', script)
         self.assertIn('runtime_page_size=%s', script)
 
@@ -288,7 +308,7 @@ esac
             self.assertIn('page_size_label: 16KB', row)
             self.assertIn('expected_page_size: 16384', row)
             self.assertIn('system_image_target: google_apis_ps16k', row)
-            expected_memory_mb = 6144 if case_name == 'embedded-core-lifecycle-16k' else 4096
+            expected_memory_mb = 6144 if case_name in {'embedded-core-lifecycle-16k', 'native-memory-process-death-16k'} else 4096
             self.assertIn(f'emulator_memory_mb: {expected_memory_mb}', row)
         self.assertIn("format('-memory {0}', matrix.emulator_memory_mb)", workflow)
         self.assertIn('minimum_16kb_available_kb=786432', script)

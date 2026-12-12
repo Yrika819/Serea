@@ -24,6 +24,48 @@ fn gate_wait_timeout_does_not_leave_gate_armed() {
 }
 
 #[test]
+fn native_initialize_gate_holds_open_owner_until_release() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "serea-native-init-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after Unix epoch")
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&root).expect("fresh synthetic test directory");
+    let path = root.join("synthetic.db").to_string_lossy().into_owned();
+    let (sent, received) = mpsc::channel();
+    diagnostic_arm().unwrap();
+    let worker = std::thread::spawn(move || {
+        sent.send(initialize(path)).unwrap();
+    });
+
+    let entered = diagnostic_wait_entered();
+    if entered.is_err() {
+        // The regression path completes initialization without reaching the intended
+        // in-native checkpoint. Close its generated owner before making the test fail.
+        if let Ok(Ok(handle)) = received.recv_timeout(Duration::from_secs(10)) {
+            close(handle).unwrap();
+        }
+        worker.join().unwrap();
+        std::fs::remove_dir_all(&root).expect("remove only this unique synthetic directory");
+        panic!("native initialize returned without entering its cancellation checkpoint");
+    }
+
+    diagnostic_release().unwrap();
+    let handle = received.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    worker.join().unwrap();
+    assert!(get_status(handle).unwrap());
+    close(handle).unwrap();
+    assert!(get_status(handle).is_err());
+    std::fs::remove_dir_all(&root).expect("remove only this unique synthetic directory");
+}
+
+#[test]
 fn native_status_gate_defers_close_until_native_returns() {
     let _serial = TEST_LOCK
         .lock()

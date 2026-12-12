@@ -41,6 +41,23 @@ def require_exact_method(dexdump: str, class_descriptor: str, method_name: str) 
     raise ValueError(f"DEX does not contain the exact method {class_descriptor}#{method_name}")
 
 
+def require_methods_across_dexdumps(dexdumps: list[str], methods=REQUIRED_METHODS) -> None:
+    missing = []
+    for descriptor, method_name in methods:
+        present = False
+        for dexdump in dexdumps:
+            try:
+                require_exact_method(dexdump, descriptor, method_name)
+                present = True
+                break
+            except ValueError:
+                continue
+        if not present:
+            missing.append(f"{descriptor}#{method_name}")
+    if missing:
+        raise ValueError("DEX lacks exact method(s): " + ", ".join(missing))
+
+
 def run_tool(argv: list[str]) -> str:
     result = subprocess.run(argv, capture_output=True, text=True, check=False)
     if result.returncode:
@@ -75,23 +92,22 @@ def signer(apksigner: Path, apk: Path) -> str:
     return fingerprint
 
 
+def dex_names_from_archive(names: list[str]) -> list[str]:
+    return sorted(name for name in names
+                  if re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", name))
+
+
 def verify_method_in_apk(apk: Path, dexdump: Path) -> None:
     with zipfile.ZipFile(apk) as archive, tempfile.TemporaryDirectory(prefix="serea-dex-") as temporary:
-        dex_names = sorted(name for name in archive.namelist()
-                           if re.fullmatch(r"classes(?:[2-9][0-9]*)?\.dex", name))
+        dex_names = dex_names_from_archive(archive.namelist())
         if not dex_names:
             raise ValueError("Instrumentation APK contains no DEX files")
+        dexdumps = []
         for index, name in enumerate(dex_names):
             dex = Path(temporary) / f"classes-{index}.dex"
             dex.write_bytes(archive.read(name))
-            output = run_tool([str(dexdump), "-f", str(dex)])
-            try:
-                for descriptor, method_name in REQUIRED_METHODS:
-                    require_exact_method(output, descriptor, method_name)
-                return
-            except ValueError:
-                continue
-    raise ValueError("Instrumentation APK lacks one or more exact required DEX methods")
+            dexdumps.append(run_tool([str(dexdump), "-f", str(dex)]))
+        require_methods_across_dexdumps(dexdumps)
 
 
 def verify_manifest(aapt: Path, apk: Path, expected_package: str) -> None:

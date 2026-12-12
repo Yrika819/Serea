@@ -347,8 +347,11 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
     def test_firebase_cli_and_transitive_dependencies_are_locked(self):
         package = json.loads((ROOT / "tools/firebase-distribution/package.json").read_text(encoding="utf-8"))
         lock = json.loads((ROOT / "tools/firebase-distribution/package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["dependencies"]["firebase-tools"], "15.34.1")
-        self.assertEqual(lock["packages"]["node_modules/firebase-tools"]["version"], "15.34.1")
+        self.assertEqual(package["dependencies"]["firebase-tools"], "15.39.0")
+        firebase_tools = lock["packages"]["node_modules/firebase-tools"]
+        self.assertEqual(firebase_tools["version"], "15.39.0")
+        self.assertEqual(firebase_tools["dependencies"]["tar"], "^7.5.21")
+        self.assertEqual(lock["packages"]["node_modules/tar"]["version"], "7.5.22")
         self.assertEqual(lock["packages"]["node_modules/cross-spawn"]["version"], "7.1.2")
         self.assertEqual(lock["packages"]["node_modules/ws"]["version"], "8.23.2")
         self.assertNotIn("node_modules/google-logging-utils", lock["packages"])

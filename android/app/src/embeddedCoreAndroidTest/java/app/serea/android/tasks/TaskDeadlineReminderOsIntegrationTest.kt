@@ -165,6 +165,20 @@ class TaskDeadlineReminderOsIntegrationTest {
             val task = createTimedTask(repository, "Synthetic channel-disabled deadline")
             tasks += task
             reminderService.reconcile(runBlocking { repository.list() }, Instant.now())
+            assertFalse(
+                "A fired alarm in Recent Wakeup History must not be mistaken for a pending alarm.",
+                pendingAlarmSectionContainsAction(
+                    "Pending alarms:\n  none\nRecent Wakeup History:\n  app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
+            assertTrue(
+                "An alarm listed in the Pending alarms section must be detected.",
+                pendingAlarmSectionContainsAction(
+                    "Pending alarms:\n    Alarm{app.serea.android.tasks.ACTION_TASK_DEADLINE}\nRecent Wakeup History:\n  none",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
             assertTrue(
                 "The one-shot alarm must be pending before changing the channel settings.",
                 taskDeadlineAlarmPending(instrumentation),
@@ -297,9 +311,22 @@ class TaskDeadlineReminderOsIntegrationTest {
         return condition()
     }
 
-    private fun taskDeadlineAlarmPending(instrumentation: Instrumentation): Boolean =
-        executeShellCommand(instrumentation, "dumpsys alarm")
-            .contains("app.serea.android.tasks.ACTION_TASK_DEADLINE")
+    private fun taskDeadlineAlarmPending(instrumentation: Instrumentation): Boolean {
+        val dump = executeShellCommand(instrumentation, "dumpsys alarm")
+        return pendingAlarmSectionContainsAction(dump, "app.serea.android.tasks.ACTION_TASK_DEADLINE")
+    }
+
+    private fun pendingAlarmSectionContainsAction(dump: String, action: String): Boolean {
+        val pendingStart = dump.indexOf("Pending alarms:")
+        check(pendingStart >= 0) { "dumpsys alarm output is missing the Pending alarms section." }
+        val recentHistoryStart = dump.indexOf("Recent Wakeup History:", startIndex = pendingStart)
+        val pendingSection = if (recentHistoryStart >= 0) {
+            dump.substring(pendingStart, recentHistoryStart)
+        } else {
+            dump.substring(pendingStart)
+        }
+        return pendingSection.contains(action)
+    }
 
     private fun disableTaskDeadlineChannel(
         context: Context,

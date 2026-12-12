@@ -335,6 +335,11 @@ jobs:
             --source-sha "$SOURCE_SHA" --build-sha "$GITHUB_SHA" \
             --build-tree "$(git rev-parse 'HEAD^{tree}')" \
             --run-id "$GITHUB_RUN_ID" --output "$output/provenance.json"
+          python3 -B tools/verify_android_16kb_apk_alignment.py \
+            --apk "$target" --apk "$test_apk" --require-native "$target" \
+            --zipalign "$ANDROID_HOME/build-tools/35.0.0/zipalign" \
+            --source-sha "$SOURCE_SHA" --build-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            | tee "$output/native-16kb-alignment.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           cp "$target" "$output/owner-candidate/serea-cloud-core-fixed-probe.apk"
           cp "$test_apk" "$output/diagnostic-pair/app-isolated-androidTest.apk"
           cp "$target" "$output/diagnostic-pair/app-isolated.apk"
@@ -396,6 +401,8 @@ jobs:
         run: test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
       - name: Test Android CI host preflight and APT fallback helpers
         run: python3 -m unittest tools.test_android_ci_host -v
+      - name: Test Android 16 KB ELF and APK alignment verifier
+        run: python3 -B tools/tests/test_android_16kb_alignment.py
       - name: Test independent signing state and recovery CLI (portable core)
         # These suites exercise portable signing-state logic. The CLI safety suite
         # (tests.test_serea_signing_cli) asserts a macOS Temurin/JDK layout and is

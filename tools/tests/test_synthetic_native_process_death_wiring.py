@@ -199,6 +199,17 @@ esac
         self.assertNotIn('force-stop', host)
         self.assertNotIn('appops set', host)
 
+    def test_source_bound_core_apks_verify_16kb_elf_and_zip_alignment(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        verifier = (ROOT / 'tools/verify_android_16kb_apk_alignment.py').read_text()
+        self.assertIn('verify_android_16kb_apk_alignment.py', workflow)
+        self.assertIn('--require-native "$target"', workflow)
+        self.assertIn('native-16kb-alignment.txt', workflow)
+        self.assertIn('Test Android 16 KB ELF and APK alignment verifier', workflow)
+        self.assertIn('PT_LOAD', verifier)
+        self.assertIn('p_align', verifier)
+        self.assertIn('[str(zipalign), "-c", "-P", "16", "-v", "4"', verifier)
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()

@@ -349,6 +349,9 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         lock = json.loads((ROOT / "tools/firebase-distribution/package-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(package["dependencies"]["firebase-tools"], "15.34.1")
         self.assertEqual(lock["packages"]["node_modules/firebase-tools"]["version"], "15.34.1")
+        self.assertEqual(lock["packages"]["node_modules/cross-spawn"]["version"], "7.1.2")
+        self.assertEqual(lock["packages"]["node_modules/ws"]["version"], "8.23.2")
+        self.assertNotIn("node_modules/google-logging-utils", lock["packages"])
 
 
 if __name__ == "__main__":

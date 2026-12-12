@@ -22,6 +22,7 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -179,6 +180,20 @@ class TaskDeadlineReminderOsIntegrationTest {
                     "app.serea.android.tasks.ACTION_TASK_DEADLINE",
                 ),
             )
+            assertFalse(
+                "A fired alarm in the Android 15 pending-batch format must not be mistaken for pending.",
+                pendingAlarmSectionContainsAction(
+                    "Pending alarm batches: 0\nRecent Wakeup History:\n  app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
+            assertTrue(
+                "An alarm in Android 15's current pending-batch section must be detected.",
+                pendingAlarmSectionContainsAction(
+                    "Pending alarm batches: 1\n    Alarm{app.serea.android.tasks.ACTION_TASK_DEADLINE}\nRecent Wakeup History:\n  none",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
             assertTrue(
                 "The one-shot alarm must be pending before changing the channel settings.",
                 taskDeadlineAlarmPending(instrumentation),
@@ -317,15 +332,22 @@ class TaskDeadlineReminderOsIntegrationTest {
     }
 
     private fun pendingAlarmSectionContainsAction(dump: String, action: String): Boolean {
-        val pendingStart = dump.indexOf("Pending alarms:")
-        check(pendingStart >= 0) { "dumpsys alarm output is missing the Pending alarms section." }
-        val recentHistoryStart = dump.indexOf("Recent Wakeup History:", startIndex = pendingStart)
-        val pendingSection = if (recentHistoryStart >= 0) {
-            dump.substring(pendingStart, recentHistoryStart)
-        } else {
-            dump.substring(pendingStart)
+        val lines = dump.lineSequence().toList()
+        val pendingStart = lines.indexOfFirst { line ->
+            val heading = line.trim().lowercase(Locale.ROOT)
+            heading.startsWith("pending alarms:") || heading.startsWith("pending alarm batches:")
         }
-        return pendingSection.contains(action)
+        check(pendingStart >= 0) {
+            val candidates = lines.filter {
+                "pending" in it.lowercase(Locale.ROOT) && "alarm" in it.lowercase(Locale.ROOT)
+            }.take(10)
+            "dumpsys alarm output is missing the pending-alarm section; candidates=$candidates"
+        }
+        val recentHistoryStart = (pendingStart + 1 until lines.size).firstOrNull { index ->
+            val heading = lines[index].trim().lowercase(Locale.ROOT)
+            heading.startsWith("recent ") && ("history" in heading || "alarms" in heading)
+        } ?: lines.size
+        return lines.subList(pendingStart + 1, recentHistoryStart).any { action in it }
     }
 
     private fun disableTaskDeadlineChannel(

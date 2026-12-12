@@ -16,12 +16,28 @@ def has_pending_alarm(dump: str, action: str) -> bool:
         raise ValueError("alarm action must be non-empty")
     lines = dump.splitlines()
     try:
-        start = next(index for index, line in enumerate(lines) if line.strip() == "Pending alarms:")
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.strip().lower().startswith(("pending alarms:", "pending alarm batches:"))
+        )
     except StopIteration as error:
-        raise PendingAlarmSectionError("dumpsys alarm output is missing the Pending alarms section") from error
+        candidates = [
+            line.strip()
+            for line in lines
+            if "pending" in line.lower() and "alarm" in line.lower()
+        ][:10]
+        detail = f"; candidates={candidates!r}" if candidates else ""
+        raise PendingAlarmSectionError(
+            f"dumpsys alarm output is missing the pending-alarm section{detail}"
+        ) from error
+
+    def is_recent_history_heading(line: str) -> bool:
+        normalized = line.strip().lower()
+        return normalized.startswith("recent ") and ("history" in normalized or "alarms" in normalized)
 
     end = next(
-        (index for index in range(start + 1, len(lines)) if lines[index].strip() == "Recent Wakeup History:"),
+        (index for index in range(start + 1, len(lines)) if is_recent_history_heading(lines[index])),
         len(lines),
     )
     return any(action in line for line in lines[start + 1 : end])

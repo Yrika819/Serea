@@ -352,7 +352,14 @@ class UsageLedgerDatabaseTest {
                     "Bounded rollback-journal page quota must fail with SQLITE_FULL; observed ${writeFailure?.javaClass?.name ?: "no exception"}.",
                     writeFailure is SQLiteFullException,
                 )
-                assertNull("The transaction must close cleanly after the injected full-database failure.", transactionEndFailure)
+                val endFailure = transactionEndFailure
+                val sqliteAutoRolledBack = endFailure is android.database.sqlite.SQLiteException &&
+                    endFailure.message.orEmpty().contains("cannot rollback - no transaction is active") &&
+                    !raw.inTransaction()
+                assertTrue(
+                    "Accept only a clean end or SQLite's verified auto-rollback after SQLITE_FULL; observed $endFailure.",
+                    endFailure == null || sqliteAutoRolledBack,
+                )
                 assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_sqlite_full"))
                 assertEquals("ok", queryString(raw, "PRAGMA integrity_check"))
             } finally {

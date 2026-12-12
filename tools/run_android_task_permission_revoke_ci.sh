@@ -34,7 +34,7 @@ alarm_is_pending() {
 
 check_permission() {
   local state
-  if ! state="$(adb -s "$serial" shell cmd package check-permission "$permission" "$target_package" 2>&1 | tr -d '\r')"; then
+  if ! state="$(adb -s "$serial" shell pm check-permission "$permission" "$target_package" 2>&1 | tr -d '\r')"; then
     printf 'query_failed=%s\n' "$state" >> "$evidence/permission-state.txt"
     echo 'Android permission-state query failed.' >&2
     return 1

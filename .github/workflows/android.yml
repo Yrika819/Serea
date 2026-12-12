@@ -228,7 +228,9 @@ jobs:
             page_size_label: 16KB
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
-            emulator_memory_mb: 4096
+            # The 4 GiB run failed post-boot system-service calls with Broken pipe.
+            # Retry on the proven 6 GiB profile.
+            emulator_memory_mb: 6144
           - case_name: embedded-core-lifecycle-16k
             test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
             mode: instrumentation

@@ -34,12 +34,39 @@ class AndroidPendingAlarmParserTest(unittest.TestCase):
         )
         self.assertTrue(has_pending_alarm(dump, self.ACTION))
 
+    def test_pending_alarm_batches_are_detected_without_counting_history(self):
+        pending = (
+            "  Pending alarm batches: 1\n"
+            f"    Alarm{{{self.ACTION}}}\n"
+            "  Recent Wakeup History:\n"
+            "    old alarm\n"
+        )
+        self.assertTrue(has_pending_alarm(pending, self.ACTION))
+        history_only = (
+            "  Pending alarm batches: 0\n"
+            "  Recent Wakeup History:\n"
+            f"    {self.ACTION}\n"
+        )
+        self.assertFalse(has_pending_alarm(history_only, self.ACTION))
+
     def test_missing_pending_section_fails_closed(self):
         with self.assertRaises(PendingAlarmSectionError):
             has_pending_alarm("Recent Wakeup History:\n" + self.ACTION, self.ACTION)
 
 
 class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
+    def test_process_death_harness_restores_long_encrypted_chat_histories(self):
+        receiver = (ROOT / 'android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt').read_text()
+        harness = (ROOT / 'tools/run_android_process_death_harness.sh').read_text()
+        self.assertIn('LONG_HISTORY_MESSAGES = 200', receiver)
+        self.assertIn('verifySyntheticLongHistories(context, repository, token)', receiver)
+        self.assertIn('verifySyntheticLongHistoryViewModel(repository, token)', receiver)
+        self.assertIn('ViewModelStore()', receiver)
+        self.assertIn('adb shell am force-stop "$package"', harness)
+        self.assertIn('adb shell am start -W -n "$activity"', harness)
+        self.assertIn('phase prepare "$run_token" 120', harness)
+        self.assertIn('phase verify "$run_token" 120', harness)
+
     def test_debug_phases_are_isolated_and_authorized(self):
         source = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text()
         self.assertIn('"native-memory-seed", "native-memory-verify" -> ISOLATED_PACKAGE', source)
@@ -224,7 +251,7 @@ esac
         self.assertIn('alarm_is_pending "$current_alarm" "$probe_action"', host)
         self.assertNotIn('grep -Fq "$probe_action" <<< "$current_alarm"', host)
         self.assertNotIn(method, runner)
-        for operation in ('pm grant', 'pm revoke', 'cmd package check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
+        for operation in ('pm grant', 'pm revoke', 'pm check-permission', 'pidof', 'dumpsys alarm', 'uiautomator dump'):
             self.assertIn(operation, host)
         self.assertIn('期限時刻の通知が無効です。', host)
         self.assertIn('Synthetic permission-revocation deadline', host)
@@ -293,14 +320,14 @@ esac
         management_method = 'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'
         outbox_method = 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement'
         death_method = chat_memory_method
-        for case_name, method in (
-            ('core-loopback-16k', loopback_method),
-            ('embedded-core-lifecycle-16k', lifecycle_method),
-            ('core-cancellation-lifecycle-16k', cancellation_method),
-            ('joined-chat-memory-16k', chat_memory_method),
-            ('memory-management-api-16k', management_method),
-            ('formal-memory-runtime-outbox-16k', outbox_method),
-            ('native-memory-process-death-16k', death_method),
+        for case_name, method, memory_mb in (
+            ('core-loopback-16k', loopback_method, 6144),
+            ('embedded-core-lifecycle-16k', lifecycle_method, 6144),
+            ('core-cancellation-lifecycle-16k', cancellation_method, 6144),
+            ('joined-chat-memory-16k', chat_memory_method, 4096),
+            ('memory-management-api-16k', management_method, 4096),
+            ('formal-memory-runtime-outbox-16k', outbox_method, 4096),
+            ('native-memory-process-death-16k', death_method, 6144),
         ):
             self.assertIn(f'case_name: {case_name}', workflow)
             row = workflow.split(f'case_name: {case_name}', 1)[1].split('case_name:', 1)[0]
@@ -308,11 +335,7 @@ esac
             self.assertIn('page_size_label: 16KB', row)
             self.assertIn('expected_page_size: 16384', row)
             self.assertIn('system_image_target: google_apis_ps16k', row)
-            expected_memory_mb = 6144 if case_name in {
-                'core-cancellation-lifecycle-16k', 'embedded-core-lifecycle-16k',
-                'native-memory-process-death-16k',
-            } else 4096
-            self.assertIn(f'emulator_memory_mb: {expected_memory_mb}', row)
+            self.assertIn(f'emulator_memory_mb: {memory_mb}', row)
         cancellation_4k = workflow.split('case_name: core-cancellation-lifecycle-4k', 1)[1].split('case_name:', 1)[0]
         self.assertIn(cancellation_method, cancellation_4k)
         self.assertIn('page_size_label: 4KB', cancellation_4k)

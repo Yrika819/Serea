@@ -253,6 +253,13 @@ esac
         self.assertIn("'build-tools;35.0.0'", workflow)
         self.assertIn('native-apk-16kb-alignment.txt', workflow)
 
+    def test_real_native_cancellation_records_the_emulator_page_size(self):
+        script = (ROOT / 'tools/run_native_gguf_integration.sh').read_text()
+        self.assertIn('adb shell getconf PAGE_SIZE', script)
+        self.assertIn('runtime_page_size" != "4096"', script)
+        self.assertIn('api_level abi runtime_page_size runner_profile', script)
+        self.assertIn('runtime_page_size=%s', script)
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()

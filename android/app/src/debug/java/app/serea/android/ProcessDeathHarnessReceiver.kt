@@ -7,7 +7,7 @@ import android.os.Build
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
-import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import app.serea.android.KeystoreAesGcm
 import app.serea.android.tasks.EncryptedTaskRepository
 import app.serea.android.tasks.TaskDraft
@@ -15,6 +15,7 @@ import app.serea.android.tasks.TaskPriority
 import app.serea.android.tasks.TaskStatus
 import app.serea.android.tasks.TasksDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -563,10 +564,8 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         repository: ConversationRepository,
         token: String,
     ) {
-        val store = ViewModelStore()
+        val viewModel = ChatViewModel(MockModelChatPort(0), repository)
         try {
-            val viewModel = ChatViewModel(MockModelChatPort(0), repository)
-            store.put("process-death-long-history", viewModel)
             withTimeout(60_000L) { viewModel.state.first { it.isRestoring } }
             val restoredLatest = withTimeout(60_000L) { viewModel.state.first { !it.isRestoring } }
             check(restoredLatest.conversation.id == "process-death-pending") {
@@ -582,7 +581,8 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                     "synthetic-long-history-${java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8))}-$index-0-user")
             }
         } finally {
-            store.clear()
+            // The standalone harness owns no LifecycleOwner/ViewModelStore, so cancel its scope explicitly.
+            viewModel.viewModelScope.cancel()
         }
     }
 

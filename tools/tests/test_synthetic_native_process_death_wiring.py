@@ -243,6 +243,16 @@ esac
         self.assertIn('p_align', verifier)
         self.assertIn('[str(zipalign), "-c", "-P", "16", "-v", "4"', verifier)
 
+    def test_isolated_native_apk_is_checked_for_16kb_elf_and_zip_alignment(self):
+        workflow = (ROOT / '.github/workflows/g10-b1-native.yml').read_text()
+        self.assertIn('verify_android_16kb_apk_alignment.py', workflow)
+        self.assertIn('--require-native "$apk"', workflow)
+        self.assertIn('--zipalign "$ANDROID_HOME/build-tools/35.0.0/zipalign"', workflow)
+        self.assertIn('--source-sha "$SEREA_PR_HEAD_SHA"', workflow)
+        self.assertIn('--run-id "$GITHUB_RUN_ID"', workflow)
+        self.assertIn("'build-tools;35.0.0'", workflow)
+        self.assertIn('native-apk-16kb-alignment.txt', workflow)
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()

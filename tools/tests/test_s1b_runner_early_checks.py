@@ -45,6 +45,8 @@ class EarlyRunnerChecksTest(unittest.TestCase):
         approved_methods = (
             '"app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement"',
             '"app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle"',
+            '"app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces"',
+            '"app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"',
             '"app.serea.android.EmbeddedCoreDiagnosticChatUiTest#diagnosticChatUsesCoreMockAcrossRecreationAndCleansUp"',
             '"app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"',
             '"app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"',
@@ -53,7 +55,7 @@ class EarlyRunnerChecksTest(unittest.TestCase):
         )
         for method in approved_methods:
             self.assertIn(method, SOURCE)
-        self.assertNotIn("EmbeddedCoreNativeRaceTest", SOURCE)
+        self.assertNotIn('"app.serea.android.core.EmbeddedCoreNativeRaceTest"', SOURCE)
         allowlist = SOURCE.split("val S1B_ALLOWED_TEST_METHODS = setOf(", 1)[1].split(")", 1)[0]
         self.assertEqual(allowlist.count('"app.serea.android.'), len(approved_methods))
         chat_test = (Path(__file__).resolve().parents[2] /

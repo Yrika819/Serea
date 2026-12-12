@@ -20,6 +20,11 @@ import uniffi.serea_android_bridge.schemaVersion as nativeSchema
 /** Gates are outside UniFFI: these tests do not claim overlap inside native code. */
 @RunWith(AndroidJUnit4::class)
 class EmbeddedCoreNativeRaceTest {
+    @Test fun cancellationLifecycleRaces() {
+        cancelledQueuedCloseStillClosesAndAllowsReopen()
+        cancelledRunningStatusStillFinishesBeforeQueuedClose()
+    }
+
     // The adapter owns a process-wide handle. Only close after this initialization succeeds;
     // on timeout the callback queues cleanup even if initialization completes later.
     private fun initialize(adapter: EmbeddedCoreAdapter): CompletableFuture<SyntheticCoreLease> =

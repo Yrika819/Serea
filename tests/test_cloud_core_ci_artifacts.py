@@ -97,11 +97,18 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         with self.assertRaisesRegex(ValueError, "Lprobe/SecondTest;#secondMethod"):
             require_methods_across_dexdumps([first_dex], methods)
 
-    def test_16kb_lifecycle_method_is_exactly_bound_in_the_dex_verifier(self):
+    def test_core_and_task_runtime_methods_are_exactly_bound_in_the_dex_verifier(self):
         from tools.verify_cloud_core_probe_apks import METHODS
 
         method = "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle"
+        cancellation_method = "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces"
+        task_delivery_method = (
+            "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#"
+            "inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"
+        )
         self.assertIn(method, METHODS)
+        self.assertIn(cancellation_method, METHODS)
+        self.assertIn(task_delivery_method, METHODS)
         require_exact_method(
             """
 Class descriptor  : 'Lapp/serea/android/core/EmbeddedCoreAdapterTest;'

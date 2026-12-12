@@ -122,6 +122,17 @@ esac
             self.assertNotIn('install', adb_log.read_text())
             self.assertNotIn('pm list packages', adb_log.read_text())
 
+    def test_task_reminder_os_probe_is_a_separate_api35_inexact_instrumentation_case(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        method = 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'
+        self.assertIn('case_name: task-reminder-os-delivery', workflow)
+        row = workflow.split('case_name: task-reminder-os-delivery', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(method, row)
+        self.assertIn('mode: instrumentation', row)
+        self.assertNotIn('page_size_label: 16KB', row)
+        self.assertNotIn('expected_page_size: 16384', row)
+        self.assertIn(method, (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text())
+
     def test_ci_has_verified_core_loopback_and_native_death_probes_on_api35_16kb(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
@@ -130,6 +141,7 @@ esac
         verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
         loopback_method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
         lifecycle_method = 'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'
+        cancellation_method = 'app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces'
         chat_memory_method = 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'
         management_method = 'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'
         outbox_method = 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement'
@@ -137,6 +149,7 @@ esac
         for case_name, method in (
             ('core-loopback-16k', loopback_method),
             ('embedded-core-lifecycle-16k', lifecycle_method),
+            ('core-cancellation-lifecycle-16k', cancellation_method),
             ('joined-chat-memory-16k', chat_memory_method),
             ('memory-management-api-16k', management_method),
             ('formal-memory-runtime-outbox-16k', outbox_method),

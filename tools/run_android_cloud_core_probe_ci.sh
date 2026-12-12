@@ -3,6 +3,7 @@ set -euo pipefail
 
 method="${SEREA_CLOUD_CORE_METHOD:?SEREA_CLOUD_CORE_METHOD must name one exact allowlisted test method}"
 case "$method" in
+  'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'|\
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
   'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'|\
@@ -148,6 +149,7 @@ for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
     if digest != artifact["sha256"]:
         raise SystemExit(f"APK changed after provenance verification: {path.name}")
 expected = {
+    "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle",
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",
     "app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration",

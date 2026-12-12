@@ -227,6 +227,34 @@ jobs:
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
             emulator_memory_mb: 4096
+          - case_name: embedded-core-lifecycle-16k
+            test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
+          - case_name: joined-chat-memory-16k
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
+          - case_name: memory-management-api-16k
+            test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
+          - case_name: formal-memory-runtime-outbox-16k
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

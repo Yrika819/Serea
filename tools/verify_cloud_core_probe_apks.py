@@ -14,6 +14,7 @@ from pathlib import Path
 TARGET_PACKAGE = "app.serea.android.isolated"
 TEST_PACKAGE = TARGET_PACKAGE + ".test"
 REQUIRED_METHODS = (
+    ("Lapp/serea/android/core/EmbeddedCoreAdapterTest;", "syntheticLifecycle"),
     ("Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;",
      "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"),
     ("Lapp/serea/android/EmbeddedCoreChatHistoryIntegrationTest;",

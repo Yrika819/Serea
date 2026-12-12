@@ -129,9 +129,17 @@ esac
         native_harness = (ROOT / 'android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticNativeProcessDeathHarness.kt').read_text()
         verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
         loopback_method = 'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'
-        death_method = 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'
+        lifecycle_method = 'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'
+        chat_memory_method = 'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'
+        management_method = 'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration'
+        outbox_method = 'app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement'
+        death_method = chat_memory_method
         for case_name, method in (
             ('core-loopback-16k', loopback_method),
+            ('embedded-core-lifecycle-16k', lifecycle_method),
+            ('joined-chat-memory-16k', chat_memory_method),
+            ('memory-management-api-16k', management_method),
+            ('formal-memory-runtime-outbox-16k', outbox_method),
             ('native-memory-process-death-16k', death_method),
         ):
             self.assertIn(f'case_name: {case_name}', workflow)

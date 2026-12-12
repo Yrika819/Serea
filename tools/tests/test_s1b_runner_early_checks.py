@@ -44,10 +44,12 @@ class EarlyRunnerChecksTest(unittest.TestCase):
     def test_campaign_allowlist_contains_only_approved_synthetic_candidates(self):
         approved_methods = (
             '"app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement"',
+            '"app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle"',
             '"app.serea.android.EmbeddedCoreDiagnosticChatUiTest#diagnosticChatUsesCoreMockAcrossRecreationAndCleansUp"',
             '"app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"',
             '"app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply"',
             '"app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration"',
+            '"app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement"',
         )
         for method in approved_methods:
             self.assertIn(method, SOURCE)

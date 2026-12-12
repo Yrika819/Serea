@@ -75,6 +75,22 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn("SEREA_DISPOSABLE_CI_EMULATOR", script)
         self.assertIn("GITHUB_ACTIONS", script)
 
+    def test_16kb_lifecycle_method_is_exactly_bound_in_the_dex_verifier(self):
+        from tools.verify_cloud_core_probe_apks import METHODS
+
+        method = "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle"
+        self.assertIn(method, METHODS)
+        require_exact_method(
+            """
+Class descriptor  : 'Lapp/serea/android/core/EmbeddedCoreAdapterTest;'
+  Direct methods -
+    #0              : (in Lapp/serea/android/core/EmbeddedCoreAdapterTest;)
+      name          : 'syntheticLifecycle'
+""",
+            "Lapp/serea/android/core/EmbeddedCoreAdapterTest;",
+            "syntheticLifecycle",
+        )
+
     def test_dex_method_rejects_matching_name_in_different_class(self):
         dump = """
 Class descriptor  : 'Lapp/serea/android/OtherTest;'

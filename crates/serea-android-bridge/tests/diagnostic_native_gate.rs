@@ -4,11 +4,16 @@ use serea_android_bridge::{
     close, diagnostic_arm, diagnostic_release, diagnostic_wait_entered, get_status, initialize,
 };
 use std::{
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn gate_wait_timeout_does_not_leave_gate_armed() {
@@ -31,10 +36,7 @@ fn native_initialize_gate_holds_open_owner_until_release() {
     let root = std::env::temp_dir().join(format!(
         "serea-native-init-gate-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock is after Unix epoch")
-            .as_nanos(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
     std::fs::create_dir(&root).expect("fresh synthetic test directory");
     let path = root.join("synthetic.db").to_string_lossy().into_owned();

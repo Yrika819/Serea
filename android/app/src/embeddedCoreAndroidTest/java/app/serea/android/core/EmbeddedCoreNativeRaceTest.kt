@@ -31,7 +31,7 @@ class EmbeddedCoreNativeRaceTest {
 
     // The adapter owns a process-wide handle. Only close after this initialization succeeds;
     // on timeout the callback queues cleanup even if initialization completes later.
-    private fun initialize(adapter: EmbeddedCoreAdapter): CompletableFuture<SyntheticCoreLease> =
+    private fun initialize(adapter: EmbeddedCoreAdapter): SyntheticInitializationFuture =
         adapter.initializeForCleanup()
 
     private fun finish(

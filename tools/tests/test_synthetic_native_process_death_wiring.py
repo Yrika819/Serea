@@ -124,6 +124,8 @@ esac
 
     def test_task_reminder_os_probe_is_a_separate_api35_inexact_instrumentation_case(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        job = workflow.split('android-cloud-core-loopback:', 1)[1].split('\n  android-', 1)[0]
+        self.assertIn('max-parallel: 4', job)
         method = 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'
         self.assertIn('case_name: task-reminder-os-delivery', workflow)
         row = workflow.split('case_name: task-reminder-os-delivery', 1)[1].split('case_name:', 1)[0]

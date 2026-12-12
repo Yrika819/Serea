@@ -63,6 +63,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
         }
         var ownedEmbeddedPort: EmbeddedCoreModelChatPort? = null
         try {
+            assertRoomWalHealthy(database, "before synthetic outbox operations")
             val diagnosticBase = ChatSessionComposition(
                 modelChatPort = EmbeddedCoreChatComposition.create(context, fixtureProvider),
                 historyRepository = null,
@@ -335,6 +336,7 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
             assertTrue(memoryContextPort.contextFor(conversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
             assertTrue(memoryContextPort.contextFor(independentConversationId, SYNTHETIC_FORMAL_MEMORY_PROMPT).isEmpty())
             assertTrue(allOutboxRows.all { staleAuth.authorize(it) == null })
+            assertRoomWalHealthy(database, "after synthetic outbox and recovery operations")
         } finally {
             scheduler.cancel()
             workerCompletions.close()
@@ -350,4 +352,21 @@ class SyntheticFormalMemoryRuntimeNativeIntegrationTest {
         }
     }
 
+}
+
+private fun assertRoomWalHealthy(database: SereaHistoryDatabase, phase: String) {
+    val raw = database.openHelper.writableDatabase
+    raw.query("PRAGMA journal_mode").use { cursor ->
+        assertTrue("$phase: journal_mode must return a row", cursor.moveToFirst())
+        assertEquals("$phase: Room must use SQLite WAL for the file-backed synthetic DB", "wal", cursor.getString(0))
+    }
+    raw.query("PRAGMA wal_checkpoint(PASSIVE)").use { cursor ->
+        assertTrue("$phase: WAL checkpoint must return a row", cursor.moveToFirst())
+        assertEquals("$phase: PASSIVE checkpoint must not be busy", 0, cursor.getInt(0))
+        assertTrue("$phase: checkpointed frames cannot exceed WAL frames", cursor.getInt(1) >= cursor.getInt(2))
+    }
+    raw.query("PRAGMA integrity_check").use { cursor ->
+        assertTrue("$phase: integrity_check must return a row", cursor.moveToFirst())
+        assertEquals("$phase: synthetic Room database must remain consistent", "ok", cursor.getString(0))
+    }
 }

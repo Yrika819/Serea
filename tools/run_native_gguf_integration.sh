@@ -9,6 +9,16 @@ mkdir -p "$diagnostics_root"
 test -f "$model_path"
 test "$(stat -c %s "$model_path")" = 101016128
 test "$(sha256sum "$model_path" | awk '{print $1}')" = e3131339bf4e8065265593d4fd8f7bb7ff2d3abff1edb5618aa1197b89cad9f5
+expected_page_size="${SEREA_NATIVE_EXPECTED_PAGE_SIZE:-4096}"
+if [[ "$expected_page_size" != "4096" && "$expected_page_size" != "16384" ]]; then
+  printf 'Unsupported Native runtime page-size expectation: %s.\n' "$expected_page_size" >&2
+  exit 2
+fi
+runtime_page_size="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
+if [[ "$runtime_page_size" != "$expected_page_size" ]]; then
+  printf 'Expected API 35 x86_64 runtime page size (%s); got %s.\n' "$expected_page_size" "$runtime_page_size" >&2
+  exit 1
+fi
 
 ./gradlew --no-daemon :app:installIsolated \
   -PsereaIsolatedNativeRuntime=true \
@@ -42,10 +52,11 @@ if [[ ! -s "$metrics_file" ]]; then
     > "$metrics_file" 2>/dev/null || true
 fi
 if [[ -s "$metrics_file" ]]; then
+  printf 'runtime_page_size=%s\n' "$runtime_page_size" >> "$metrics_file"
   # This file contains timings, PSS, token counts and provenance only; no generated text.
   cat "$metrics_file"
   required_metrics=(
-    api_level abi runner_profile model_sha256 model_size_bytes llama_cpp_revision
+    api_level abi runtime_page_size runner_profile model_sha256 model_size_bytes llama_cpp_revision
     pss_before_load_kb load_ms first_generation_ms first_input_tokens first_output_tokens
     second_generation_ms second_input_tokens second_output_tokens cancel_completion_ms
     cancelled_generation_engine_id cancelled_generation_id

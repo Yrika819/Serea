@@ -2,6 +2,7 @@ package app.serea.android
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -86,7 +87,15 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             compose.onNodeWithTag("memory-management-search-submit").performClick()
             compose.waitUntil(10_000) {
                 val ready = controller.state.value as? MemoryManagementUiState.Ready
-                ready?.snapshot?.records?.map { it.memoryId } == listOf("memory-synthetic-quiet")
+                ready != null && ready.query.isEmpty() &&
+                    ready.snapshot.records.map { it.memoryId } == listOf("memory-synthetic-quiet")
+            }
+            // StateFlow may update before Compose has recomposed the visible action.
+            compose.waitUntil(10_000) {
+                runCatching {
+                    compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()
+                    compose.onNodeWithTag("memory-forget-all").assertIsDisplayed().assertIsEnabled()
+                }.isSuccess
             }
             compose.onNodeWithTag("memory-forget-all").performClick()
             compose.onNodeWithTag("memory-forget-confirm").performClick()

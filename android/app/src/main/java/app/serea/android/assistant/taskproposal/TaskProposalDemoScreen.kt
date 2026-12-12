@@ -306,6 +306,7 @@ internal class DemoTaskProposalRepository : TaskRepository {
             dueDate = draft.dueDate,
             dueTime = draft.dueTime,
             timeZoneId = draft.timeZoneId,
+            updatedAt = old.updatedAt.plusMillis(1),
             revision = old.revision + 1,
         ).also { rows[id] = it; writes++ }
         }
@@ -315,8 +316,14 @@ internal class DemoTaskProposalRepository : TaskRepository {
         beforeMutation()
         return synchronized(lock) {
         val old = checked(id, expectedRevision)
-        old.copy(status = TaskStatus.COMPLETED, completedAt = old.updatedAt.plusMillis(1), revision = old.revision + 1)
-            .also { rows[id] = it; writes++ }
+        if (old.status == TaskStatus.COMPLETED) return@synchronized old
+        val completedAt = old.updatedAt.plusMillis(1)
+        old.copy(
+            status = TaskStatus.COMPLETED,
+            completedAt = completedAt,
+            updatedAt = completedAt,
+            revision = old.revision + 1,
+        ).also { rows[id] = it; writes++ }
         }
     }
 
@@ -324,8 +331,13 @@ internal class DemoTaskProposalRepository : TaskRepository {
         beforeMutation()
         return synchronized(lock) {
         val old = checked(id, expectedRevision)
-        old.copy(status = TaskStatus.TODO, completedAt = null, revision = old.revision + 1)
-            .also { rows[id] = it; writes++ }
+        if (old.status == TaskStatus.TODO) return@synchronized old
+        old.copy(
+            status = TaskStatus.TODO,
+            completedAt = null,
+            updatedAt = old.updatedAt.plusMillis(1),
+            revision = old.revision + 1,
+        ).also { rows[id] = it; writes++ }
         }
     }
 

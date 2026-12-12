@@ -19,7 +19,11 @@ internal interface SyntheticCoreNative {
 
 internal class SyntheticCoreLease internal constructor(val handle: ULong, internal val generation: Any)
 
-/** Caller cancellation never cancels the worker's ownership completion. */
+/**
+ * Caller cancellation abandons observation, not the synchronous UniFFI call. If native initialization
+ * returns after cancellation, its handle is still recorded as owned and cleanup closes it before the
+ * single worker can admit a subsequent Core operation; the native work itself is not interrupted.
+ */
 internal class SyntheticInitializationFuture(private val adapter: EmbeddedCoreAdapter) : CompletableFuture<SyntheticCoreLease>() {
     private val ownership = CompletableFuture<SyntheticCoreLease>()
     private var lastCleanup: CompletableFuture<Boolean>? = null

@@ -188,11 +188,12 @@ jobs:
             android/app/schemas/**/*.json
 
   android-cloud-core-loopback:
-    name: Android Embedded Core Runtime (${{ matrix.case_name }}) (API 35 / 4KB)
+    name: Android Embedded Core Runtime (${{ matrix.case_name }}) (API 35 / ${{ matrix.page_size_label || '4KB' }})
     needs: [android-changes, android-build, android-host-probe]
     if: needs.android-changes.outputs.android == 'true' && needs.android-build.result == 'success' && needs.android-host-probe.result == 'success'
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         include:
           - case_name: fixed-cloud-probe
@@ -204,6 +205,14 @@ jobs:
           - case_name: native-memory-process-death
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
             mode: native-memory-process-death
+          - case_name: native-memory-process-death-16k
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: native-memory-process-death
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            # 4 GiB allowed the Android low-memory killer to kill the process-death receiver before seeding.
+            emulator_memory_mb: 6144
           - case_name: memory-management-api
             test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
             mode: instrumentation
@@ -213,6 +222,68 @@ jobs:
           - case_name: formal-memory-process-death
             test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
             mode: formal-memory-process-death
+          - case_name: core-loopback-16k
+            test_method: app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            # The 4 GiB run failed post-boot system-service calls with Broken pipe.
+            # Retry on the proven 6 GiB profile.
+            emulator_memory_mb: 6144
+          - case_name: embedded-core-lifecycle-16k
+            test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 6144
+          - case_name: embedded-core-lifecycle-4k
+            test_method: app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle
+            mode: instrumentation
+          - case_name: core-cancellation-lifecycle-4k
+            test_method: app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces
+            mode: instrumentation
+            page_size_label: 4KB
+            expected_page_size: 4096
+            emulator_memory_mb: 6144
+          - case_name: core-cancellation-lifecycle-16k
+            test_method: app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 6144
+          - case_name: task-reminder-os-delivery
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification
+            mode: instrumentation
+          - case_name: task-reminder-channel-disabled-os-delivery
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume
+            mode: instrumentation
+          - case_name: task-reminder-permission-revocation-os-delivery
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation
+            mode: task-notification-permission-revoke
+          - case_name: joined-chat-memory-16k
+            test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
+          - case_name: memory-management-api-16k
+            test_method: app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
+          - case_name: formal-memory-runtime-outbox-16k
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: instrumentation
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            emulator_memory_mb: 4096
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -231,8 +302,8 @@ jobs:
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools emulator
-      - name: Install API 35, build tools, and pinned NDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'system-images;android-35;google_apis;x86_64'
+      - name: Install API 35, build tools, pinned NDK, and the selected page-size image
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'system-images;android-35;${{ matrix.system_image_target || 'google_apis' }};x86_64'
       - name: Install Android Rust targets and pinned build tools
         run: |
           set -euo pipefail
@@ -273,6 +344,11 @@ jobs:
             --source-sha "$SOURCE_SHA" --build-sha "$GITHUB_SHA" \
             --build-tree "$(git rev-parse 'HEAD^{tree}')" \
             --run-id "$GITHUB_RUN_ID" --output "$output/provenance.json"
+          python3 -B tools/verify_android_16kb_apk_alignment.py \
+            --apk "$target" --apk "$test_apk" --require-native "$target" \
+            --zipalign "$ANDROID_HOME/build-tools/35.0.0/zipalign" \
+            --source-sha "$SOURCE_SHA" --build-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            | tee "$output/native-16kb-alignment.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           cp "$target" "$output/owner-candidate/serea-cloud-core-fixed-probe.apk"
           cp "$test_apk" "$output/diagnostic-pair/app-isolated-androidTest.apk"
           cp "$target" "$output/diagnostic-pair/app-isolated.apk"
@@ -292,14 +368,19 @@ jobs:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
           SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
           SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
+          SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE: ${{ matrix.expected_page_size || 4096 }}
           SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
         timeout-minutes: 45
         with:
           api-level: 35
-          target: google_apis
+          target: ${{ matrix.system_image_target || 'google_apis' }}
           arch: x86_64
-          profile: pixel_7
+          profile: ${{ matrix.emulator_profile || 'pixel_7' }}
           emulator-boot-timeout: 900
+          # Repeated lifecycle stress needs 6 GiB after a 4 GiB guest killed system_server; probes preflight before APK install.
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+            ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}
           disable-linux-hw-accel: false
           working-directory: android
           script: bash ../tools/run_android_cloud_core_probe_ci.sh
@@ -329,6 +410,8 @@ jobs:
         run: test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
       - name: Test Android CI host preflight and APT fallback helpers
         run: python3 -m unittest tools.test_android_ci_host -v
+      - name: Test Android 16 KB ELF and APK alignment verifier
+        run: python3 -B tools/tests/test_android_16kb_alignment.py
       - name: Test independent signing state and recovery CLI (portable core)
         # These suites exercise portable signing-state logic. The CLI safety suite
         # (tests.test_serea_signing_cli) asserts a macOS Temurin/JDK layout and is
@@ -1210,8 +1293,8 @@ jobs:
             echo "api26_and_api35_emulator_job=$EMULATOR_RESULT"
             echo "android_dependency_audit=$AUDIT_RESULT"
             echo "instrumentation_gate_output=$INSTRUMENTATION_RESULT"
-            echo 'api26_expected_junit_cases=137 (Original Required Set 104 plus Additional Tests 33; both identity manifests verified against source and JUnit XML)'
-            echo 'api35_expected_junit_cases=137 (Original Required Set 104 plus Additional Tests 33; both identity manifests verified against source and JUnit XML)'
+            echo 'api26_expected_junit_cases=141 (Original Required Set 104 plus Additional Tests 37; both identity manifests verified against source and JUnit XML)'
+            echo 'api35_expected_junit_cases=141 (Original Required Set 104 plus Additional Tests 37; both identity manifests verified against source and JUnit XML)'
             echo 'physical_pixel7a_reacceptance=NOT_RUN (Mac Local MCP v3 handoff required)'
             echo 'apk_source_sha256_and_certificate=search for provenance.txt in build/ and api-tests-and-process-death/'
             echo 'device_steps_and_pass_fail=search for pixel7a-reacceptance.md in api-tests-and-process-death/'
@@ -1375,7 +1458,7 @@ jobs:
             echo 'FAIL: changed documentation validation did not pass.'
             exit 1
           fi
-          echo 'PASS: API 26 and API 35 each passed Original Required Set 104/104 and Additional Tests 33/33 with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
+          echo 'PASS: API 26 and API 35 each passed Original Required Set 104/104 and Additional Tests 37/37 (141 total) with zero failures, errors, or skips; Process Death and demo sentinel data isolation passed on both disposable emulators.'
       - name: Verify final PR merge-result freshness
         if: ${{ always() && github.event_name == 'pull_request' }}
         env:

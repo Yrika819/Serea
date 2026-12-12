@@ -1,5 +1,14 @@
 package app.serea.android.tasks
 
+import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,6 +38,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -36,9 +46,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -46,6 +58,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.time.DateTimeException
 import java.time.LocalDate
 import java.time.LocalTime
@@ -57,12 +72,59 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun TaskScreen(viewModel: TaskViewModel) {
     val state by viewModel.state.collectAsState()
+    var searchQuery by remember { mutableStateOf("") }
+    val visibleTasks = remember(state.tasks, searchQuery) { TaskSearch.filter(state.tasks, searchQuery) }
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var notificationsAllowed by remember(context) { mutableStateOf(taskNotificationsAllowed(context)) }
+    var permissionRequestAttempted by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        notificationsAllowed = taskNotificationsAllowed(context)
+        if (!notificationsAllowed) permissionRequestAttempted = true
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) notificationsAllowed = taskNotificationsAllowed(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val needsTimedReminder = state.tasks.any(TaskDeadlineReminderPlanner::hasTimedDeadline)
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("タスク", style = MaterialTheme.typography.headlineMedium,
                     modifier = Modifier.semantics { heading() }.testTag("tasks_heading"))
                 Button(onClick = viewModel::addTask, modifier = Modifier.testTag("task_add")) { Text("タスクを追加") }
+            }
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("タスクを検索") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("task_search"),
+            )
+            if (state.reminderError != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(state.reminderError!!, color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Assertive })
+                    TextButton(onClick = viewModel::refresh, modifier = Modifier.testTag("task_reminder_retry")) { Text("再試行") }
+                }
+            }
+            if (needsTimedReminder && !notificationsAllowed) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("期限時刻の通知が無効です。許可すると、この端末でローカル通知を受け取れます。省電力中は遅れる場合があります。",
+                        modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+                    TextButton(onClick = {
+                        if (Build.VERSION.SDK_INT >= 33 && !permissionRequestAttempted &&
+                            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        else context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    }, modifier = Modifier.testTag("task_enable_notifications")) {
+                        Text(if (permissionRequestAttempted) "通知設定" else "通知を許可")
+                    }
+                }
             }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.testTag("task_error").semantics { liveRegion = LiveRegionMode.Assertive }) }
@@ -79,8 +141,10 @@ fun TaskScreen(viewModel: TaskViewModel) {
                 state.loading -> Text("タスクを読み込み中…", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 state.tasks.isEmpty() -> Text("タスクはありません。", modifier = Modifier.testTag("task_empty")
                     .semantics { liveRegion = LiveRegionMode.Polite })
+                visibleTasks.isEmpty() -> Text("検索条件に一致するタスクはありません。", modifier = Modifier.testTag("task_search_empty")
+                    .semantics { liveRegion = LiveRegionMode.Polite })
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(state.tasks, key = { it.id }) { task ->
+                    items(visibleTasks, key = { it.id }) { task ->
                         Column(Modifier.fillMaxWidth().padding(8.dp)) {
                             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                 Checkbox(checked = task.status == TaskStatus.COMPLETED,
@@ -139,6 +203,16 @@ fun TaskScreen(viewModel: TaskViewModel) {
             dismissButton = { TextButton(onClick = viewModel::cancelDelete, modifier = Modifier.testTag("task_delete_cancel")) { Text("キャンセル") } },
         )
     }
+}
+
+private fun taskNotificationsAllowed(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) return false
+    val manager = context.getSystemService(NotificationManager::class.java)
+    if (!manager.areNotificationsEnabled()) return false
+    return Build.VERSION.SDK_INT < 26 ||
+        manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 }
 
 @Composable
@@ -213,32 +287,9 @@ private fun TaskEditorDialog(
         title = { Text(if (task == null) "新しいタスク" else "タスクを編集") },
         text = {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 420.dp).imePadding()
-                    .verticalScroll(rememberScrollState()).testTag("task_editor_scroll"),
+                Modifier.fillMaxWidth().heightIn(max = 420.dp).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedTextField(draft.title, { onDraftChange(draft.copy(title = it)); titleError = null }, enabled = !editorSaving, label = { Text("タイトル") }, isError = titleError != null, supportingText = titleError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_title"))
-                OutlinedTextField(draft.description, { onDraftChange(draft.copy(description = it)) }, enabled = !editorSaving, label = { Text("説明・メモ") }, modifier = Modifier.fillMaxWidth().testTag("task_description"))
-                TextButton(onClick = { priorityExpanded = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_priority")) { Text("優先度: ${priorityLabel(TaskPriority.valueOf(draft.priorityName))}") }
-                DropdownMenu(expanded = priorityExpanded, onDismissRequest = { priorityExpanded = false }) {
-                    TaskPriority.entries.forEach { item -> DropdownMenuItem(text = { Text(priorityLabel(item)) }, enabled = !editorSaving, onClick = { onDraftChange(draft.copy(priorityName = item.name)); priorityExpanded = false }) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(draft.dueDate, { onDraftChange(draft.copy(dueDate = it)); clearDateErrors() }, enabled = !editorSaving, label = { Text("期限日（YYYY-MM-DD）") }, isError = dateError != null, supportingText = dateError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_date"))
-                    TextButton(onClick = { datePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_date_picker_open")) { Text("日付を選択") }
-                }
-                Text(if (draft.dueDate.isBlank()) "日付のみの期限にもできます。" else "時刻を空欄にすると、この日付の終日タスクになります。", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(draft.dueTime, { onDraftChange(draft.copy(dueTime = it)); timeError = null }, enabled = !editorSaving, label = { Text("期限時刻（24時間制・任意）") }, isError = timeError != null, supportingText = timeError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_time"))
-                    TextButton(onClick = { timePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_time_picker_open")) { Text("時刻を選択") }
-                }
-                if (draft.dueDate.isNotBlank()) {
-                    OutlinedTextField(draft.timeZoneId, { onDraftChange(draft.copy(timeZoneId = it)); zoneError = null }, enabled = !editorSaving, label = { Text("タイムゾーン（IANA）") }, isError = zoneError != null, supportingText = { Text(zoneError ?: "例: Asia/Tokyo。現在の候補: ${ZoneId.systemDefault().id}", Modifier.semantics { if (zoneError != null) liveRegion = LiveRegionMode.Polite }) }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_timezone"))
-                }
-                when {
-                    editorSaving -> Text("保存中です。画面を閉じても処理は続行します。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_saving"))
-                    mutationInFlight -> Text("別のタスク操作が完了するまで保存できません。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_waiting"))
-                }
                 operationNotice?.let { notice ->
                     Text(
                         notice,
@@ -246,7 +297,35 @@ private fun TaskEditorDialog(
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_operation_notice"),
                     )
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("task_editor_error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                Column(
+                    Modifier.fillMaxWidth().weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()).testTag("task_editor_scroll"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(draft.title, { onDraftChange(draft.copy(title = it)); titleError = null }, enabled = !editorSaving, label = { Text("タイトル") }, isError = titleError != null, supportingText = titleError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_title"))
+                    OutlinedTextField(draft.description, { onDraftChange(draft.copy(description = it)) }, enabled = !editorSaving, label = { Text("説明・メモ") }, modifier = Modifier.fillMaxWidth().testTag("task_description"))
+                    TextButton(onClick = { priorityExpanded = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_priority")) { Text("優先度: ${priorityLabel(TaskPriority.valueOf(draft.priorityName))}") }
+                    DropdownMenu(expanded = priorityExpanded, onDismissRequest = { priorityExpanded = false }) {
+                        TaskPriority.entries.forEach { item -> DropdownMenuItem(text = { Text(priorityLabel(item)) }, enabled = !editorSaving, onClick = { onDraftChange(draft.copy(priorityName = item.name)); priorityExpanded = false }) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(draft.dueDate, { onDraftChange(draft.copy(dueDate = it)); clearDateErrors() }, enabled = !editorSaving, label = { Text("期限日（YYYY-MM-DD）") }, isError = dateError != null, supportingText = dateError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_date"))
+                        TextButton(onClick = { datePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_date_picker_open")) { Text("日付を選択") }
+                    }
+                    Text(if (draft.dueDate.isBlank()) "日付のみの期限にもできます。" else "時刻を空欄にすると、この日付の終日タスクになります。", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(draft.dueTime, { onDraftChange(draft.copy(dueTime = it)); timeError = null }, enabled = !editorSaving, label = { Text("期限時刻（24時間制・任意）") }, isError = timeError != null, supportingText = timeError?.let { msg -> { Text(msg, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }, singleLine = true, modifier = Modifier.weight(1f).testTag("task_due_time"))
+                        TextButton(onClick = { timePickerOpen = true }, enabled = !editorSaving, modifier = Modifier.testTag("task_time_picker_open")) { Text("時刻を選択") }
+                    }
+                    if (draft.dueDate.isNotBlank()) {
+                        OutlinedTextField(draft.timeZoneId, { onDraftChange(draft.copy(timeZoneId = it)); zoneError = null }, enabled = !editorSaving, label = { Text("タイムゾーン（IANA）") }, isError = zoneError != null, supportingText = { Text(zoneError ?: "例: Asia/Tokyo。現在の候補: ${ZoneId.systemDefault().id}", Modifier.semantics { if (zoneError != null) liveRegion = LiveRegionMode.Polite }) }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("task_timezone"))
+                    }
+                    when {
+                        editorSaving -> Text("保存中です。画面を閉じても処理は続行します。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_saving"))
+                        mutationInFlight -> Text("別のタスク操作が完了するまで保存できません。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("task_editor_waiting"))
+                    }
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("task_editor_error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                }
             }
         },
         confirmButton = {

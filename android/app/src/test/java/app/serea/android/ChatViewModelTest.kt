@@ -6,6 +6,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import java.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -18,6 +20,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -745,6 +748,156 @@ class ChatViewModelTest {
         assertTrue(vm.state.value.conversation.messages.isEmpty())
     }
 
+    @Test fun chatStreamsTransientPreviewAndReplacesItWithTheCompletedResponse() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val response = CompletableDeferred<ModelChatResponse>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                return response.await()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("stream a response")
+        vm.sendMessage()
+        runCurrent()
+
+        val emitDelta = callback.await()
+        emitDelta("partial ")
+        runCurrent()
+        assertEquals("partial ", vm.state.value.streamingPreview?.text)
+        assertTrue(vm.state.value.conversation.messages.none { it.text == "partial " })
+
+        response.complete(ModelChatResponse("Complete response."))
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+        assertEquals("COMPLETED", vm.state.value.conversation.messages.last().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun chatCancellationClearsPartialStreamAndDropsLateProviderChunks() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("cancel a streamed response")
+        vm.sendMessage()
+        runCurrent()
+        val emitDelta = callback.await()
+        emitDelta("partial content")
+        runCurrent()
+        assertEquals("partial content", vm.state.value.streamingPreview?.text)
+
+        vm.cancelCurrent()
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.single().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
+    }
+
+    @Test fun definiteUserFailureCanBeRetriedWithoutOverwritingComposerDraft() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                requests += request
+                if (requests.size == 1) throw PreDispatchModelChatFailure("Synthetic definite failure before dispatch.")
+                return ModelChatResponse("Recovered response.")
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("repeat this safe user-authored request")
+        vm.sendMessage()
+        advanceUntilIdle()
+        val failed = vm.state.value.conversation.messages.single()
+        assertEquals("FAILED", failed.status)
+
+        vm.updateInput("keep this separate draft")
+        assertTrue(vm.canRetryFailedMessage(failed.id))
+        vm.retryFailedMessage(failed.id)
+        advanceUntilIdle()
+
+        val messages = vm.state.value.conversation.messages
+        assertEquals(listOf("FAILED", "COMPLETED", "COMPLETED"), messages.map { it.status })
+        assertEquals("repeat this safe user-authored request", requests.last().message)
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), requests.last().bodySourceLineage)
+        assertTrue(requests[0].sendId != requests[1].sendId)
+        assertEquals("keep this separate draft", vm.state.value.input)
+    }
+
+    @Test fun retryRejectsUnknownOutcomesAndProviderDerivedFailures() = runTest(dispatcher) {
+        var sends = 0
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                sends++
+                throw AssertionError("Unsafe retry must not dispatch.")
+            }
+        }
+        val conversationId = "retry-safety"
+        val uncertain = ChatMessage(
+            "uncertain", MessageRole.USER, "uncertain request", Instant.EPOCH,
+            status = "OUTCOME_UNKNOWN", origin = DataOrigin.USER_AUTHORED,
+            conversationId = conversationId, sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val providerDerived = ChatMessage(
+            "provider", MessageRole.USER, "calendar-derived request", Instant.EPOCH,
+            status = "FAILED", origin = DataOrigin.USER_AUTHORED,
+            conversationId = conversationId, sourceLineage = setOf(DataOrigin.CALENDAR),
+        )
+        val vm = ChatViewModel(port, initialConversation = Conversation(conversationId, listOf(uncertain, providerDerived)))
+
+        assertFalse(vm.canRetryFailedMessage(uncertain.id))
+        assertFalse(vm.canRetryFailedMessage(providerDerived.id))
+        vm.retryFailedMessage(uncertain.id)
+        vm.retryFailedMessage(providerDerived.id)
+        advanceUntilIdle()
+        assertEquals(0, sends)
+        assertEquals(2, vm.state.value.conversation.messages.size)
+    }
+
+    @Test fun preDispatchCancellationIsDefiniteAndCanBeRetriedExplicitly() = runTest(dispatcher) {
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                throw PreDispatchModelChatCancellation("Synthetic cancellation before dispatch.")
+        })
+        vm.updateInput("request cancelled before dispatch")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val message = vm.state.value.conversation.messages.single()
+        assertEquals("FAILED", message.status)
+        assertTrue(vm.canRetryFailedMessage(message.id))
+    }
+
+    @Test fun possiblyDispatchedProviderFailureIsUnknownAndNeverRetryable() = runTest(dispatcher) {
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                throw ProviderModelChatFailure(ProviderFailureKind.SERVER, "Synthetic server failure after dispatch.", mayHaveDispatched = true)
+        })
+        vm.updateInput("do not duplicate a possible remote request")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val message = vm.state.value.conversation.messages.single()
+        assertEquals("OUTCOME_UNKNOWN", message.status)
+        assertFalse(vm.canRetryFailedMessage(message.id))
+    }
+
     @Test fun modelFailureIsShownAndLoadingEnds() = runTest(dispatcher) {
         val history = BlockingCompleteHistory()
         val observed = mutableListOf<CompletedTurnIdentity>()
@@ -1177,6 +1330,7 @@ class ChatViewModelTest {
         val messageId = vm.state.value.conversation.messages.single().id
         assertTrue(vm.state.value.errorMessage?.contains("provider rejected request") == true)
         assertTrue(vm.state.value.historyPersistenceWarnings[messageId]?.contains("could not be saved") == true)
+        assertFalse("Unpersisted failure status must not expose the retry action.", vm.canRetryFailedMessage(messageId))
     }
 
     @Test fun failedUnknownStatusWriteIsReportedWithoutChangingNextRequestOwnership() = runTest(dispatcher) {

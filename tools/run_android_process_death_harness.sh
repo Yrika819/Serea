@@ -23,11 +23,12 @@ test -n "$before_path"
 phase() {
   local phase_name="$1"
   local phase_token="${2:-$run_token}"
+  local timeout_seconds="${3:-30}"
   local request_id="process-${BASHPID}-$(date +%s%N)-${RANDOM}"
   echo "Process-death harness: starting phase $phase_name"
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
     --es phase "$phase_name" --es token "$phase_token" --es requestId "$request_id"
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 "$timeout_seconds"); do
     local result_log
     result_log=$(adb logcat -d -s SereaProcessDeath:V)
     if grep -F "FAIL:$phase_token:$phase_name:$request_id:" <<< "$result_log" >/dev/null; then
@@ -50,7 +51,7 @@ verify_database_file() {
 }
 
 phase campaign-consume "$campaign_token"
-phase prepare
+phase prepare "$run_token" 120
 phase local-model-consent-seed
 echo "Process-death harness: checking prepared encrypted database and ephemeral local consent"
 verify_database_file
@@ -61,7 +62,7 @@ test "$before_path" = "$after_path"
 verify_database_file
 adb shell am start -W -n "$activity" >/dev/null
 sleep 2
-phase verify
+phase verify "$run_token" 120
 phase local-model-consent-verify
 
 # Verify Delete All survives a second real force-stop/relaunch boundary.

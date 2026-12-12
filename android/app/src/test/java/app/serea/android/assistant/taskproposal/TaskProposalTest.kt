@@ -111,6 +111,28 @@ class TaskProposalTest {
         }
     }
 
+    @Test fun demoRepositoryAdvancesUpdateTimestampAcrossTaskTransitions() = runBlocking {
+        val repository = DemoTaskProposalRepository()
+        val created = repository.get("00000000-0000-0000-0000-000000000066")!!
+
+        val updated = repository.update(created.id, created.revision, TaskDraft("Updated demo task"))
+        assertTrue(updated.updatedAt.isAfter(created.updatedAt))
+
+        val completed = repository.complete(updated.id, updated.revision)
+        assertEquals(completed.completedAt, completed.updatedAt)
+        assertTrue(completed.updatedAt.isAfter(updated.updatedAt))
+        val writesAfterCompletion = repository.writeCount()
+        assertEquals(completed, repository.complete(completed.id, completed.revision))
+        assertEquals(writesAfterCompletion, repository.writeCount())
+
+        val reopened = repository.reopen(completed.id, completed.revision)
+        assertNull(reopened.completedAt)
+        assertTrue(reopened.updatedAt.isAfter(completed.updatedAt))
+        val writesAfterReopen = repository.writeCount()
+        assertEquals(reopened, repository.reopen(reopened.id, reopened.revision))
+        assertEquals(writesAfterReopen, repository.writeCount())
+    }
+
     @Test fun allOperationReviewsRemainReadOnlyBeforeExplicitApproval() = runBlocking {
         val repository = FakeTaskRepository()
         val target = repository.seed()

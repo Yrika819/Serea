@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -52,6 +53,7 @@ class TaskViewModelTest {
                 priority = TaskPriority.NORMAL, createdAt = Instant.EPOCH, updatedAt = Instant.EPOCH,
             )
         }
+        fun seed(task: Task) { tasks[task.id] = task }
 
         override suspend fun create(draft: TaskDraft): Task = Task(
             id = "00000000-0000-0000-0000-000000000003", title = draft.title,
@@ -114,6 +116,36 @@ class TaskViewModelTest {
             val task = tasks[id] ?: throw TaskNotFoundException()
             if (task.revision != revision) throw TaskConflictException()
             return task
+        }
+    }
+
+    @Test fun reminderReconciliationFailureIsVisibleWithoutDiscardingLoadedTasks() = runTest(mainDispatcher.dispatcher) {
+        val now = Instant.parse("2026-10-20T00:00:00Z")
+        val dueTask = Task(
+            id = "00000000-0000-0000-0000-000000000007", title = "Reminder task", description = "",
+            status = TaskStatus.TODO, priority = TaskPriority.NORMAL, createdAt = now, updatedAt = now,
+            dueDate = LocalDate.parse("2026-10-21"), dueTime = java.time.LocalTime.NOON, timeZoneId = "UTC",
+        )
+        val repository = FakeRepository().apply { seed(dueTask) }
+        val reconciler = RecordingReminderReconciler(IllegalStateException("Synthetic alarm failure."))
+        val viewModel = TaskViewModel(
+            repository, clock = { now }, ioDispatcher = mainDispatcher.dispatcher,
+            reminderReconciler = reconciler,
+        )
+        runCurrent()
+
+        assertEquals(listOf(listOf(dueTask)), reconciler.reconciled)
+        assertEquals(listOf(dueTask), viewModel.state.value.tasks)
+        assertNull(viewModel.state.value.error)
+        assertNotNull(viewModel.state.value.reminderError)
+        assertFalse(viewModel.state.value.loading)
+    }
+
+    private class RecordingReminderReconciler(private val failure: Exception? = null) : TaskDeadlineReminderReconciler {
+        val reconciled = mutableListOf<List<Task>>()
+        override fun reconcile(tasks: List<Task>, now: Instant) {
+            reconciled += tasks
+            failure?.let { throw it }
         }
     }
 

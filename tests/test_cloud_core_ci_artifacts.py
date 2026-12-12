@@ -75,6 +75,51 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn("SEREA_DISPOSABLE_CI_EMULATOR", script)
         self.assertIn("GITHUB_ACTIONS", script)
 
+    def test_dex_archive_name_discovery_includes_double_digit_dex_files(self):
+        from tools.verify_cloud_core_probe_apks import dex_names_from_archive
+
+        self.assertEqual(
+            dex_names_from_archive(["classes.dex", "classes2.dex", "classes10.dex", "other.dex", "classes1.dex"]),
+            ["classes.dex", "classes10.dex", "classes2.dex"],
+        )
+
+    def test_required_methods_may_be_distributed_across_multidex_apk(self):
+        from tools.verify_cloud_core_probe_apks import require_methods_across_dexdumps
+
+        methods = (("Lprobe/FirstTest;", "firstMethod"), ("Lprobe/SecondTest;", "secondMethod"))
+        first_dex = """Class descriptor  : 'Lprobe/FirstTest;'
+  name : 'firstMethod'
+"""
+        second_dex = """Class descriptor  : 'Lprobe/SecondTest;'
+  name : 'secondMethod'
+"""
+        require_methods_across_dexdumps([first_dex, second_dex], methods)
+        with self.assertRaisesRegex(ValueError, "Lprobe/SecondTest;#secondMethod"):
+            require_methods_across_dexdumps([first_dex], methods)
+
+    def test_core_and_task_runtime_methods_are_exactly_bound_in_the_dex_verifier(self):
+        from tools.verify_cloud_core_probe_apks import METHODS
+
+        method = "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle"
+        cancellation_method = "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces"
+        task_delivery_method = (
+            "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#"
+            "inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"
+        )
+        self.assertIn(method, METHODS)
+        self.assertIn(cancellation_method, METHODS)
+        self.assertIn(task_delivery_method, METHODS)
+        require_exact_method(
+            """
+Class descriptor  : 'Lapp/serea/android/core/EmbeddedCoreAdapterTest;'
+  Direct methods -
+    #0              : (in Lapp/serea/android/core/EmbeddedCoreAdapterTest;)
+      name          : 'syntheticLifecycle'
+""",
+            "Lapp/serea/android/core/EmbeddedCoreAdapterTest;",
+            "syntheticLifecycle",
+        )
+
     def test_dex_method_rejects_matching_name_in_different_class(self):
         dump = """
 Class descriptor  : 'Lapp/serea/android/OtherTest;'

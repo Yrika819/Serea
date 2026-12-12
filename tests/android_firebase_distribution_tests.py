@@ -344,11 +344,27 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertNotIn("id-token:", workflow)
 
+    def test_contract_workflow_smokes_the_locked_cli_on_release_node_without_credentials(self):
+        workflow = (ROOT / ".github/workflows/android-personal-beta-contract-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("node-version: '22'", workflow)
+        self.assertIn("npm ci --ignore-scripts --no-audit --no-fund", workflow)
+        self.assertIn("firebase appdistribution:distribute --help", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("id-token:", workflow)
+
     def test_firebase_cli_and_transitive_dependencies_are_locked(self):
         package = json.loads((ROOT / "tools/firebase-distribution/package.json").read_text(encoding="utf-8"))
         lock = json.loads((ROOT / "tools/firebase-distribution/package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["dependencies"]["firebase-tools"], "15.34.1")
-        self.assertEqual(lock["packages"]["node_modules/firebase-tools"]["version"], "15.34.1")
+        self.assertEqual(package["dependencies"]["firebase-tools"], "15.39.0")
+        firebase_tools = lock["packages"]["node_modules/firebase-tools"]
+        self.assertEqual(firebase_tools["version"], "15.39.0")
+        self.assertEqual(firebase_tools["dependencies"]["tar"], "^7.5.21")
+        self.assertEqual(lock["packages"]["node_modules/tar"]["version"], "7.5.24")
+        self.assertEqual(lock["packages"]["node_modules/cross-spawn"]["version"], "7.1.2")
+        self.assertEqual(lock["packages"]["node_modules/ws"]["version"], "8.23.2")
+        self.assertNotIn("node_modules/google-logging-utils", lock["packages"])
 
 
 if __name__ == "__main__":

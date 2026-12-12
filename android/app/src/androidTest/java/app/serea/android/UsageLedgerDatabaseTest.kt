@@ -2,7 +2,9 @@ package app.serea.android
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteFullException
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
@@ -309,7 +311,98 @@ class UsageLedgerDatabaseTest {
         assertEquals(beforeSummary, usage.summaries())
         assertNotNull(db.usageDao().reservation("kept-send"))
         assertNotNull(db.usageDao().ledger("kept-send"))
+        assertSyntheticSqliteFullRollbackAndWalReopen()
     }
+
+    private fun assertSyntheticSqliteFullRollbackAndWalReopen() {
+        // The API 26 WAL page-quota experiment did not yield SQLITE_FULL; use the
+        // rollback journal for deterministic injection, then reopen in WAL mode.
+        val name = "synthetic-sqlite-full-${UUID.randomUUID()}.db"
+        try {
+            val fileDb = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
+                .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val raw = fileDb.openHelper.writableDatabase
+                assertEquals("truncate", queryString(raw, "PRAGMA journal_mode"))
+                raw.execSQL("CREATE TABLE synthetic_sqlite_full (payload BLOB NOT NULL)")
+                val currentPages = queryLong(raw, "PRAGMA page_count")
+                assertEquals(currentPages, queryLong(raw, "PRAGMA max_page_count = $currentPages"))
+
+                var writeFailure: Throwable? = null
+                var transactionEndFailure: Throwable? = null
+                fileDb.beginTransaction()
+                try {
+                    raw.execSQL(
+                        "INSERT INTO synthetic_sqlite_full(payload) VALUES (?)",
+                        arrayOf(ByteArray(1024 * 1024) { 0x53.toByte() }),
+                    )
+                    fileDb.setTransactionSuccessful()
+                } catch (failure: Throwable) {
+                    writeFailure = failure
+                } finally {
+                    try {
+                        fileDb.endTransaction()
+                    } catch (failure: Throwable) {
+                        if (writeFailure == null) writeFailure = failure else transactionEndFailure = failure
+                    }
+                }
+                assertTrue(
+                    "Bounded rollback-journal page quota must fail with SQLITE_FULL; observed ${writeFailure?.javaClass?.name ?: "no exception"}.",
+                    writeFailure is SQLiteFullException,
+                )
+                val endFailure = transactionEndFailure
+                val sqliteAutoRolledBack = endFailure is android.database.sqlite.SQLiteException &&
+                    endFailure.message.orEmpty().contains("cannot rollback - no transaction is active") &&
+                    !raw.inTransaction()
+                assertTrue(
+                    "Accept only a clean end or SQLite's verified auto-rollback after SQLITE_FULL; observed $endFailure.",
+                    endFailure == null || sqliteAutoRolledBack,
+                )
+                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_sqlite_full"))
+                assertEquals("ok", queryString(raw, "PRAGMA integrity_check"))
+            } finally {
+                fileDb.close()
+            }
+
+            val reopened = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, name)
+                .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val raw = reopened.openHelper.writableDatabase
+                assertEquals(0L, queryLong(raw, "SELECT COUNT(*) FROM synthetic_sqlite_full"))
+                assertWalHealthy(raw)
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    private fun assertWalHealthy(database: androidx.sqlite.db.SupportSQLiteDatabase) {
+        assertEquals("wal", queryString(database, "PRAGMA journal_mode"))
+        database.query("PRAGMA wal_checkpoint(PASSIVE)").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("PASSIVE WAL checkpoint must not report a busy database.", 0, cursor.getInt(0))
+            assertTrue(cursor.getInt(1) >= cursor.getInt(2))
+        }
+        assertEquals("ok", queryString(database, "PRAGMA integrity_check"))
+    }
+
+    private fun queryString(database: androidx.sqlite.db.SupportSQLiteDatabase, sql: String): String =
+        database.query(sql).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            cursor.getString(0)
+        }
+
+    private fun queryLong(database: androidx.sqlite.db.SupportSQLiteDatabase, sql: String): Long =
+        database.query(sql).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            cursor.getLong(0)
+        }
 
     @Test fun cancellationAndNetworkFailureRemainConservativelyUnknown() = runBlocking {
         val db = open()

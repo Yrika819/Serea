@@ -13,16 +13,25 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.serea_android_bridge.close as nativeClose
+import uniffi.serea_android_bridge.diagnosticArm as nativeDiagnosticArm
+import uniffi.serea_android_bridge.diagnosticRelease as nativeDiagnosticRelease
+import uniffi.serea_android_bridge.diagnosticWaitEntered as nativeDiagnosticWaitEntered
 import uniffi.serea_android_bridge.getStatus as nativeStatus
 import uniffi.serea_android_bridge.initialize as nativeInitialize
 import uniffi.serea_android_bridge.schemaVersion as nativeSchema
 
-/** Gates are outside UniFFI: these tests do not claim overlap inside native code. */
+/** Covers adapter-level ordering and a feature-gated checkpoint inside the synchronous Rust FFI. */
 @RunWith(AndroidJUnit4::class)
 class EmbeddedCoreNativeRaceTest {
+    @Test fun cancellationLifecycleRaces() {
+        cancelledQueuedCloseStillClosesAndAllowsReopen()
+        cancelledRunningStatusStillFinishesBeforeQueuedClose()
+        cancelledNativeInitializationIsReconciled()
+    }
+
     // The adapter owns a process-wide handle. Only close after this initialization succeeds;
     // on timeout the callback queues cleanup even if initialization completes later.
-    private fun initialize(adapter: EmbeddedCoreAdapter): CompletableFuture<SyntheticCoreLease> =
+    private fun initialize(adapter: EmbeddedCoreAdapter): SyntheticInitializationFuture =
         adapter.initializeForCleanup()
 
     private fun finish(
@@ -106,6 +115,56 @@ class EmbeddedCoreNativeRaceTest {
             throw error
         } finally {
             finish(native, closeQueued, adapter, initializations, File(path), context.cacheDir, primary)
+        }
+    }
+
+    private fun cancelledNativeInitializationIsReconciled(): Unit = synchronized(EmbeddedCoreTestLock.monitor) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val adapter = EmbeddedCoreAdapter(context)
+        val initializations = mutableListOf<CompletableFuture<SyntheticCoreLease>>()
+        var checkpointEntered = false
+        var primary: Throwable? = null
+        try {
+            nativeDiagnosticArm()
+            val initialization = initialize(adapter).also { initializations.add(it) }
+            nativeDiagnosticWaitEntered()
+            checkpointEntered = true
+
+            // The Kotlin observer can be cancelled, but the synchronous Rust call still owns
+            // the Core and its DB lock. Cleanup must wait for the native return before closing.
+            assertTrue(initialization.cancel(false))
+            val cleanup = checkNotNull(initialization.observeCleanup())
+            assertFalse("native ownership must remain held until the FFI call returns", cleanup.isDone)
+            nativeDiagnosticRelease()
+            checkpointEntered = false
+            assertTrue(cleanup.get(60, TimeUnit.SECONDS))
+            assertTrue(initialization.isCancelled)
+            assertThrows(ExecutionException::class.java) {
+                adapter.getStatus().get(10, TimeUnit.SECONDS)
+            }
+
+            // Reopening proves the cancelled initialization did not publish a stale handle or
+            // retain the native process lock after its result was discarded.
+            val replacement = initialize(adapter).also { initializations.add(it) }
+            val lease = replacement.get(60, TimeUnit.SECONDS)
+            assertTrue(adapter.getStatus().get(10, TimeUnit.SECONDS))
+            assertTrue(adapter.closeIfOwned(lease).get(60, TimeUnit.SECONDS))
+        } catch (error: Throwable) {
+            primary = error
+            throw error
+        } finally {
+            var cleanupFailure: Throwable? = null
+            try {
+                SyntheticRaceCleanup.run(
+                    adapter, initializations, null, 60, TimeUnit.SECONDS,
+                    { if (checkpointEntered) nativeDiagnosticRelease() }, {},
+                )
+            } catch (failure: Throwable) {
+                cleanupFailure = failure
+            }
+            val failedTest = primary
+            if (failedTest != null) cleanupFailure?.let(failedTest::addSuppressed)
+            else cleanupFailure?.let { throw it }
         }
     }
 

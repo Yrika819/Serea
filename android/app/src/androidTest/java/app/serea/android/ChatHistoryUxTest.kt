@@ -1,6 +1,7 @@
 package app.serea.android
 
 import android.content.Context
+import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.mutableStateOf
@@ -210,6 +211,7 @@ class ChatHistoryUxTest {
             }
             composeContentInstalled = true
             val renderSamplesMs = mutableListOf<Long>()
+            val instrumentedPssSamplesKb = mutableListOf<Int>()
             repeat(5) { sample ->
                 val store = ViewModelStore()
                 viewModelStores += store
@@ -224,6 +226,9 @@ class ChatHistoryUxTest {
                 compose.waitForIdle()
                 compose.onNodeWithText(lastAssistantText).assertIsDisplayed()
                 renderSamplesMs += (SystemClock.elapsedRealtimeNanos() - startedAt) / 1_000_000L
+                val memoryInfo = Debug.MemoryInfo()
+                Debug.getMemoryInfo(memoryInfo)
+                instrumentedPssSamplesKb += memoryInfo.totalPss
                 screenModel.value = null
                 compose.waitForIdle()
                 store.clear()
@@ -237,6 +242,11 @@ class ChatHistoryUxTest {
             val p95Index = nearestRankIndex(orderedSamples.size, 95)
             val warmP50Index = nearestRankIndex(warmSamples.size, 50)
             val warmP95Index = nearestRankIndex(warmSamples.size, 95)
+            assertEquals(5, instrumentedPssSamplesKb.size)
+            assertTrue("instrumented-process PSS samples must be positive", instrumentedPssSamplesKb.all { it > 0 })
+            val orderedInstrumentedPssSamplesKb = instrumentedPssSamplesKb.sorted()
+            val instrumentedPssP50Index = nearestRankIndex(orderedInstrumentedPssSamplesKb.size, 50)
+            val instrumentedPssP95Index = nearestRankIndex(orderedInstrumentedPssSamplesKb.size, 95)
             Log.i(
                 "SereaChatHistoryPerf",
                 "stage=restore_to_last_visible_message api=${android.os.Build.VERSION.SDK_INT} " +
@@ -244,6 +254,10 @@ class ChatHistoryUxTest {
                     "p95_ms=${orderedSamples[p95Index]} first_ms=${renderSamplesMs.first()} " +
                     "warm_samples_ms=${renderSamplesMs.drop(1).joinToString(",")} " +
                     "warm_p50_ms=${warmSamples[warmP50Index]} warm_p95_ms=${warmSamples[warmP95Index]} " +
+                    "instrumented_process_pss_samples_kb=${instrumentedPssSamplesKb.joinToString(",")} " +
+                    "instrumented_process_pss_p50_kb=${orderedInstrumentedPssSamplesKb[instrumentedPssP50Index]} " +
+                    "instrumented_process_pss_p95_kb=${orderedInstrumentedPssSamplesKb[instrumentedPssP95Index]} " +
+                    "instrumented_process_pss_range_kb=${orderedInstrumentedPssSamplesKb.last() - orderedInstrumentedPssSamplesKb.first()} " +
                     "messages_per_conversation=192 conversations=2",
             )
             assertEquals(conversationIds.toSet(), repository.list().map { it.id }.toSet())

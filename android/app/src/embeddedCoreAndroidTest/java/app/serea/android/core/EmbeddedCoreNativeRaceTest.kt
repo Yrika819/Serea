@@ -1,6 +1,8 @@
 package app.serea.android.core
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -127,6 +129,9 @@ class EmbeddedCoreNativeRaceTest {
         }
     }
 
+    private fun elapsedRealtimeMsSince(startedAtNanos: Long): Double =
+        (SystemClock.elapsedRealtimeNanos() - startedAtNanos) / 1_000_000.0
+
     private fun cancelledNativeInitializationIsReconciled(): Unit = synchronized(EmbeddedCoreTestLock.monitor) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val adapter = EmbeddedCoreAdapter(context)
@@ -145,11 +150,16 @@ class EmbeddedCoreNativeRaceTest {
             // Cancellation is cooperative at a safe native stage boundary after Core::open and
             // before Core::recover: the recovery call and handle publication must not proceed. The
             // FFI call still owns its local Core and DB lock until it returns, so cleanup waits.
+            val cancelRequestStartedAt = SystemClock.elapsedRealtimeNanos()
             assertTrue(initialization.cancel(false))
+            val cancelRequestReturnMs = elapsedRealtimeMsSince(cancelRequestStartedAt)
+            val nativeCancelStartedAt = SystemClock.elapsedRealtimeNanos()
             assertTrue("native token should accept cancellation", nativeCancellation.get(10, TimeUnit.SECONDS))
+            val nativeCancelAckMs = elapsedRealtimeMsSince(nativeCancelStartedAt)
             val cleanup = checkNotNull(initialization.observeCleanup())
             assertFalse("native ownership must remain held until the FFI call returns", cleanup.isDone)
             assertFalse("native completion is distinct from the caller's cancellation", nativeCompletion.isDone)
+            val releaseStartedAt = SystemClock.elapsedRealtimeNanos()
             nativeDiagnosticRelease()
             checkpointEntered = false
             val nativeOutcome = nativeCompletion.get(60, TimeUnit.SECONDS)
@@ -157,6 +167,12 @@ class EmbeddedCoreNativeRaceTest {
             assertTrue("cancellation error should be safely propagated", nativeOutcome.failure is IllegalStateException)
             assertTrue("native cancellation should remain the cause", nativeOutcome.failure?.cause is BridgeException.Cancelled)
             assertTrue(cleanup.get(60, TimeUnit.SECONDS))
+            Log.i(
+                "SereaEmbeddedCoreCancellationPerf",
+                "stage=after-open-before-recover cancel_request_return_ms=$cancelRequestReturnMs " +
+                    "native_cancel_ack_ms=$nativeCancelAckMs post_release_cleanup_ms=${elapsedRealtimeMsSince(releaseStartedAt)} " +
+                    "guarantee=token-accepted-and-cleanup-completed-after-release-not-preemptive-stop",
+            )
             assertTrue(initialization.isCancelled)
             assertThrows(ExecutionException::class.java) {
                 adapter.getStatus().get(10, TimeUnit.SECONDS)
@@ -170,16 +186,28 @@ class EmbeddedCoreNativeRaceTest {
             val publicationCompletion = publicationRace.observeNativeCompletion()
             nativeDiagnosticWaitBeforePublishEntered()
             publishCheckpointEntered = true
+            val publicationCancelStartedAt = SystemClock.elapsedRealtimeNanos()
             assertTrue(publicationRace.cancel(false))
+            val publicationCancelRequestReturnMs = elapsedRealtimeMsSince(publicationCancelStartedAt)
+            val publicationAckStartedAt = SystemClock.elapsedRealtimeNanos()
             assertTrue(publicationCancellation.get(10, TimeUnit.SECONDS))
+            val publicationCancelAckMs = elapsedRealtimeMsSince(publicationAckStartedAt)
             val publicationCleanup = checkNotNull(publicationRace.observeCleanup())
             assertFalse(publicationCleanup.isDone)
+            val publicationReleaseStartedAt = SystemClock.elapsedRealtimeNanos()
             nativeDiagnosticReleaseBeforePublish()
             publishCheckpointEntered = false
             val publicationOutcome = publicationCompletion.get(60, TimeUnit.SECONDS)
             assertNull("cancelled publication must return no handle", publicationOutcome.lease)
             assertTrue(publicationOutcome.failure?.cause is BridgeException.Cancelled)
             assertTrue(publicationCleanup.get(60, TimeUnit.SECONDS))
+            Log.i(
+                "SereaEmbeddedCoreCancellationPerf",
+                "stage=after-recover-before-publish cancel_request_return_ms=$publicationCancelRequestReturnMs " +
+                    "native_cancel_ack_ms=$publicationCancelAckMs " +
+                    "post_release_cleanup_ms=${elapsedRealtimeMsSince(publicationReleaseStartedAt)} " +
+                    "guarantee=token-accepted-and-cleanup-completed-after-release-not-preemptive-stop",
+            )
             assertThrows(ExecutionException::class.java) {
                 adapter.getStatus().get(10, TimeUnit.SECONDS)
             }

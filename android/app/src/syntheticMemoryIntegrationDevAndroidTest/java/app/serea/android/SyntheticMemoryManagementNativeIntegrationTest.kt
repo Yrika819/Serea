@@ -55,6 +55,12 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             val createdAtMs = checkNotNull(kyotoRecord.createdAtMs)
             val expiresAtMs = checkNotNull(kyotoRecord.expiresAtMs)
             assertTrue(expiresAtMs > createdAtMs)
+            compose.waitUntil(10_000) {
+                runCatching {
+                    compose.onNodeWithTag("memory-record-memory-synthetic-kyoto").assertIsDisplayed()
+                    compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()
+                }.isSuccess
+            }
             compose.onNodeWithTag("memory-record-memory-synthetic-kyoto").assertIsDisplayed()
             compose.onNodeWithTag("memory-record-memory-synthetic-quiet").assertIsDisplayed()
 

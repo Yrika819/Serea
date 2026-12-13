@@ -890,9 +890,8 @@ internal class ChatViewModel(
         viewModelScope.launch {
             try {
                 usageRepository?.recoverAfterProcessRestart()
-                val conversations = historyRepository!!.list()
+                val latest = historyRepository!!.latest()
                 if (generation != selectionGeneration) return@launch
-                val latest = conversations.firstOrNull()
                 if (latest == null) {
                     // Keep the new empty conversation in memory until its first message is sent.
                 } else {

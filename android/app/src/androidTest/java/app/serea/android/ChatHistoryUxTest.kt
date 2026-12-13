@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
@@ -26,6 +27,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 
 /**
  * These regressions use isolated in-memory or uniquely named file-backed Room databases
@@ -136,13 +139,19 @@ class ChatHistoryUxTest {
             appHistory.takeIf { it.exists() }?.lastModified(),
         )
         val conversationIds = listOf("history-long-a", "history-long-b")
+        val queryLog = CopyOnWriteArrayList<String>()
+        val queryCallback = RoomDatabase.QueryCallback { sql, _ -> queryLog += sql }
+        val queryCallbackExecutor = Executor { command -> command.run() }
+        fun isolatedHistoryDatabase() = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName)
+            .setQueryCallback(queryCallback, queryCallbackExecutor)
+            .build()
         val padding = "x".repeat(256)
         val screenModel = mutableStateOf<ChatViewModel?>(null)
         val viewModelStores = mutableListOf<ViewModelStore>()
         var composeContentInstalled = false
         var database: SereaHistoryDatabase? = null
         try {
-            database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+            database = isolatedHistoryDatabase()
             var repository = ConversationRepository(requireNotNull(database).historyDao(), KeystoreAesGcm(keyAlias))
             repository.create(conversationIds[0], "Synthetic A", now = 1)
             repository.create(conversationIds[1], "Synthetic B", now = 2)
@@ -168,8 +177,17 @@ class ChatHistoryUxTest {
             }
 
             requireNotNull(database).close()
-            database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+            database = isolatedHistoryDatabase()
             repository = ConversationRepository(requireNotNull(database).historyDao(), KeystoreAesGcm(keyAlias))
+
+            queryLog.clear()
+            val latest = requireNotNull(repository.latest())
+            assertEquals(conversationIds[1], latest.id)
+            assertEquals(192, latest.messages.size)
+            val messageReads = queryLog.count {
+                it.trim().lowercase().startsWith("select * from messages where conversationid")
+            }
+            assertEquals("latest restore must read only the selected conversation's message rows", 1, messageReads)
 
             val restoredA = requireNotNull(repository.get(conversationIds[0]))
             val restoredB = requireNotNull(repository.get(conversationIds[1]))

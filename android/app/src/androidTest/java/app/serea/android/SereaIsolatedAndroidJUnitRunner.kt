@@ -19,7 +19,7 @@ class SereaIsolatedAndroidJUnitRunner : AndroidJUnitRunner() {
         // Build-only checks do not touch app storage; repeat at the final gate.
         checkSupportedPlatform()
         // Exploratory IME and Fake authorization UI tests run through focused campaigns. Keep the
-        // manifest-listed identities outside the formal 104-test Required set, while retaining
+        // manifest-listed identities outside the formal 105-test Required set, while retaining
         // the R4 required IME assertion embedded in SereaAppShellTest. An explicit class filter
         // opts into those focused cases.
         val explicitClassFilter = arguments.getString("class").orEmpty()

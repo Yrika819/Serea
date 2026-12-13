@@ -24,7 +24,7 @@ phase() {
   local phase_name="$1"
   local phase_token="${2:-$run_token}"
   local timeout_seconds="${3:-30}"
-  local request_id="process-${BASHPID}-$(date +%s%N)-${RANDOM}"
+  local request_id="process-$$-$(date +%s)-${RANDOM}"
   echo "Process-death harness: starting phase $phase_name"
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
     --es phase "$phase_name" --es token "$phase_token" --es requestId "$request_id"

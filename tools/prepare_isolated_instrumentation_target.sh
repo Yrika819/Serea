@@ -16,7 +16,7 @@ test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${EXPECTED_API_
 package='app.serea.android.isolated'
 receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
 action='app.serea.android.action.PROCESS_DEATH_HARNESS'
-request_id="campaign-seed-${BASHPID}-$(date +%s%N)-${RANDOM}"
+request_id="campaign-seed-$$-$(date +%s)-${RANDOM}"
 phase='campaign-seed'
 if [[ "$mode" == process-death ]]; then
   phase='process-death-seed'

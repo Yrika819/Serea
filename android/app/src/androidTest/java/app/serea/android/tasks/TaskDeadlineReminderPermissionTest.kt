@@ -26,6 +26,9 @@ class TaskDeadlineReminderPermissionTest {
         val taskId = UUID.randomUUID().toString()
         val manager = context.getSystemService(NotificationManager::class.java)
         try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+            }
             if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
                 instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -48,8 +51,14 @@ class TaskDeadlineReminderPermissionTest {
                     manager.cancel(active.tag, active.id)
                 }
             } finally {
-                if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
-                    instrumentation.uiAutomation.revokeRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                    }
+                } finally {
+                    if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
+                        instrumentation.uiAutomation.revokeRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
             }
         }

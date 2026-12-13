@@ -113,6 +113,11 @@ class TaskScreenTest {
             NotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL, "Synthetic reminders", NotificationManager.IMPORTANCE_NONE),
         )
         try {
+            assertEquals(
+                "disabled notification-channel fixture must be applied before delivery",
+                NotificationManager.IMPORTANCE_NONE,
+                notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+            )
             val now = Instant.parse("2026-10-20T00:00:00Z")
             val dueAt = Instant.parse("2026-10-19T09:00:00Z")
             val overdueTask = Task(

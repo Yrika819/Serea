@@ -39,7 +39,9 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 check(intent.action == ACTION) { "Unsupported harness action" }
                 validateTargetPackage(context, phase)
                 validateDisposableDevice()
-                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) validateFormalMemoryProcessDeathDevice()
+                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) {
+                    validateFormalMemoryProcessDeathDevice(intent.getIntExtra(EXPECTED_PAGE_SIZE_EXTRA, -1))
+                }
                 if (phase == "local-model-consent-seed") {
                     operation = "seed ephemeral fake local-model consent"
                     seedLocalModelConsent(context)
@@ -182,12 +184,15 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun validateFormalMemoryProcessDeathDevice() {
+    private fun validateFormalMemoryProcessDeathDevice(expectedPageSize: Int) {
         check(Build.VERSION.SDK_INT == 35) {
             "Formal Memory process-death phases require the disposable API 35 emulator"
         }
-        check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) {
-            "Formal Memory process-death phases require a 4 KB page-size emulator"
+        check(expectedPageSize == 4096 || expectedPageSize == 16384) {
+            "Formal Memory process-death phases require an explicitly selected 4 KB or 16 KB page size"
+        }
+        check(Os.sysconf(OsConstants._SC_PAGESIZE) == expectedPageSize.toLong()) {
+            "Formal Memory process-death page size does not match the host-attested page size"
         }
     }
 
@@ -716,6 +721,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         private const val TASK_TODO_ID = "00000000-0000-0000-0000-000000000035"
         private const val TASK_DELETED_ID = "00000000-0000-0000-0000-000000000099"
         const val ACTION = "app.serea.android.action.PROCESS_DEATH_HARNESS"
+        private const val EXPECTED_PAGE_SIZE_EXTRA = "expectedPageSize"
         private const val TAG = "SereaProcessDeath"
     }
 }

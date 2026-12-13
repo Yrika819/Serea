@@ -222,6 +222,14 @@ jobs:
           - case_name: formal-memory-process-death
             test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
             mode: formal-memory-process-death
+          - case_name: formal-memory-process-death-16k
+            test_method: app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement
+            mode: formal-memory-process-death
+            page_size_label: 16KB
+            expected_page_size: 16384
+            system_image_target: google_apis_ps16k
+            # Exercise the same five cross-store crash boundaries on a disposable 16 KB guest.
+            emulator_memory_mb: 6144
           - case_name: core-loopback-16k
             test_method: app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage
             mode: instrumentation

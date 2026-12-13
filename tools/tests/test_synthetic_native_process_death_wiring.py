@@ -113,9 +113,10 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('"native-memory-verify"', allowed)
         self.assertIn('verifyProcessDeathAuthorization(context, token)', source)
         self.assertIn('consumeProcessDeathAuthorization(context, token)', source)
-        self.assertIn('validateFormalMemoryProcessDeathDevice()', source)
+        self.assertIn('validateFormalMemoryProcessDeathDevice(intent.getIntExtra(EXPECTED_PAGE_SIZE_EXTRA, -1))', source)
         self.assertIn('Build.VERSION.SDK_INT == 35', source)
-        self.assertIn('Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L', source)
+        self.assertIn('expectedPageSize == 4096 || expectedPageSize == 16384', source)
+        self.assertIn('Os.sysconf(OsConstants._SC_PAGESIZE) == expectedPageSize.toLong()', source)
         self.assertIn('(error as? InvocationTargetException)?.targetException ?: error', source)
 
     def test_ci_mode_is_guarded_and_preserves_result_evidence(self):
@@ -123,6 +124,7 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         script = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
         self.assertIn('case_name: native-memory-process-death', workflow)
         self.assertIn('case_name: formal-memory-process-death', workflow)
+        self.assertIn('case_name: formal-memory-process-death-16k', workflow)
         self.assertIn('SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}', workflow)
         self.assertIn('SEREA_DISPOSABLE_CI_EMULATOR', script)
         self.assertIn('android_emulator_lifecycle.sh', script)
@@ -364,6 +366,7 @@ esac
             ('joined-chat-memory-16k', chat_memory_method, 6144),
             ('memory-management-api-16k', management_method, 4096),
             ('formal-memory-runtime-outbox-16k', outbox_method, 4096),
+            ('formal-memory-process-death-16k', outbox_method, 6144),
             ('native-memory-process-death-16k', death_method, 6144),
         ):
             self.assertIn(f'case_name: {case_name}', workflow)
@@ -441,6 +444,132 @@ esac
             result = subprocess.run(['/bin/bash', str(script), 'invalid/token', evidence], env=environment, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(Path(evidence).iterdir()), [])
+
+    def test_formal_process_death_checks_expected_page_size_and_accepts_16kb(self):
+        script = ROOT / 'tools/run_android_synthetic_formal_memory_process_death.sh'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            pid_file = root / 'pid'
+            pid_file.write_text('100')
+            adb_log = root / 'adb.log'
+            fake_adb = fake_bin / 'adb'
+            fake_adb.write_text('''#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$MOCK_ADB_LOG"
+if [[ "$1" == devices ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi
+if [[ "$1" == -s ]]; then shift 2; fi
+case "$*" in
+  'shell getprop ro.build.version.sdk') echo 35 ;;
+  'shell getprop ro.kernel.qemu') echo 1 ;;
+  'shell getconf PAGE_SIZE') echo "$MOCK_PAGE_SIZE" ;;
+  'shell pidof app.serea.android.isolated') cat "$MOCK_PID_FILE" ;;
+  'shell am broadcast'*)
+    shift 2
+    phase=''; token=''; request_id=''
+    while (($#)); do
+      case "$1" in
+        --es|--ei)
+          key="$2"; value="$3"
+          case "$key" in phase) phase="$value" ;; token) token="$value" ;; requestId) request_id="$value" ;; esac
+          shift 3
+          ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\\n%s\\n%s\\n' "$phase" "$token" "$request_id" > "$MOCK_LAST_EVENT"
+    case "$phase" in
+      formal-outbox-seed|formal-outbox-claim-seed|formal-outbox-auth-seed|formal-room-delete-seed|formal-rust-delete-seed)
+        echo "$(( $(cat "$MOCK_PID_FILE") + 1 ))" > "$MOCK_PID_FILE" ;;
+    esac
+    ;;
+  'logcat -d -s SereaProcessDeath:V')
+    phase="$(sed -n '1p' "$MOCK_LAST_EVENT")"
+    token="$(sed -n '2p' "$MOCK_LAST_EVENT")"
+    request_id="$(sed -n '3p' "$MOCK_LAST_EVENT")"
+    printf 'PASS:%s:%s:%s\\n' "$token" "$phase" "$request_id"
+    ;;
+  'logcat -d -s SereaFormalMemoryDeath:V')
+    phase="$(sed -n '1p' "$MOCK_LAST_EVENT")"
+    request_id="$(sed -n '3p' "$MOCK_LAST_EVENT")"
+    case "$phase" in
+      formal-outbox-seed) boundary=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK ;;
+      formal-outbox-claim-seed) boundary=OUTBOX_CLAIMED_BEFORE_OWNER_AUTH ;;
+      formal-outbox-auth-seed) boundary=OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE ;;
+      formal-room-delete-seed) boundary=ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST ;;
+      formal-rust-delete-seed) boundary=RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK ;;
+      *) exit 0 ;;
+    esac
+    printf 'BOUNDARY:%s:%s\\n' "$boundary" "$request_id"
+    ;;
+  *) echo "unexpected fake adb command: $*" >&2; exit 90 ;;
+esac
+''')
+            fake_adb.chmod(0o755)
+            (fake_bin / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+            (fake_bin / 'sleep').chmod(0o755)
+            def run(page_size: int, label: str) -> subprocess.CompletedProcess[str]:
+                evidence = root / label
+                evidence.mkdir()
+                environment = dict(
+                    os.environ,
+                    PATH=f'{fake_bin}:/usr/bin:/bin',
+                    CI='true',
+                    GITHUB_ACTIONS='true',
+                    GITHUB_RUN_ID='123',
+                    GITHUB_RUN_ATTEMPT='1',
+                    SEREA_DISPOSABLE_CI_EMULATOR='1',
+                    SEREA_EXPECTED_ANDROID_API='35',
+                    SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE='16384',
+                    EXPECTED_API_LEVEL='35',
+                    ANDROID_SERIAL='',
+                    MOCK_PAGE_SIZE=str(page_size),
+                    MOCK_PID_FILE=str(pid_file),
+                    MOCK_ADB_LOG=str(adb_log),
+                    MOCK_LAST_EVENT=str(root / f'{label}.event'),
+                )
+                (root / f'{label}.event').write_text('campaign-consume\\ntoken\\nrequest\\n')
+                return subprocess.run(
+                    ['/bin/bash', str(script), f'unique-16k-campaign-{label}', str(evidence)],
+                    env=environment, capture_output=True, text=True, timeout=20,
+                )
+
+            mismatch = run(4096, 'mismatched-page-size')
+            self.assertNotEqual(mismatch.returncode, 0, 'the host must reject a page-size mismatch before any process-death phase')
+            mismatch_record = root / 'mismatched-page-size' / 'page-size-preflight.txt'
+            self.assertTrue(mismatch_record.is_file(), 'a rejected page-size profile must retain preflight evidence')
+            self.assertIn('expected_page_size=16384', mismatch_record.read_text())
+            self.assertIn('observed_page_size=4096', mismatch_record.read_text())
+            self.assertNotIn('am broadcast', adb_log.read_text())
+
+            adb_log.write_text('')
+            result = run(16384, '16kb-success')
+            self.assertEqual(result.returncode, 0, f'{result.stdout}\n{result.stderr}\n{adb_log.read_text()}')
+            status = (root / '16kb-success' / 'formal-memory-process-death-status.txt').read_text()
+            self.assertIn('page_size_bytes=16384', status)
+            for boundary in (
+                'OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK',
+                'OUTBOX_CLAIMED_BEFORE_OWNER_AUTH',
+                'OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE',
+                'ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST',
+                'RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK',
+            ):
+                self.assertIn(boundary, status)
+            broadcasts = adb_log.read_text().splitlines()
+            self.assertEqual(sum('shell am broadcast' in line for line in broadcasts), 11)
+            self.assertTrue(all('--ei expectedPageSize 16384' in line for line in broadcasts if 'shell am broadcast' in line))
+
+    def test_formal_process_death_16kb_matrix_uses_exact_runtime_contract(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        self.assertIn('case_name: formal-memory-process-death-16k', workflow)
+        row = workflow.split('case_name: formal-memory-process-death-16k', 1)[1].split('case_name:', 1)[0]
+        self.assertIn('app.serea.android.SyntheticFormalMemoryRuntimeNativeIntegrationTest#formalMemoryApiConsumesRoomOutboxAndSupportsAuthorizedManagement', row)
+        self.assertIn('mode: formal-memory-process-death', row)
+        self.assertIn('page_size_label: 16KB', row)
+        self.assertIn('expected_page_size: 16384', row)
+        self.assertIn('system_image_target: google_apis_ps16k', row)
+        self.assertIn('emulator_memory_mb: 6144', row)
 
     def test_host_requires_native_boundary_and_a_different_process(self):
         version = subprocess.run(['/bin/bash', '-c', '(( BASH_VERSINFO[0] >= 4 ))'], capture_output=True)

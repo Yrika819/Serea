@@ -7,7 +7,18 @@ evidence="${2:?evidence directory required}"
 [[ "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]]
 source "$(dirname "$0")/assert_disposable_android_emulator.sh"
 [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
-[[ "$(adb shell getconf PAGE_SIZE | tr -d '\r')" == 4096 ]]
+expected_page_size="${SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE:-4096}"
+case "$expected_page_size" in
+  4096|16384) ;;
+  *) echo 'Unsupported expected Android page size for formal Memory process-death test.' >&2; exit 2 ;;
+esac
+observed_page_size="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
+printf 'expected_page_size=%s\nobserved_page_size=%s\n' \
+  "$expected_page_size" "$observed_page_size" > "$evidence/page-size-preflight.txt"
+if [[ "$observed_page_size" != "$expected_page_size" ]]; then
+  echo "Formal Memory process-death page-size mismatch: expected $expected_page_size, observed $observed_page_size." >&2
+  exit 2
+fi
 package='app.serea.android.isolated'
 receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
 action='app.serea.android.action.PROCESS_DEATH_HARNESS'
@@ -17,9 +28,10 @@ run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
 pid() { adb shell pidof "$package" 2>/dev/null | tr -d '\r' | xargs || true; }
 
 phase() {
-  local phase="$1" request_id="formal-${1}-${run_id}" logs
+  local phase="$1" request_id="formal-${1}-${expected_page_size}-${run_id}" logs
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
-    --es phase "$phase" --es token "$token" --es requestId "$request_id" 2>&1 \
+    --es phase "$phase" --es token "$token" --es requestId "$request_id" \
+    --ei expectedPageSize "$expected_page_size" 2>&1 \
     | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || true
   for _ in $(seq 1 45); do
     logs="$(adb logcat -d -s SereaProcessDeath:V 2>/dev/null)"
@@ -38,10 +50,11 @@ phase() {
 }
 
 kill_phase() {
-  local phase="$1" boundary="$2" before="$3" request_id="formal-${1}-${run_id}" logs observed=0 after=''
+  local phase="$1" boundary="$2" before="$3" request_id="formal-${1}-${expected_page_size}-${run_id}" logs observed=0 after=''
   [[ "$before" =~ ^[0-9]+$ ]]
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
-    --es phase "$phase" --es token "$token" --es requestId "$request_id" 2>&1 \
+    --es phase "$phase" --es token "$token" --es requestId "$request_id" \
+    --ei expectedPageSize "$expected_page_size" 2>&1 \
     | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || true
   for _ in $(seq 1 45); do
     logs="$(adb logcat -d -s SereaFormalMemoryDeath:V 2>/dev/null)"
@@ -96,5 +109,5 @@ kill_phase formal-rust-delete-seed RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK "$re
 phase formal-rust-delete-verify
 final_pid="$(pid)"
 [[ "$final_pid" =~ ^[0-9]+$ && "$final_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-rust-delete-seed-process-status.txt")" ]]
-printf 'PASS formal Room/Rust outbox and deletion process-death recovery\nfinal_pid=%s\nboundaries=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK,OUTBOX_CLAIMED_BEFORE_OWNER_AUTH,OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE,ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST,RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK\n' \
-  "$final_pid" > "$evidence/formal-memory-process-death-status.txt"
+printf 'PASS formal Room/Rust outbox and deletion process-death recovery\nfinal_pid=%s\npage_size_bytes=%s\nboundaries=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK,OUTBOX_CLAIMED_BEFORE_OWNER_AUTH,OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE,ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST,RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK\n' \
+  "$final_pid" "$expected_page_size" > "$evidence/formal-memory-process-death-status.txt"

@@ -473,18 +473,22 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         // MainActivity recovery runs asynchronously after the launcher becomes visible. Poll the
         // durable repository state instead of racing that startup work with a fixed host sleep.
         stage("wait for pending history recovery")
-        val pending = withTimeout(30_000L) {
-            while (true) {
+        var recoveredPending: StoredConversation? = null
+        withTimeout(30_000L) {
+            while (recoveredPending == null) {
                 val conversation = repository.get("process-death-pending")
-                if (conversation != null && conversation.messages.singleOrNull()?.let {
+                val pendingMessage = conversation?.messages?.singleOrNull()
+                if (conversation != null && pendingMessage?.let {
                         it.id == "pd-pending" && it.status == "OUTCOME_UNKNOWN"
                     } == true
                 ) {
-                    return@withTimeout conversation
+                    recoveredPending = conversation
+                } else {
+                    delay(100L)
                 }
-                delay(100L)
             }
         }
+        val pending = checkNotNull(recoveredPending)
         stage("verify pending history")
         check(pending.messages.count { it.id == "pd-pending" } == 1)
         // MainActivity startup must have converted the orphan and never retried it.

@@ -16,6 +16,7 @@ import app.serea.android.tasks.TaskStatus
 import app.serea.android.tasks.TasksDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -469,8 +470,22 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val completed = checkNotNull(repository.get("process-death-complete"))
         check(completed.messages.map { it.id } == listOf("pd-user", "pd-assistant"))
         check(completed.messages.last().text == "completed answer")
+        // MainActivity recovery runs asynchronously after the launcher becomes visible. Poll the
+        // durable repository state instead of racing that startup work with a fixed host sleep.
+        stage("wait for pending history recovery")
+        val pending = withTimeout(30_000L) {
+            while (true) {
+                val conversation = repository.get("process-death-pending")
+                if (conversation != null && conversation.messages.singleOrNull()?.let {
+                        it.id == "pd-pending" && it.status == "OUTCOME_UNKNOWN"
+                    } == true
+                ) {
+                    return@withTimeout conversation
+                }
+                delay(100L)
+            }
+        }
         stage("verify pending history")
-        val pending = checkNotNull(repository.get("process-death-pending"))
         check(pending.messages.count { it.id == "pd-pending" } == 1)
         // MainActivity startup must have converted the orphan and never retried it.
         check(pending.messages.single().status == "OUTCOME_UNKNOWN")

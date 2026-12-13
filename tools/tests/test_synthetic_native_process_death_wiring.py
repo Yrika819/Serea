@@ -93,6 +93,9 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         self.assertIn('adb shell am start -W -n "$activity"', harness)
         self.assertIn('phase prepare "$run_token" 120', harness)
         self.assertIn('phase verify "$run_token" 120', harness)
+        self.assertIn('stage("wait for pending history recovery")', receiver)
+        self.assertIn('withTimeout(30_000L)', receiver)
+        self.assertIn('delay(100L)', receiver)
 
     def test_debug_phases_are_isolated_and_authorized(self):
         source = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text()

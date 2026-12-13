@@ -1,6 +1,13 @@
 package app.serea.android
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -14,10 +21,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.util.UUID
 import java.security.KeyStore
+import java.util.UUID
 
 /**
  * These regressions use isolated in-memory or uniquely named file-backed Room databases
@@ -27,6 +35,7 @@ import java.security.KeyStore
  */
 @RunWith(AndroidJUnit4::class)
 class ChatHistoryUxTest {
+    @get:Rule val compose = createComposeRule()
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
     @Test fun openingSeveralNewConversationsLeavesHistoryEmptyUntilFirstMessage() = runBlocking {
@@ -128,6 +137,9 @@ class ChatHistoryUxTest {
         )
         val conversationIds = listOf("history-long-a", "history-long-b")
         val padding = "x".repeat(256)
+        val screenModel = mutableStateOf<ChatViewModel?>(null)
+        val viewModelStores = mutableListOf<ViewModelStore>()
+        var composeContentInstalled = false
         var database: SereaHistoryDatabase? = null
         try {
             database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
@@ -171,8 +183,62 @@ class ChatHistoryUxTest {
             assertTrue(restoredB.messages.all { it.conversationId == conversationIds[1] })
             assertFalse(restoredA.messages.any { it.text.contains("fixture-1-") })
             assertFalse(restoredB.messages.any { it.text.contains("fixture-0-") })
+
+            val lastAssistantText = "assistant fixture-0-turn-95 $padding"
+            compose.setContent {
+                SereaTheme {
+                    screenModel.value?.let { ChatScreen(chatViewModel = it, diagnosticOnly = true) }
+                }
+            }
+            composeContentInstalled = true
+            val renderSamplesMs = mutableListOf<Long>()
+            repeat(5) { sample ->
+                val store = ViewModelStore()
+                viewModelStores += store
+                val startedAt = SystemClock.elapsedRealtimeNanos()
+                val viewModel = ChatViewModel(
+                    MockModelChatPort(0), repository, initialConversation = Conversation(conversationIds[0]),
+                )
+                store.put("large-history-render-$sample", viewModel)
+                screenModel.value = viewModel
+                compose.waitUntil(15_000L) {
+                    !viewModel.state.value.isRestoring &&
+                        compose.onAllNodesWithText(lastAssistantText).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.waitForIdle()
+                compose.onNodeWithText(lastAssistantText).assertIsDisplayed()
+                renderSamplesMs += (SystemClock.elapsedRealtimeNanos() - startedAt) / 1_000_000L
+                screenModel.value = null
+                compose.waitForIdle()
+                store.clear()
+                viewModelStores.remove(store)
+            }
+            assertEquals(5, renderSamplesMs.size)
+            assertTrue(renderSamplesMs.all { it > 0 })
+            val orderedSamples = renderSamplesMs.sorted()
+            val warmSamples = renderSamplesMs.drop(1).sorted()
+            val p50Index = nearestRankIndex(orderedSamples.size, 50)
+            val p95Index = nearestRankIndex(orderedSamples.size, 95)
+            val warmP50Index = nearestRankIndex(warmSamples.size, 50)
+            val warmP95Index = nearestRankIndex(warmSamples.size, 95)
+            Log.i(
+                "SereaChatHistoryPerf",
+                "stage=restore_to_last_visible_message api=${android.os.Build.VERSION.SDK_INT} " +
+                    "samples_ms=${renderSamplesMs.joinToString(",")} p50_ms=${orderedSamples[p50Index]} " +
+                    "p95_ms=${orderedSamples[p95Index]} first_ms=${renderSamplesMs.first()} " +
+                    "warm_samples_ms=${renderSamplesMs.drop(1).joinToString(",")} " +
+                    "warm_p50_ms=${warmSamples[warmP50Index]} warm_p95_ms=${warmSamples[warmP95Index]} " +
+                    "messages_per_conversation=192 conversations=2",
+            )
             assertEquals(conversationIds.toSet(), repository.list().map { it.id }.toSet())
         } finally {
+            if (composeContentInstalled) {
+                runCatching {
+                    compose.runOnIdle { screenModel.value = null }
+                    compose.waitForIdle()
+                }
+            }
+            viewModelStores.forEach { it.clear() }
             database?.close()
             context.deleteDatabase(databaseName)
             KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(keyAlias) }
@@ -183,6 +249,9 @@ class ChatHistoryUxTest {
             assertEquals("the app history database must remain untouched", appHistoryBefore, appHistoryAfter)
         }
     }
+
+    private fun nearestRankIndex(sampleCount: Int, percentile: Int): Int =
+        ((sampleCount * percentile + 99) / 100 - 1).coerceIn(0, sampleCount - 1)
 
     private suspend fun withIsolatedHistory(
         test: suspend (ConversationRepository, ViewModelStore, SereaHistoryDatabase, KeystoreAesGcm) -> Unit,

@@ -149,7 +149,7 @@ class ChatHistoryUxTest {
             repeat(96) { turn ->
                 conversationIds.forEachIndexed { conversationIndex, conversationId ->
                     val prefix = "fixture-$conversationIndex-turn-$turn"
-                    val createdAt = turn * 2L + 10
+                    val createdAt = conversationIndex * 1_000L + turn * 2L + 10
                     repository.addMessage(
                         StoredMessage(
                             "$conversationId-user-$turn", conversationId, MessageRole.USER,
@@ -184,7 +184,7 @@ class ChatHistoryUxTest {
             assertFalse(restoredA.messages.any { it.text.contains("fixture-1-") })
             assertFalse(restoredB.messages.any { it.text.contains("fixture-0-") })
 
-            val lastAssistantText = "assistant fixture-0-turn-95 $padding"
+            val lastAssistantText = "assistant fixture-1-turn-95 $padding"
             compose.setContent {
                 SereaTheme {
                     screenModel.value?.let { ChatScreen(chatViewModel = it, diagnosticOnly = true) }
@@ -196,9 +196,7 @@ class ChatHistoryUxTest {
                 val store = ViewModelStore()
                 viewModelStores += store
                 val startedAt = SystemClock.elapsedRealtimeNanos()
-                val viewModel = ChatViewModel(
-                    MockModelChatPort(0), repository, initialConversation = Conversation(conversationIds[0]),
-                )
+                val viewModel = ChatViewModel(MockModelChatPort(0), repository)
                 store.put("large-history-render-$sample", viewModel)
                 screenModel.value = viewModel
                 compose.waitUntil(15_000L) {

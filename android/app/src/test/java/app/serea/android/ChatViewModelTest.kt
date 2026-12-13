@@ -548,6 +548,37 @@ class ChatViewModelTest {
         assertTrue(vm.state.value.editorSourceLineage.isEmpty())
     }
 
+    @Test fun restoreLatestUsesLatestHistoryEntryWithoutEnumeratingAllConversations() = runTest(dispatcher) {
+        val saved = StoredConversation("latest-conversation", "Latest", 1L, 2L, "demo-local", emptyList())
+        var listCalls = 0
+        var latestCalls = 0
+        val history = object : ConversationHistoryPort {
+            override suspend fun list(): List<StoredConversation> {
+                listCalls += 1
+                error("restoreLatest must not enumerate and decrypt every conversation")
+            }
+            override suspend fun latest(): StoredConversation? {
+                latestCalls += 1
+                return saved
+            }
+            override suspend fun get(id: String) = saved.takeIf { it.id == id }
+            override suspend fun addMessage(message: StoredMessage) = Unit
+            override suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String) = Unit
+            override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) = Unit
+            override suspend fun updateStatus(messageId: String, conversationId: String, status: String) = true
+            override suspend fun delete(id: String, now: Long) = Unit
+            override suspend fun deleteAll() = Unit
+        }
+
+        val vm = ChatViewModel(MockModelChatPort(0), historyRepository = history)
+        advanceUntilIdle()
+
+        assertEquals(saved.id, vm.state.value.conversation.id)
+        assertEquals(1, latestCalls)
+        assertEquals(0, listCalls)
+        assertFalse(vm.state.value.isRestoring)
+    }
+
     @Test fun handoffDestinationGenerationChangesWhenConversationSelectionChanges() = runTest(dispatcher) {
         val saved = StoredConversation("restored-conversation", "Saved", 1L, 1L, "demo-local", emptyList())
         val history = object : ConversationHistoryPort {

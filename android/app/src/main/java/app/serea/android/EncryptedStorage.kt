@@ -1136,6 +1136,7 @@ data class StoredConversation(val id: String, val title: String, val createdAt: 
 
 internal interface ConversationHistoryPort {
     suspend fun list(): List<StoredConversation>
+    suspend fun latest(): StoredConversation? = list().firstOrNull()
     suspend fun get(id: String): StoredConversation?
     suspend fun addMessage(message: StoredMessage)
     suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String = "demo-local")

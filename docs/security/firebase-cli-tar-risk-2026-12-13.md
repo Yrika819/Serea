@@ -4,10 +4,12 @@
 
 ## Scope and live baseline
 
-- Re-fetched GitHub `main` is `9e4da862e2c9b93731ad04def7ed83888fc6f689`. It has **34 open Dependabot alerts: 22 high, 11 moderate, 1 low**. This live default-branch count is separate from the candidate lock audit.
+- Refreshed `2026-12-13T13:14:11Z`: GitHub `main` is `9e4da862e2c9b93731ad04def7ed83888fc6f689` and has **35 open Dependabot alerts: 22 high, 12 moderate, 1 low**. This supersedes the earlier 34-alert snapshot in this file; the live default-branch count is separate from the candidate lock audit.
 - The active PR #284 candidate lock `tools/firebase-distribution/package-lock.json` has SHA-256 `ddd136fb505a57fbe0aadfc18e9fbb6fce9cd0ed5ee2d207a37c0494799c9017`. Its root versions are `firebase-tools@15.39.0`, `ws@8.23.2`, `cross-spawn@7.1.2`, and `tar@7.5.24`.
 - `main` still has `firebase-tools@15.34.1`, `ws@8.22.0`, `cross-spawn@7.0.6`, and `tar@7.5.22`. Open PR #282 (ws) and #283 (cross-spawn) remain unchanged. The candidate lock already contains those dependency updates; neither Dependabot PR was merged or closed by this work.
-- `firebase-tools@15.39.0` declares `tar: ^7.5.21`; the latest release in that range is `7.5.24`. `npm audit --omit=dev` against the candidate lock reports 15 package findings: **1 high, 14 moderate**. The high `tar` aggregate affects `<=8.0.1` and includes archive parsing/DoS and extraction path/symlink advisories. The current in-range lock is still affected. This assessment does not call it safe.
+- `firebase-tools@15.39.0` is still the registry latest and declares `tar: ^7.5.21`; `tar@7.5.24` is still the latest release in that range. A fresh `npm audit --omit=dev --package-lock-only --json` against the unchanged candidate lock reports 15 package findings: **1 high, 14 moderate**. The high `tar` aggregate affects `<=8.0.1` and includes archive parsing/DoS and extraction path/symlink advisories. The current in-range lock is still affected. This assessment does not call it safe.
+- The same audit reports the affected locked `google-gax@5.0.8` and `gcp-metadata@8.1.4`; these are the latest versions in the Firebase CLI's current major ranges (`google-gax@5`, `gcp-metadata@8`). The metadata lists fixes through an out-of-range major/root CLI downgrade, not a compatible in-range patch. No override or lock change was made.
+- Rechecked PRs #282 (`ws`) and #283 (`cross-spawn`): both remain OPEN against main; this work did not merge, close, or rewrite either. Their updated versions are already present in the PR #284 candidate lock.
 
 ## App Distribution command-path trace
 

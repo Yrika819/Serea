@@ -20,10 +20,10 @@ import java.util.UUID
 import java.security.KeyStore
 
 /**
- * These regressions use only in-memory Room databases and unique Keystore aliases.
- * They never open, clear, or modify the app's named serea-history.db. Running this
- * class alone is data-isolated; do not run the broader ChatScreenTest suite on a
- * personal device because other UI tests intentionally exercise app history.
+ * These regressions use isolated in-memory or uniquely named file-backed Room databases
+ * and unique Keystore aliases. They never open, clear, or modify the app's named
+ * serea-history.db. Running this class alone is data-isolated; do not run the broader
+ * ChatScreenTest suite on a personal device because other UI tests intentionally exercise app history.
  */
 @RunWith(AndroidJUnit4::class)
 class ChatHistoryUxTest {
@@ -115,6 +115,72 @@ class ChatHistoryUxTest {
             val restored = repository.get("first-conversation")!!
             assertEquals(title, restored.title)
             assertEquals(title, restored.messages.single().text)
+        }
+    }
+
+    @Test fun largeHistoryRemainsConversationScopedAfterDatabaseReopen() = runBlocking {
+        val databaseName = "chat-history-ux-${UUID.randomUUID()}.db"
+        val keyAlias = "serea-history-ux-${UUID.randomUUID()}"
+        val appHistory = context.getDatabasePath("serea-history.db")
+        val appHistoryBefore = FileSnapshot(
+            appHistory.exists(), appHistory.takeIf { it.exists() }?.length(),
+            appHistory.takeIf { it.exists() }?.lastModified(),
+        )
+        val conversationIds = listOf("history-long-a", "history-long-b")
+        val padding = "x".repeat(256)
+        var database: SereaHistoryDatabase? = null
+        try {
+            database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+            var repository = ConversationRepository(requireNotNull(database).historyDao(), KeystoreAesGcm(keyAlias))
+            repository.create(conversationIds[0], "Synthetic A", now = 1)
+            repository.create(conversationIds[1], "Synthetic B", now = 2)
+            repeat(96) { turn ->
+                conversationIds.forEachIndexed { conversationIndex, conversationId ->
+                    val prefix = "fixture-$conversationIndex-turn-$turn"
+                    val createdAt = turn * 2L + 10
+                    repository.addMessage(
+                        StoredMessage(
+                            "$conversationId-user-$turn", conversationId, MessageRole.USER,
+                            "user $prefix $padding", DataClassification.UNKNOWN, createdAt,
+                            "COMPLETED", DataOrigin.USER_AUTHORED,
+                        ),
+                    )
+                    repository.addMessage(
+                        StoredMessage(
+                            "$conversationId-assistant-$turn", conversationId, MessageRole.ASSISTANT,
+                            "assistant $prefix $padding", DataClassification.UNKNOWN, createdAt + 1,
+                            "COMPLETED", DataOrigin.MODEL_OUTPUT,
+                        ),
+                    )
+                }
+            }
+
+            requireNotNull(database).close()
+            database = Room.databaseBuilder(context, SereaHistoryDatabase::class.java, databaseName).build()
+            repository = ConversationRepository(requireNotNull(database).historyDao(), KeystoreAesGcm(keyAlias))
+
+            val restoredA = requireNotNull(repository.get(conversationIds[0]))
+            val restoredB = requireNotNull(repository.get(conversationIds[1]))
+            assertEquals(192, restoredA.messages.size)
+            assertEquals(192, restoredB.messages.size)
+            assertEquals("user fixture-0-turn-0 $padding", restoredA.messages.first().text)
+            assertEquals("assistant fixture-0-turn-95 $padding", restoredA.messages.last().text)
+            assertEquals("user fixture-1-turn-0 $padding", restoredB.messages.first().text)
+            assertEquals("assistant fixture-1-turn-95 $padding", restoredB.messages.last().text)
+            assertTrue(restoredA.messages.all { it.conversationId == conversationIds[0] })
+            assertTrue(restoredB.messages.all { it.conversationId == conversationIds[1] })
+            assertFalse(restoredA.messages.any { it.text.contains("fixture-1-") })
+            assertFalse(restoredB.messages.any { it.text.contains("fixture-0-") })
+            assertEquals(conversationIds.toSet(), repository.list().map { it.id }.toSet())
+        } finally {
+            database?.close()
+            context.deleteDatabase(databaseName)
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(keyAlias) }
+            val appHistoryAfter = FileSnapshot(
+                appHistory.exists(), appHistory.takeIf { it.exists() }?.length(),
+                appHistory.takeIf { it.exists() }?.lastModified(),
+            )
+            assertEquals("the app history database must remain untouched", appHistoryBefore, appHistoryAfter)
         }
     }
 

@@ -18,12 +18,16 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import uniffi.serea_android_bridge.beginInitialization as beginCoreInitialization
 import uniffi.serea_android_bridge.close as closeCore
-import uniffi.serea_android_bridge.initialize as initializeCore
+import uniffi.serea_android_bridge.initializeCancellable as initializeCoreCancellable
 
 @RunWith(AndroidJUnit4::class)
 class SyntheticMemoryManagementNativeIntegrationTest {
     @get:Rule val compose = createComposeRule()
+
+    private fun initializeCore(databasePath: String): ULong =
+        initializeCoreCancellable(databasePath, beginCoreInitialization())
 
     @Test
     fun genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration() {

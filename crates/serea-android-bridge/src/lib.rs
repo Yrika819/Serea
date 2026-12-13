@@ -8,9 +8,13 @@ use serea_protocol::{
     ValueRejection,
 };
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     path::Path,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -40,6 +44,24 @@ pub fn diagnostic_release() -> Result<(), BridgeError> {
     diagnostic_gate::release()
 }
 
+#[cfg(feature = "s1b-diagnostic")]
+#[uniffi::export]
+pub fn diagnostic_arm_before_publish() -> Result<(), BridgeError> {
+    diagnostic_gate::arm_before_publish()
+}
+
+#[cfg(feature = "s1b-diagnostic")]
+#[uniffi::export]
+pub fn diagnostic_wait_before_publish_entered() -> Result<(), BridgeError> {
+    diagnostic_gate::wait_before_publish_entered()
+}
+
+#[cfg(feature = "s1b-diagnostic")]
+#[uniffi::export]
+pub fn diagnostic_release_before_publish() -> Result<(), BridgeError> {
+    diagnostic_gate::release_before_publish()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Error)]
 pub enum BridgeError {
     AlreadyInitialized,
@@ -49,6 +71,8 @@ pub enum BridgeError {
     SyntheticConversationDeleted,
     MemoryStaleGeneration,
     RecoveryFailed,
+    Cancelled,
+    InvalidInitializationOperation,
     Internal,
 }
 impl std::fmt::Display for BridgeError {
@@ -207,12 +231,96 @@ static STATE: Mutex<State> = Mutex::new(State {
     current: None,
 });
 
+static NEXT_INITIALIZATION_ID: Mutex<u64> = Mutex::new(1);
+static INITIALIZATION_OPERATIONS: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
+
+fn initialization_operations() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
+    INITIALIZATION_OPERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn check_initialization_cancelled(token: Option<&AtomicBool>) -> Result<(), BridgeError> {
+    if token.is_some_and(|token| token.load(Ordering::Acquire)) {
+        Err(BridgeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+struct InitializationRegistration(u64);
+
+impl Drop for InitializationRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut operations) = initialization_operations().lock() {
+            operations.remove(&self.0);
+        }
+    }
+}
+
+/// Reserves an operation-scoped token before an Android worker starts synchronous native work.
 #[uniffi::export]
+pub fn begin_initialization() -> Result<u64, BridgeError> {
+    let operation_id = {
+        let mut next = NEXT_INITIALIZATION_ID
+            .lock()
+            .map_err(|_| BridgeError::Internal)?;
+        let operation_id = *next;
+        *next = next.checked_add(1).ok_or(BridgeError::Internal)?;
+        operation_id
+    };
+    let mut operations = initialization_operations()
+        .lock()
+        .map_err(|_| BridgeError::Internal)?;
+    if operations.contains_key(&operation_id) {
+        return Err(BridgeError::Internal);
+    }
+    operations.insert(operation_id, Arc::new(AtomicBool::new(false)));
+    Ok(operation_id)
+}
+
+/// Requests cooperative cancellation. `true` means the request was newly accepted, not that
+/// already-running SQLite/Core work was preempted; callers must await native completion and cleanup.
+#[uniffi::export]
+pub fn cancel_initialization(operation_id: u64) -> Result<bool, BridgeError> {
+    let mut operations = initialization_operations()
+        .lock()
+        .map_err(|_| BridgeError::Internal)?;
+    let Some(token) = operations.remove(&operation_id) else {
+        return Ok(false);
+    };
+    Ok(!token.swap(true, Ordering::AcqRel))
+}
+
+/// Non-UniFFI entry point retained for Rust-owned tests and synchronous internal use.
 pub fn initialize(path: String) -> Result<u64, BridgeError> {
+    initialize_inner(path, None)
+}
+
+/// Initializes the synthetic Core with a registered cooperative-cancellation token.
+#[uniffi::export]
+pub fn initialize_cancellable(path: String, operation_id: u64) -> Result<u64, BridgeError> {
+    let token = initialization_operations()
+        .lock()
+        .map_err(|_| BridgeError::Internal)?
+        .get(&operation_id)
+        .cloned()
+        // A missing token is the expected result when cancellation wins before FFI entry.
+        .ok_or(BridgeError::Cancelled)?;
+    let _registration = InitializationRegistration(operation_id);
+    initialize_inner(path, Some((operation_id, token)))
+}
+
+fn initialize_inner(
+    path: String,
+    operation: Option<(u64, Arc<AtomicBool>)>,
+) -> Result<u64, BridgeError> {
+    let token = operation.as_ref().map(|(_, token)| token.as_ref());
+    check_initialization_cancelled(token)?;
     let mut state = STATE.lock().map_err(|_| BridgeError::Internal)?;
     if state.current.is_some() {
         return Err(BridgeError::AlreadyInitialized);
     }
+    check_initialization_cancelled(token)?;
+
     // Reserve the sidecar namespace so no bridge may open a lock as a DB.
     const LOCK_SUFFIX: &str = ".serea-owner-lock";
     let reserved = |name: &str| {
@@ -234,6 +342,7 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
         .truncate(false)
         .open(&path)
         .map_err(|_| BridgeError::StorageUnavailable)?;
+    check_initialization_cancelled(token)?;
     let metadata = db.metadata().map_err(|_| BridgeError::StorageUnavailable)?;
     if !metadata.is_file() {
         return Err(BridgeError::StorageUnavailable);
@@ -249,6 +358,7 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
     if reserved(&canonical.as_os_str().to_string_lossy()) {
         return Err(BridgeError::StorageUnavailable);
     }
+    check_initialization_cancelled(token)?;
     let mut lock_path = canonical.into_os_string();
     lock_path.push(LOCK_SUFFIX);
     let ownership = OpenOptions::new()
@@ -261,6 +371,8 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
     ownership
         .try_lock()
         .map_err(|_| BridgeError::StorageUnavailable)?;
+    check_initialization_cancelled(token)?;
+
     let now = WallClock.now_ms().map_err(|_| BridgeError::Internal)?;
     let time = TimestampMs::new(u64::try_from(now.get()).map_err(|_| BridgeError::Internal)?)
         .map_err(|_| BridgeError::Internal)?;
@@ -272,15 +384,46 @@ pub fn initialize(path: String) -> Result<u64, BridgeError> {
         EventBus::new(Ids { time, entropy }),
     )
     .map_err(|_| BridgeError::StorageUnavailable)?;
-    core.recover(now, "android-synthetic")
-        .map_err(|_| BridgeError::RecoveryFailed)?;
-    // Hold the real initialized Core and database lock inside this synchronous FFI call. The
-    // diagnostic test cancels its Kotlin observer here; the operation itself is not interrupted.
+    check_initialization_cancelled(token)?;
+
+    // Diagnostic builds pause at a safe native stage boundary: the Core is open, but recovery has
+    // not started. Cancellation here prevents recovery and handle publication. Once entered,
+    // Core::recover is synchronous and cannot be preempted by this bridge; its result is checked
+    // immediately after it returns.
     #[cfg(feature = "s1b-diagnostic")]
     diagnostic_gate::checkpoint()?;
+    check_initialization_cancelled(token)?;
+    core.recover(now, "android-synthetic")
+        .map_err(|_| BridgeError::RecoveryFailed)?;
+    check_initialization_cancelled(token)?;
+    // Test-only gate after recovery and its final cancellation check, but before the fenced handle
+    // publication. It makes the cancellation/publication race deterministic without interrupting
+    // Core::recover or altering the production path.
+    #[cfg(feature = "s1b-diagnostic")]
+    diagnostic_gate::checkpoint_before_publish()?;
+
     let handle = state.next;
-    state.next = handle.checked_add(1).ok_or(BridgeError::Internal)?;
-    state.current = Some((handle, core, ownership, path));
+    let next_handle = handle.checked_add(1).ok_or(BridgeError::Internal)?;
+    if let Some((operation_id, token)) = operation {
+        let mut operations = initialization_operations()
+            .lock()
+            .map_err(|_| BridgeError::Internal)?;
+        let registered = operations
+            .get(&operation_id)
+            .ok_or(BridgeError::Cancelled)?;
+        if !Arc::ptr_eq(registered, &token) {
+            return Err(BridgeError::InvalidInitializationOperation);
+        }
+        check_initialization_cancelled(Some(token.as_ref()))?;
+        // Keep the cancellation registry lock through publication: cancel either wins before
+        // publication or observes that the operation already completed; no stale publish race.
+        state.next = next_handle;
+        state.current = Some((handle, core, ownership, path));
+        operations.remove(&operation_id);
+    } else {
+        state.next = next_handle;
+        state.current = Some((handle, core, ownership, path));
+    }
     Ok(handle)
 }
 #[uniffi::export]

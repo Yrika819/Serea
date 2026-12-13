@@ -13,8 +13,9 @@ import androidx.lifecycle.Lifecycle
 import app.serea.android.MainActivity
 import java.util.concurrent.ExecutionException
 import uniffi.serea_android_bridge.BridgeException
+import uniffi.serea_android_bridge.beginInitialization as rawBeginInitialization
 import uniffi.serea_android_bridge.getStatus as rawStatus
-import uniffi.serea_android_bridge.initialize as rawInitialize
+import uniffi.serea_android_bridge.initializeCancellable as rawInitializeCancellable
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +25,9 @@ import java.util.concurrent.CompletableFuture
 
 @RunWith(AndroidJUnit4::class)
 class EmbeddedCoreAdapterTest {
+    private fun rawInitialize(path: String): ULong =
+        rawInitializeCancellable(path, rawBeginInitialization())
+
     @Test fun processOwnerSurvivesAdapterReplacement(): Unit = synchronized(EmbeddedCoreTestLock.monitor) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val first = EmbeddedCoreAdapter(context)

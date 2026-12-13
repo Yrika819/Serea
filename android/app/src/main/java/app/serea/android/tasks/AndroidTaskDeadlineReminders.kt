@@ -167,6 +167,8 @@ internal class AndroidTaskDeadlineNotificationSink(private val context: Context)
             .setContentIntent(contentIntent)
             .build()
         return try {
+            // Stable task identity replaces duplicate deliveries in place; ONLY_ALERT_ONCE prevents
+            // a repeated receiver invocation from producing a second alert while that card is active.
             manager.notify(task.id, NOTIFICATION_ID, notification)
             true
         } catch (_: SecurityException) {

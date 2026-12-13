@@ -34,6 +34,18 @@ class AndroidPendingAlarmParserTest(unittest.TestCase):
         )
         self.assertTrue(has_pending_alarm(dump, self.ACTION))
 
+    def test_delivered_alarm_in_later_summary_sections_is_not_pending(self):
+        dump = (
+            "  47 pending alarms:\n"
+            "    Alarm{an unrelated pending alarm}\n"
+            "  Pending user blocked background alarms:\n"
+            f"    Alarm{{{self.ACTION}}}\n"
+            "  Pending alarms per uid: [1000:15]\n"
+            "  Alarm Stats:\n"
+            f"    *walarm*:{self.ACTION}\n"
+        )
+        self.assertFalse(has_pending_alarm(dump, self.ACTION))
+
     def test_counted_pending_alarm_section_is_detected_without_counting_history(self):
         pending = (
             "  51 pending alarms: \n"
@@ -247,6 +259,7 @@ esac
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         method = 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation'
         self.assertIn('case_name: task-reminder-permission-revocation-os-delivery', workflow)
+        self.assertIn('test_android_package_permission_state.py', workflow)
         row = workflow.split('case_name: task-reminder-permission-revocation-os-delivery', 1)[1].split('case_name:', 1)[0]
         self.assertIn(method, row)
         self.assertIn('mode: task-notification-permission-revoke', row)
@@ -267,6 +280,8 @@ esac
         self.assertIn('check_permission before-instrumentation', host)
         self.assertIn('check_permission after-revoke', host)
         self.assertIn('check_permission after-alarm', host)
+        self.assertIn('check_permission after-resume', host)
+        self.assertIn('receiver_count_after > receiver_count_before', host)
         self.assertIn('alarm_is_pending "$current_alarm" "$probe_action"', host)
         self.assertNotIn('grep -Fq "$probe_action" <<< "$current_alarm"', host)
         self.assertNotIn(method, runner)
@@ -343,7 +358,7 @@ esac
             ('core-loopback-16k', loopback_method, 6144),
             ('embedded-core-lifecycle-16k', lifecycle_method, 6144),
             ('core-cancellation-lifecycle-16k', cancellation_method, 6144),
-            ('joined-chat-memory-16k', chat_memory_method, 4096),
+            ('joined-chat-memory-16k', chat_memory_method, 6144),
             ('memory-management-api-16k', management_method, 4096),
             ('formal-memory-runtime-outbox-16k', outbox_method, 4096),
             ('native-memory-process-death-16k', death_method, 6144),

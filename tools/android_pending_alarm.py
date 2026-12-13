@@ -20,6 +20,20 @@ def _is_pending_alarm_heading(line: str) -> bool:
     )
 
 
+def _is_pending_alarm_section_end(line: str) -> bool:
+    normalized = line.strip().lower()
+    return (
+        normalized.startswith(
+            (
+                "pending user blocked background alarms:",
+                "pending alarms per uid:",
+                "alarm stats:",
+            )
+        )
+        or (normalized.startswith("recent ") and ("history" in normalized or "alarms" in normalized))
+    )
+
+
 def has_pending_alarm(dump: str, action: str) -> bool:
     if not action:
         raise ValueError("alarm action must be non-empty")
@@ -39,12 +53,12 @@ def has_pending_alarm(dump: str, action: str) -> bool:
             f"dumpsys alarm output is missing the pending-alarm section{detail}"
         ) from error
 
-    def is_recent_history_heading(line: str) -> bool:
-        normalized = line.strip().lower()
-        return normalized.startswith("recent ") and ("history" in normalized or "alarms" in normalized)
-
     end = next(
-        (index for index in range(start + 1, len(lines)) if is_recent_history_heading(lines[index])),
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if _is_pending_alarm_section_end(lines[index])
+        ),
         len(lines),
     )
     return any(action in line for line in lines[start + 1 : end])

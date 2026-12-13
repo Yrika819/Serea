@@ -5,7 +5,6 @@ import android.app.Instrumentation
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -201,10 +200,21 @@ class TaskDeadlineReminderOsIntegrationTest {
                     "app.serea.android.tasks.ACTION_TASK_DEADLINE",
                 ),
             )
+            assertFalse(
+                "A delivered alarm in later blocked/summary/stat sections must not remain pending.",
+                pendingAlarmSectionContainsAction(
+                    "47 pending alarms:\n    Alarm{unrelated}\n" +
+                        "Pending user blocked background alarms:\n    Alarm{app.serea.android.tasks.ACTION_TASK_DEADLINE}\n" +
+                        "Pending alarms per uid: [1000:15]\n" +
+                        "Alarm Stats:\n    *walarm*:app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                    "app.serea.android.tasks.ACTION_TASK_DEADLINE",
+                ),
+            )
             assertTrue(
                 "The one-shot alarm must be pending before changing the channel settings.",
                 taskDeadlineAlarmPending(instrumentation),
             )
+            val blockedDeliveryCountBefore = taskDeadlinePermissionBlockedDeliveryCount(instrumentation)
 
             // Drive the user-controlled channel state through system Settings. Runtime
             // POST_NOTIFICATIONS revocation kills this instrumentation UID and requires a
@@ -220,8 +230,13 @@ class TaskDeadlineReminderOsIntegrationTest {
                 notificationManager.areNotificationsEnabled(),
             )
 
-            val consumed = waitUntil(180_000L) { !taskDeadlineAlarmPending(instrumentation) }
-            assertTrue("The scheduled one-shot alarm was not dispatched during the CI observation window.", consumed)
+            val dispatched = waitUntil(180_000L) {
+                taskDeadlinePermissionBlockedDeliveryCount(instrumentation) > blockedDeliveryCountBefore
+            }
+            assertTrue(
+                "AlarmManager did not dispatch the inexact alarm to the receiver during the CI observation window.",
+                dispatched,
+            )
             SystemClock.sleep(2_000L)
             assertFalse(
                 "Android must not post a task notification on a disabled channel.",
@@ -297,12 +312,9 @@ class TaskDeadlineReminderOsIntegrationTest {
             .toEpochMilli()
         Log.i(HOST_PERMISSION_REVOKE_LOG_TAG, "TASK_PREPARED_ID=${task.id};DEADLINE_EPOCH_MS=$deadlineEpochMs")
 
-        // Leave the task screen in the background. The host revokes permission only after this
-        // method returns, so Android can kill the real app process without killing the test run.
-        instrumentation.startActivitySync(
-            Intent(context, TasksActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-        assertTrue(UiDevice.getInstance(instrumentation).pressHome())
+        // The host starts the exported launcher after instrumentation exits: Android force-stops
+        // the target package when the instrumentation runner finishes, so an in-test Activity
+        // would not leave a live process for the later permission-revocation assertion.
     }
 
     private fun createTimedTask(
@@ -338,6 +350,12 @@ class TaskDeadlineReminderOsIntegrationTest {
         return pendingAlarmSectionContainsAction(dump, "app.serea.android.tasks.ACTION_TASK_DEADLINE")
     }
 
+    private fun taskDeadlinePermissionBlockedDeliveryCount(instrumentation: Instrumentation): Int {
+        val log = executeShellCommand(instrumentation, "logcat -d -s SereaTaskReminder:I")
+        val marker = "Local task deadline alarm received; notification delivery is currently unavailable."
+        return log.lineSequence().count { marker in it }
+    }
+
     private fun pendingAlarmSectionContainsAction(dump: String, action: String): Boolean {
         val lines = dump.lineSequence().toList()
         val pendingStart = lines.indexOfFirst { line ->
@@ -352,11 +370,14 @@ class TaskDeadlineReminderOsIntegrationTest {
             }.take(10)
             "dumpsys alarm output is missing the pending-alarm section; candidates=$candidates"
         }
-        val recentHistoryStart = (pendingStart + 1 until lines.size).firstOrNull { index ->
+        val pendingSectionEnd = (pendingStart + 1 until lines.size).firstOrNull { index ->
             val heading = lines[index].trim().lowercase(Locale.ROOT)
-            heading.startsWith("recent ") && ("history" in heading || "alarms" in heading)
+            heading.startsWith("pending user blocked background alarms:") ||
+                heading.startsWith("pending alarms per uid:") ||
+                heading.startsWith("alarm stats:") ||
+                (heading.startsWith("recent ") && ("history" in heading || "alarms" in heading))
         } ?: lines.size
-        return lines.subList(pendingStart + 1, recentHistoryStart).any { action in it }
+        return lines.subList(pendingStart + 1, pendingSectionEnd).any { action in it }
     }
 
     private fun disableTaskDeadlineChannel(

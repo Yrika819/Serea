@@ -129,12 +129,14 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
 internal class AndroidTaskDeadlineNotificationSink(
     private val context: Context,
     private val channelId: String = TASK_DEADLINE_NOTIFICATION_CHANNEL,
+    private val notificationPermissionGranted: (Context) -> Boolean = { permissionContext ->
+        ContextCompat.checkSelfPermission(permissionContext, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    },
 ) : TaskDeadlineNotificationSink {
     override fun notify(task: Task): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return false
+        if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionGranted(context)) return false
         if (!manager.areNotificationsEnabled()) return false
 
         if (Build.VERSION.SDK_INT >= 26) {

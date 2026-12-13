@@ -28,6 +28,8 @@ class TaskDeadlineReminderPermissionTest {
         val manager = context.getSystemService(NotificationManager::class.java)
         try {
             if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
+                // Grant in this synthetic package if needed; revoking on teardown kills the
+                // instrumentation process on API 33+.
                 instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
             }
             val task = Task(
@@ -37,8 +39,21 @@ class TaskDeadlineReminderPermissionTest {
             val sink = AndroidTaskDeadlineNotificationSink(context, notificationChannelId)
             assertTrue("synthetic notification permission should permit the post", sink.notify(task))
             assertTrue("second delivery should update the same notification", sink.notify(task))
-            val matching = manager.activeNotifications.filter { it.tag == taskId }
-            assertEquals("duplicate delivery must not create a second active card", 1, matching.size)
+            var active = manager.activeNotifications.toList()
+            var matching = active.filter { it.tag == taskId }
+            val deadline = android.os.SystemClock.uptimeMillis() + 2_000
+            while (matching.isEmpty() && android.os.SystemClock.uptimeMillis() < deadline) {
+                android.os.SystemClock.sleep(50)
+                active = manager.activeNotifications.toList()
+                matching = active.filter { it.tag == taskId }
+            }
+            assertEquals(
+                "duplicate delivery must leave one active card; enabled=${manager.areNotificationsEnabled()}, " +
+                    "channelImportance=${manager.getNotificationChannel(notificationChannelId)?.importance}, " +
+                    "activeTags=${active.map { it.tag }}, activeIds=${active.map { it.id }}",
+                1,
+                matching.size,
+            )
             assertTrue(
                 "replacing the active card must not alert again",
                 matching.single().notification.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0,
@@ -49,36 +64,28 @@ class TaskDeadlineReminderPermissionTest {
                     manager.cancel(active.tag, active.id)
                 }
             } finally {
-                try {
-                    if (Build.VERSION.SDK_INT >= 26) {
-                        manager.deleteNotificationChannel(notificationChannelId)
-                    }
-                } finally {
-                    if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
-                        instrumentation.uiAutomation.revokeRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
-                    }
+                if (Build.VERSION.SDK_INT >= 26) {
+                    manager.deleteNotificationChannel(notificationChannelId)
                 }
             }
         }
     }
 
-    @Test fun revokedNotificationPermissionNeverReportsAnAlertAsDelivered() {
+    @Test fun deniedNotificationPermissionNeverReportsAnAlertAsDelivered() {
         // API levels below 33 have no runtime notification-permission flow; keep the exact
         // instrumentation identity counted without reporting an artificial assumption skip.
         if (Build.VERSION.SDK_INT < 33) return
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val packageName = context.packageName
-        val wasGranted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        if (wasGranted) instrumentation.uiAutomation.revokeRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
-        try {
-            val task = Task(
-                "00000000-0000-0000-0000-000000000099", "Synthetic permission test", "",
-                TaskStatus.TODO, TaskPriority.NORMAL, Instant.EPOCH, Instant.EPOCH,
-            )
-            assertFalse(AndroidTaskDeadlineNotificationSink(context).notify(task))
-        } finally {
-            if (wasGranted) instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
-        }
+        val task = Task(
+            "00000000-0000-0000-0000-000000000099", "Synthetic permission test", "",
+            TaskStatus.TODO, TaskPriority.NORMAL, Instant.EPOCH, Instant.EPOCH,
+        )
+        assertFalse(
+            AndroidTaskDeadlineNotificationSink(
+                context,
+                notificationPermissionGranted = { false },
+            ).notify(task),
+        )
     }
 }

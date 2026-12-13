@@ -24,11 +24,9 @@ class TaskDeadlineReminderPermissionTest {
         val wasGranted = Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val taskId = UUID.randomUUID().toString()
+        val notificationChannelId = "${TASK_DEADLINE_NOTIFICATION_CHANNEL}_repeated_${UUID.randomUUID()}"
         val manager = context.getSystemService(NotificationManager::class.java)
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
-            }
             if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {
                 instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -36,7 +34,7 @@ class TaskDeadlineReminderPermissionTest {
                 taskId, "Synthetic duplicate-delivery test", "", TaskStatus.TODO, TaskPriority.NORMAL,
                 Instant.EPOCH, Instant.EPOCH,
             )
-            val sink = AndroidTaskDeadlineNotificationSink(context)
+            val sink = AndroidTaskDeadlineNotificationSink(context, notificationChannelId)
             assertTrue("synthetic notification permission should permit the post", sink.notify(task))
             assertTrue("second delivery should update the same notification", sink.notify(task))
             val matching = manager.activeNotifications.filter { it.tag == taskId }
@@ -53,7 +51,7 @@ class TaskDeadlineReminderPermissionTest {
             } finally {
                 try {
                     if (Build.VERSION.SDK_INT >= 26) {
-                        manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                        manager.deleteNotificationChannel(notificationChannelId)
                     }
                 } finally {
                     if (Build.VERSION.SDK_INT >= 33 && !wasGranted) {

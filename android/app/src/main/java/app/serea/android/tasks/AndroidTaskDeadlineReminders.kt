@@ -126,7 +126,10 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
     }
 }
 
-internal class AndroidTaskDeadlineNotificationSink(private val context: Context) : TaskDeadlineNotificationSink {
+internal class AndroidTaskDeadlineNotificationSink(
+    private val context: Context,
+    private val channelId: String = TASK_DEADLINE_NOTIFICATION_CHANNEL,
+) : TaskDeadlineNotificationSink {
     override fun notify(task: Task): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -135,12 +138,12 @@ internal class AndroidTaskDeadlineNotificationSink(private val context: Context)
         if (!manager.areNotificationsEnabled()) return false
 
         if (Build.VERSION.SDK_INT >= 26) {
-            if (manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL) == null) {
+            if (manager.getNotificationChannel(channelId) == null) {
                 manager.createNotificationChannel(NotificationChannel(
-                    TASK_DEADLINE_NOTIFICATION_CHANNEL, "タスクの期限通知", NotificationManager.IMPORTANCE_DEFAULT,
+                    channelId, "タスクの期限通知", NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply { lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
             }
-            if (manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+            if (manager.getNotificationChannel(channelId)?.importance == NotificationManager.IMPORTANCE_NONE) {
                 return false
             }
         }
@@ -150,12 +153,12 @@ internal class AndroidTaskDeadlineNotificationSink(private val context: Context)
         val contentIntent = PendingIntent.getActivity(
             context, 0, openTasks, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val publicVersion = Notification.Builder(context, TASK_DEADLINE_NOTIFICATION_CHANNEL)
+        val publicVersion = Notification.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle("タスクの期限です")
             .setContentText("期限の時刻になりました。")
             .build()
-        val notification = Notification.Builder(context, TASK_DEADLINE_NOTIFICATION_CHANNEL)
+        val notification = Notification.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle("タスクの期限です")
             .setContentText(task.title)

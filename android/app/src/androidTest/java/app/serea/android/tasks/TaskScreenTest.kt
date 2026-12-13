@@ -108,15 +108,15 @@ class TaskScreenTest {
     @Test fun taskSearchFiltersAndOverdueReminderDenialRemainVisible() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val notificationManager = context.getSystemService(NotificationManager::class.java)
-        notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+        val notificationChannelId = "${TASK_DEADLINE_NOTIFICATION_CHANNEL}_disabled_${UUID.randomUUID()}"
         notificationManager.createNotificationChannel(
-            NotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL, "Synthetic reminders", NotificationManager.IMPORTANCE_NONE),
+            NotificationChannel(notificationChannelId, "Synthetic reminders", NotificationManager.IMPORTANCE_NONE),
         )
         try {
             assertEquals(
                 "disabled notification-channel fixture must be applied before delivery",
                 NotificationManager.IMPORTANCE_NONE,
-                notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+                notificationManager.getNotificationChannel(notificationChannelId)?.importance,
             )
             val now = Instant.parse("2026-10-20T00:00:00Z")
             val dueAt = Instant.parse("2026-10-19T09:00:00Z")
@@ -134,7 +134,7 @@ class TaskScreenTest {
             }
             val plan = TaskDeadlineReminderPlan(overdueTask.id, overdueTask.revision, dueAt.toEpochMilli())
             val delivery = runBlocking {
-                TaskDeadlineReminderDelivery(repository, AndroidTaskDeadlineNotificationSink(context)).deliver(plan, now)
+                TaskDeadlineReminderDelivery(repository, AndroidTaskDeadlineNotificationSink(context, notificationChannelId)).deliver(plan, now)
             }
             assertEquals(TaskDeadlineDeliveryResult.PERMISSION_BLOCKED, delivery)
 
@@ -157,7 +157,7 @@ class TaskScreenTest {
             compose.onNodeWithTag("task_search").performTextInput("missing")
             compose.onNodeWithTag("task_search_empty").assertIsDisplayed()
         } finally {
-            notificationManager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+            notificationManager.deleteNotificationChannel(notificationChannelId)
         }
     }
 

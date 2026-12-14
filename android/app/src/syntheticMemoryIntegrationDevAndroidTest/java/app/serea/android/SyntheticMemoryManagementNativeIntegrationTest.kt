@@ -1,11 +1,12 @@
 package app.serea.android
 
 import android.content.Context
-import androidx.compose.runtime.mutableStateOf
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -27,7 +28,7 @@ import uniffi.serea_android_bridge.initializeCancellable as initializeCoreCancel
 
 @RunWith(AndroidJUnit4::class)
 class SyntheticMemoryManagementNativeIntegrationTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     private fun initializeCore(databasePath: String): ULong =
         initializeCoreCancellable(databasePath, beginCoreInitialization())
@@ -42,12 +43,9 @@ class SyntheticMemoryManagementNativeIntegrationTest {
         val coreHandle = initializeCore(databasePath)
         val repository = SyntheticMemoryManagementRepository(coreHandle)
         val controller = MemoryManagementController(repository)
-        val panelVisible = mutableStateOf(true)
         try {
             seedSyntheticMemoryManagementFixture(coreHandle)
-            compose.setContent {
-                if (panelVisible.value) MemoryManagementPanel(controller)
-            }
+            compose.setContent { MemoryManagementPanel(controller) }
 
             compose.waitUntil(10_000) {
                 val ready = controller.state.value as? MemoryManagementUiState.Ready
@@ -128,7 +126,7 @@ class SyntheticMemoryManagementNativeIntegrationTest {
         } finally {
             try {
                 // Unmount the panel (disposing its effects and state collectors) before closing Core.
-                compose.runOnIdle { panelVisible.value = false }
+                compose.activity.setContent { }
                 compose.waitForIdle()
                 compose.onAllNodesWithTag("memory-management-status").assertCountEquals(0)
                 compose.runOnIdle { controller.clearSensitiveState() }

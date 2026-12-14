@@ -18,6 +18,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
+import java.io.File
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
@@ -393,9 +394,24 @@ class TaskDeadlineReminderOsIntegrationTest {
                 .putExtra(Settings.EXTRA_CHANNEL_ID, TASK_DEADLINE_NOTIFICATION_CHANNEL)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+        val channelNameVisible = device.wait(Until.hasObject(By.text(channelName)), 10_000L)
+        if (!channelNameVisible) {
+            val hierarchyFile = File(context.cacheDir, "synthetic-channel-settings.xml")
+            val hierarchy = try {
+                device.dumpWindowHierarchy(hierarchyFile)
+                hierarchyFile.readText()
+            } catch (failure: Exception) {
+                "<dump failed: ${failure::class.java.simpleName}: ${failure.message}>"
+            } finally {
+                hierarchyFile.delete()
+            }
+            hierarchy.chunked(3_000).forEachIndexed { index, chunk ->
+                Log.e("SereaTaskReminder", "Synthetic channel settings hierarchy[$index]: $chunk")
+            }
+        }
         assertTrue(
             "The system channel settings page must identify the synthetic channel.",
-            device.wait(Until.hasObject(By.text(channelName)), 10_000L),
+            channelNameVisible,
         )
         val toggle = device.findObject(By.res("com.android.settings:id/switch_widget"))
             ?: device.findObject(By.res("android:id/switch_widget"))

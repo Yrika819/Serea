@@ -2,10 +2,11 @@ package app.serea.android
 
 import android.content.Context
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.test.assertDoesNotExist
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextClearance
@@ -129,7 +130,7 @@ class SyntheticMemoryManagementNativeIntegrationTest {
                 // Unmount the panel (disposing its effects and state collectors) before closing Core.
                 compose.runOnIdle { panelVisible.value = false }
                 compose.waitForIdle()
-                compose.onNodeWithTag("memory-management-status").assertDoesNotExist()
+                compose.onAllNodesWithTag("memory-management-status").assertCountEquals(0)
                 compose.runOnIdle { controller.clearSensitiveState() }
             } finally {
                 closeCore(coreHandle)

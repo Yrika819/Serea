@@ -1,6 +1,7 @@
 package app.serea.android
 
 import android.content.Context
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -121,6 +122,8 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             }
         } finally {
             try {
+                // Dispose the UI (and cancel LaunchedEffect/collectAsState) before closing its Core handle.
+                compose.activity.setContent { }
                 compose.runOnIdle { controller.clearSensitiveState() }
             } finally {
                 closeCore(coreHandle)

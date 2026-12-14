@@ -90,7 +90,6 @@ class NativeGgufLifecycleTest {
 
         val oldGenerationSequence = seam.generationSequence()
         val oldCancelCount = seam.nativeCancelCount()
-        val cancellationStarted = SystemClock.elapsedRealtimeNanos()
         val inFlight = async(Dispatchers.IO) {
             runCatching {
                 first.generate(
@@ -103,6 +102,7 @@ class NativeGgufLifecycleTest {
         assertTrue("native generation ID must be positive", generationId > 0L)
         val cancelledGenerationEngineId = seam.generationEngineId()
         assertTrue("native generation engine ID must be positive", cancelledGenerationEngineId > 0L)
+        val cancellationStarted = SystemClock.elapsedRealtimeNanos()
         first.cancelActive()
         val cancelledResult = withTimeout(30_000) { inFlight.await() }
         assertTrue("JNI generation must end through cancellation", cancelledResult.isFailure)

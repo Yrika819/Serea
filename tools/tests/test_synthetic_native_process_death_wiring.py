@@ -464,7 +464,9 @@ case "$*" in
   'shell getprop ro.build.version.sdk') echo 35 ;;
   'shell getprop ro.kernel.qemu') echo 1 ;;
   'shell getconf PAGE_SIZE') echo "$MOCK_PAGE_SIZE" ;;
-  'shell pidof app.serea.android.isolated') cat "$MOCK_PID_FILE" ;;
+  'shell pidof app.serea.android.isolated')
+    if [[ "${MOCK_EMPTY_FINAL_PID:-0}" == 1 && "$(sed -n '1p' "$MOCK_LAST_EVENT")" == formal-rust-delete-verify ]]; then exit 0; fi
+    cat "$MOCK_PID_FILE" ;;
   'shell am broadcast'*)
     shift 2
     phase=''; token=''; request_id=''
@@ -479,6 +481,12 @@ case "$*" in
       esac
     done
     printf '%s\\n%s\\n%s\\n' "$phase" "$token" "$request_id" > "$MOCK_LAST_EVENT"
+    if [[ "$phase" == formal-room-delete-seed ]]; then
+      cat "$MOCK_PID_FILE" > "$MOCK_ROOM_SEED_PID_FILE"
+    fi
+    if [[ "$phase" == formal-room-delete-verify && "${MOCK_REUSE_ROOM_SEED_PID:-0}" == 1 ]]; then
+      cat "$MOCK_ROOM_SEED_PID_FILE" > "$MOCK_PID_FILE"
+    fi
     case "$phase" in
       formal-outbox-seed|formal-outbox-claim-seed|formal-outbox-auth-seed|formal-room-delete-seed|formal-rust-delete-seed)
         echo "$(( $(cat "$MOCK_PID_FILE") + 1 ))" > "$MOCK_PID_FILE" ;;
@@ -509,7 +517,7 @@ esac
             fake_adb.chmod(0o755)
             (fake_bin / 'sleep').write_text('#!/bin/sh\nexit 0\n')
             (fake_bin / 'sleep').chmod(0o755)
-            def run(page_size: int, label: str) -> subprocess.CompletedProcess[str]:
+            def run(page_size: int, label: str, reuse_room_seed_pid: bool = False, empty_final_pid: bool = False) -> subprocess.CompletedProcess[str]:
                 evidence = root / label
                 evidence.mkdir()
                 environment = dict(
@@ -528,6 +536,9 @@ esac
                     MOCK_PID_FILE=str(pid_file),
                     MOCK_ADB_LOG=str(adb_log),
                     MOCK_LAST_EVENT=str(root / f'{label}.event'),
+                    MOCK_ROOM_SEED_PID_FILE=str(root / f'{label}.room-seed-pid'),
+                    MOCK_REUSE_ROOM_SEED_PID='1' if reuse_room_seed_pid else '0',
+                    MOCK_EMPTY_FINAL_PID='1' if empty_final_pid else '0',
                 )
                 (root / f'{label}.event').write_text('campaign-consume\\ntoken\\nrequest\\n')
                 return subprocess.run(
@@ -548,6 +559,10 @@ esac
             self.assertEqual(result.returncode, 0, f'{result.stdout}\n{result.stderr}\n{adb_log.read_text()}')
             status = (root / '16kb-success' / 'formal-memory-process-death-status.txt').read_text()
             self.assertIn('page_size_bytes=16384', status)
+            for seed_phase in ('formal-room-delete-seed', 'formal-rust-delete-seed'):
+                seed_status = root / '16kb-success' / f'{seed_phase}-process-status.txt'
+                self.assertTrue(seed_status.is_file(), f'{seed_phase} must retain the PID that recovery must reject')
+                self.assertRegex(seed_status.read_text(), r'^boundary=.*\nrequest_id=.*\noriginal_pid=[0-9]+\n')
             for boundary in (
                 'OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK',
                 'OUTBOX_CLAIMED_BEFORE_OWNER_AUTH',
@@ -559,6 +574,14 @@ esac
             broadcasts = adb_log.read_text().splitlines()
             self.assertEqual(sum('shell am broadcast' in line for line in broadcasts), 11)
             self.assertTrue(all('--ei expectedPageSize 16384' in line for line in broadcasts if 'shell am broadcast' in line))
+
+            reused_pid = run(16384, 'reused-room-delete-pid', reuse_room_seed_pid=True)
+            self.assertNotEqual(reused_pid.returncode, 0, 'recovery must reject reuse of the original room-delete PID')
+            self.assertIn('room-delete recovery did not produce a new process', reused_pid.stderr)
+
+            missing_final_pid = run(16384, 'missing-final-pid', empty_final_pid=True)
+            self.assertNotEqual(missing_final_pid.returncode, 0, 'a missing Rust-delete verify PID must not be accepted as recovery')
+            self.assertIn('Rust-delete recovery did not produce a new process', missing_final_pid.stderr)
 
     def test_formal_process_death_16kb_matrix_uses_exact_runtime_contract(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()

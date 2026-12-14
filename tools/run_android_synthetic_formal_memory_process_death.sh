@@ -72,7 +72,7 @@ kill_phase() {
   done
   [[ "$after" != "$before" ]] || { echo "Original target PID survived $phase" >&2; return 1; }
   printf 'boundary=%s\nrequest_id=%s\noriginal_pid=%s\nafter_kill_pid=%s\n' \
-    "$boundary" "$request_id" "$before" "$after" > "$evidence/formal-${phase}-process-status.txt"
+    "$boundary" "$request_id" "$before" "$after" > "$evidence/${phase}-process-status.txt"
 }
 
 phase campaign-consume
@@ -102,12 +102,20 @@ printf 'original_pid=%s\nrecovery_pid=%s\n' "$auth_seed_pid" "$recovered_pid" > 
 kill_phase formal-room-delete-seed ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST "$recovered_pid"
 phase formal-room-delete-verify
 recovered_pid="$(pid)"
-[[ "$recovered_pid" =~ ^[0-9]+$ && "$recovered_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-room-delete-seed-process-status.txt")" ]]
+room_delete_seed_pid="$(awk -F= '/^original_pid=/{print $2; exit}' "$evidence/formal-room-delete-seed-process-status.txt")"
+if [[ ! "$recovered_pid" =~ ^[0-9]+$ || ! "$room_delete_seed_pid" =~ ^[0-9]+$ || "$recovered_pid" == "$room_delete_seed_pid" ]]; then
+  echo "Formal room-delete recovery did not produce a new process after the seed PID." >&2
+  exit 1
+fi
 printf 'recovery_pid=%s\n' "$recovered_pid" > "$evidence/formal-room-delete-recovery-status.txt"
 
 kill_phase formal-rust-delete-seed RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK "$recovered_pid"
 phase formal-rust-delete-verify
 final_pid="$(pid)"
-[[ "$final_pid" =~ ^[0-9]+$ && "$final_pid" != "$(awk -F= '/^original_pid=/{print $2}' "$evidence/formal-rust-delete-seed-process-status.txt")" ]]
+rust_delete_seed_pid="$(awk -F= '/^original_pid=/{print $2; exit}' "$evidence/formal-rust-delete-seed-process-status.txt")"
+if [[ ! "$final_pid" =~ ^[0-9]+$ || ! "$rust_delete_seed_pid" =~ ^[0-9]+$ || "$final_pid" == "$rust_delete_seed_pid" ]]; then
+  echo "Formal Rust-delete recovery did not produce a new process after the seed PID." >&2
+  exit 1
+fi
 printf 'PASS formal Room/Rust outbox and deletion process-death recovery\nfinal_pid=%s\npage_size_bytes=%s\nboundaries=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK,OUTBOX_CLAIMED_BEFORE_OWNER_AUTH,OUTBOX_OWNER_AUTHORIZED_BEFORE_NATIVE,ROOM_DELETE_INTENT_COMMITTED_BEFORE_RUST,RUST_TOMBSTONE_COMMITTED_BEFORE_ROOM_ACK\n' \
   "$final_pid" "$expected_page_size" > "$evidence/formal-memory-process-death-status.txt"

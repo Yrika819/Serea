@@ -1,7 +1,8 @@
 package app.serea.android
 
 import android.content.Context
-import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -40,9 +41,12 @@ class SyntheticMemoryManagementNativeIntegrationTest {
         val coreHandle = initializeCore(databasePath)
         val repository = SyntheticMemoryManagementRepository(coreHandle)
         val controller = MemoryManagementController(repository)
+        val panelVisible = mutableStateOf(true)
         try {
             seedSyntheticMemoryManagementFixture(coreHandle)
-            compose.setContent { MemoryManagementPanel(controller) }
+            compose.setContent {
+                if (panelVisible.value) MemoryManagementPanel(controller)
+            }
 
             compose.waitUntil(10_000) {
                 val ready = controller.state.value as? MemoryManagementUiState.Ready
@@ -122,8 +126,10 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             }
         } finally {
             try {
-                // Dispose the UI (and cancel LaunchedEffect/collectAsState) before closing its Core handle.
-                compose.activity.setContent { }
+                // Unmount the panel (disposing its effects and state collectors) before closing Core.
+                compose.runOnIdle { panelVisible.value = false }
+                compose.waitForIdle()
+                compose.onNodeWithTag("memory-management-status").assertDoesNotExist()
                 compose.runOnIdle { controller.clearSensitiveState() }
             } finally {
                 closeCore(coreHandle)

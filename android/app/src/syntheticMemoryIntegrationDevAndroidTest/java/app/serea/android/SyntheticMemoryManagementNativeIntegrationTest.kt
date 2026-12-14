@@ -126,7 +126,7 @@ class SyntheticMemoryManagementNativeIntegrationTest {
         } finally {
             try {
                 // Unmount the panel (disposing its effects and state collectors) before closing Core.
-                compose.activity.setContent { }
+                compose.runOnIdle { compose.activity.setContent { } }
                 compose.waitForIdle()
                 compose.onAllNodesWithTag("memory-management-status").assertCountEquals(0)
                 compose.runOnIdle { controller.clearSensitiveState() }

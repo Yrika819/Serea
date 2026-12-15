@@ -116,6 +116,33 @@ class TaskDeadlineReminderCoordinatorTest {
         assertTrue("A successful replacement must make the new index readable.", index.readFailure == null)
     }
 
+    @Test fun corruptIndexRetainsNotificationsOnlyForOpenTimedTasks() {
+        val index = FakeIndex(readFailure = TaskStorageUnavailableException("Synthetic corrupt index."))
+        val backend = FakeBackend()
+        val completedTask = task.copy(
+            id = "00000000-0000-0000-0000-000000000015",
+            status = TaskStatus.COMPLETED,
+            completedAt = now,
+            revision = task.revision + 1,
+        )
+        val noDeadlineTask = task.copy(
+            id = "00000000-0000-0000-0000-000000000016",
+            dueDate = null,
+            dueTime = null,
+            timeZoneId = null,
+        )
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(
+            listOf(task, completedTask, noDeadlineTask), now,
+        )
+
+        assertEquals(
+            "Recovery must retain active reminders only for currently open timed tasks.",
+            listOf(setOf(task.id)),
+            backend.orphanedNotificationRetainedIds,
+        )
+    }
+
     @Test fun duplicateTaskEntriesInIndexAreDiscardedAndRebuilt() {
         val oldPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
         val duplicateIdPlan = oldPlan.copy(taskRevision = oldPlan.taskRevision + 1)

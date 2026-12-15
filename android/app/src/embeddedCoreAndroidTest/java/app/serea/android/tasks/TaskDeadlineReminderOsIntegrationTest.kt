@@ -6,8 +6,10 @@ import android.app.Instrumentation
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -27,6 +29,7 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -306,6 +309,17 @@ class TaskDeadlineReminderOsIntegrationTest {
         var timeZoneChangeAttempted = false
         var autoTimeChangeAttempted = false
         var autoTimeZoneChangeAttempted = false
+        var systemChangeReceiverRegistered = false
+        val timeChangeBroadcastCount = AtomicInteger()
+        val timeZoneChangeBroadcastCount = AtomicInteger()
+        val systemChangeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_TIME_CHANGED -> timeChangeBroadcastCount.incrementAndGet()
+                    Intent.ACTION_TIMEZONE_CHANGED -> timeZoneChangeBroadcastCount.incrementAndGet()
+                }
+            }
+        }
         try {
             if (originalAutoTime != "0") {
                 autoTimeChangeAttempted = true
@@ -326,6 +340,15 @@ class TaskDeadlineReminderOsIntegrationTest {
                 "The synthetic inexact alarm must be pending before system changes.",
                 taskDeadlineAlarmPending(instrumentation),
             )
+            context.registerReceiver(
+                systemChangeReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_TIME_CHANGED)
+                    addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                },
+                Context.RECEIVER_EXPORTED,
+            )
+            systemChangeReceiverRegistered = true
 
             // Cancel only the system alarm while retaining the encrypted task and reminder index.
             // This models loss of AlarmManager's one-shot state; the following changes are real
@@ -335,75 +358,78 @@ class TaskDeadlineReminderOsIntegrationTest {
                 "The synthetic pending alarm must be absent before the time-change broadcast.",
                 waitUntil(10_000L) { !taskDeadlineAlarmPending(instrumentation) },
             )
-            wallClockChangeAttempted = true
-            val shiftedWallClockMs = requireNotNull(originalWallClockMs) +
-                (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs)) - 30_000L
-            setSystemWallClock(instrumentation, shiftedWallClockMs)
-            assertTrue(
-                "The actual ACTION_TIME_CHANGED delivery must restore the pending alarm from encrypted state.",
-                waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
-            )
-
-            cancelTaskDeadlineAlarm(context, task.id)
-            assertTrue("The synthetic pending alarm must be absent before the timezone broadcast.", waitUntil(10_000L) {
-                !taskDeadlineAlarmPending(instrumentation)
-            })
+            val timezoneEventsBeforeChange = timeZoneChangeBroadcastCount.get()
             timeZoneChangeAttempted = true
             setSystemTimeZone(instrumentation, replacementTimeZone)
             assertTrue(
-                "The actual ACTION_TIMEZONE_CHANGED delivery must restore the pending alarm from encrypted state.",
+                "The OS must deliver ACTION_TIMEZONE_CHANGED for the requested timezone update.",
+                waitUntil(10_000L) { timeZoneChangeBroadcastCount.get() > timezoneEventsBeforeChange },
+            )
+            assertTrue(
+                "The timezone-change receiver must restore the pending alarm from encrypted state.",
                 waitUntil(20_000L) {
                     val actualTimeZone = executeShellCommand(instrumentation, "getprop persist.sys.timezone").trim()
                     actualTimeZone == replacementTimeZone && taskDeadlineAlarmPending(instrumentation)
                 },
             )
+
+            cancelTaskDeadlineAlarm(context, task.id)
+            assertTrue(
+                "The synthetic pending alarm must be absent before the clock-change broadcast.",
+                waitUntil(10_000L) { !taskDeadlineAlarmPending(instrumentation) },
+            )
+            val timeEventsBeforeChange = timeChangeBroadcastCount.get()
+            wallClockChangeAttempted = true
+            val shiftedWallClockMs = requireNotNull(originalWallClockMs) +
+                (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs)) - 30_000L
+            setSystemWallClock(instrumentation, shiftedWallClockMs)
+            assertTrue(
+                "The OS must deliver ACTION_TIME_CHANGED for the requested wall-clock update.",
+                waitUntil(10_000L) { timeChangeBroadcastCount.get() > timeEventsBeforeChange },
+            )
+            assertTrue(
+                "The clock-change receiver must restore the pending alarm from encrypted state.",
+                waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
+            )
         } finally {
             try {
-                if (timeZoneChangeAttempted) {
-                    cancelTaskDeadlineAlarm(context, tasks.single().id)
-                    assertTrue("The alarm must be absent before restoring the original timezone.", waitUntil(10_000L) {
-                        !taskDeadlineAlarmPending(instrumentation)
-                    })
-                    setSystemTimeZone(instrumentation, originalTimeZone)
-                    assertTrue(
-                        "The original timezone broadcast must restore the alarm before cleanup.",
-                        waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
-                    )
-                }
+                tasks.forEach { task -> runBlocking { repository.delete(task.id, task.revision) } }
             } finally {
                 try {
-                    if (wallClockChangeAttempted) {
-                        cancelTaskDeadlineAlarm(context, tasks.single().id)
-                        assertTrue("The alarm must be absent before restoring the original clock.", waitUntil(10_000L) {
-                            !taskDeadlineAlarmPending(instrumentation)
-                        })
-                        val restoredWallClockMs = requireNotNull(originalWallClockMs) +
-                            (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs))
-                        setSystemWallClock(instrumentation, restoredWallClockMs)
-                        assertTrue(
-                            "The original clock broadcast must restore the alarm before cleanup.",
-                            waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
-                        )
-                    }
+                    reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
                 } finally {
                     try {
-                        tasks.forEach { task -> runBlocking { repository.delete(task.id, task.revision) } }
+                        if (timeZoneChangeAttempted) setSystemTimeZone(instrumentation, originalTimeZone)
                     } finally {
                         try {
-                            reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
+                            if (wallClockChangeAttempted) {
+                                val restoredWallClockMs = requireNotNull(originalWallClockMs) +
+                                    (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs))
+                                setSystemWallClock(instrumentation, restoredWallClockMs)
+                            }
                         } finally {
                             try {
                                 if (autoTimeZoneChangeAttempted) {
                                     restoreGlobalSetting(instrumentation, "auto_time_zone", originalAutoTimeZone)
                                 }
                             } finally {
-                                if (autoTimeChangeAttempted) {
-                                    restoreGlobalSetting(instrumentation, "auto_time", originalAutoTime)
+                                try {
+                                    if (autoTimeChangeAttempted) {
+                                        restoreGlobalSetting(instrumentation, "auto_time", originalAutoTime)
+                                    }
+                                } finally {
+                                    try {
+                                        reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
+                                        assertFalse(
+                                            "Cleanup must remove the synthetic pending deadline alarm.",
+                                            taskDeadlineAlarmPending(instrumentation),
+                                        )
+                                    } finally {
+                                        if (systemChangeReceiverRegistered) {
+                                            context.unregisterReceiver(systemChangeReceiver)
+                                        }
+                                    }
                                 }
-                                assertFalse(
-                                    "Cleanup must remove the synthetic pending deadline alarm.",
-                                    taskDeadlineAlarmPending(instrumentation),
-                                )
                             }
                         }
                     }

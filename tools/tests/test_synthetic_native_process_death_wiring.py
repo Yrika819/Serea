@@ -264,6 +264,12 @@ esac
         self.assertIn(method, probe)
         apk_verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
         self.assertIn('systemTimeAndTimezoneChangesRestorePendingAlarm', apk_verifier)
+        test_source = (
+            ROOT / 'android/app/src/embeddedCoreAndroidTest/java/app/serea/android/tasks/'
+            'TaskDeadlineReminderOsIntegrationTest.kt'
+        ).read_text()
+        self.assertIn('timeZoneChangeBroadcastCount.get() > timezoneEventsBeforeChange', test_source)
+        self.assertIn('timeChangeBroadcastCount.get() > timeEventsBeforeChange', test_source)
         runner = (ROOT / 'android/app/src/androidTest/java/app/serea/android/SereaIsolatedAndroidJUnitRunner.kt').read_text()
         self.assertNotIn(method, runner)
 

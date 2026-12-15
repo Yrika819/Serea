@@ -54,9 +54,9 @@ class TaskDeadlineReminderPersistenceTest {
         ) {
             instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
         }
-        val taskChannelBefore = manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
-        val createdTaskChannel = taskChannelBefore == null
-        val controlChannelId = "task_cleanup_${UUID.randomUUID()}"
+        // Notification-channel importance is persisted by Android; isolate this test from the product channel.
+        val taskChannelId = "task_cleanup_${UUID.randomUUID()}"
+        val controlChannelId = "task_cleanup_control_${UUID.randomUUID()}"
         val taskIds = List(3) { UUID.randomUUID().toString() }
         val openTaskId = taskIds[0]
         val completedTaskId = taskIds[1]
@@ -66,21 +66,16 @@ class TaskDeadlineReminderPersistenceTest {
         val baselineEligibleTaskIds = manager.activeNotifications.asSequence()
             .filter {
                 it.packageName == context.packageName &&
-                    it.notification.channelId == TASK_DEADLINE_NOTIFICATION_CHANNEL && it.id == 0
+                    it.notification.channelId == taskChannelId && it.id == 0
             }
             .mapNotNull { it.tag }
             .toSet()
 
         try {
-            if (createdTaskChannel) {
-                manager.createNotificationChannel(
-                    NotificationChannel(
-                        TASK_DEADLINE_NOTIFICATION_CHANNEL,
-                        "Synthetic task cleanup reminders",
-                        NotificationManager.IMPORTANCE_DEFAULT,
-                    ),
-                )
-            }
+            assertTrue(manager.getNotificationChannel(taskChannelId) == null)
+            manager.createNotificationChannel(
+                NotificationChannel(taskChannelId, "Synthetic task cleanup reminders", NotificationManager.IMPORTANCE_DEFAULT),
+            )
             manager.createNotificationChannel(
                 NotificationChannel(controlChannelId, "Synthetic non-task control", NotificationManager.IMPORTANCE_DEFAULT),
             )
@@ -88,9 +83,9 @@ class TaskDeadlineReminderPersistenceTest {
             assertNotEquals(
                 "task reminder channel must be deliverable",
                 NotificationManager.IMPORTANCE_NONE,
-                manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+                manager.getNotificationChannel(taskChannelId)?.importance,
             )
-            val taskNotification = Notification.Builder(context, TASK_DEADLINE_NOTIFICATION_CHANNEL)
+            val taskNotification = Notification.Builder(context, taskChannelId)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                 .setContentTitle("Synthetic task reminder")
                 .setContentText("Synthetic reminder cleanup fixture")
@@ -116,7 +111,7 @@ class TaskDeadlineReminderPersistenceTest {
             }
             assertEquals("all synthetic notifications must be visible before cleanup", allFixtureIds, activeFixtureIds())
 
-            AndroidTaskDeadlineReminderBackend(context).dismissOrphanedNotifications(
+            AndroidTaskDeadlineReminderBackend(context, taskChannelId).dismissOrphanedNotifications(
                 baselineEligibleTaskIds + openTaskId,
             )
 
@@ -136,7 +131,7 @@ class TaskDeadlineReminderPersistenceTest {
             manager.cancel(wrongChannelId, 0)
             manager.cancel(wrongNotificationId, 1)
             manager.deleteNotificationChannel(controlChannelId)
-            if (createdTaskChannel) manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+            manager.deleteNotificationChannel(taskChannelId)
         }
     }
 

@@ -130,7 +130,10 @@ internal fun orphanedTaskReminderNotificationTag(
     }
 }
 
-internal class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlineReminderBackend {
+internal class AndroidTaskDeadlineReminderBackend(
+    context: Context,
+    private val taskReminderChannelId: String = TASK_DEADLINE_NOTIFICATION_CHANNEL,
+) : TaskDeadlineReminderBackend {
     private val appContext = context.applicationContext
     private val alarmManager = appContext.getSystemService(AlarmManager::class.java)
     private val notifications = appContext.getSystemService(NotificationManager::class.java)
@@ -160,7 +163,7 @@ internal class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadli
                     notification.packageName,
                     appContext.packageName,
                     notification.notification.channelId,
-                    TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                    taskReminderChannelId,
                     notification.id,
                     NOTIFICATION_ID,
                     notification.tag,

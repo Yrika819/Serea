@@ -59,6 +59,8 @@ if [[ -s "$metrics_file" ]]; then
     api_level abi runtime_page_size runner_profile model_sha256 model_size_bytes llama_cpp_revision
     pss_before_load_kb load_ms first_generation_ms first_input_tokens first_output_tokens
     second_generation_ms second_input_tokens second_output_tokens cancel_completion_ms
+    cancel_completion_sample_count cancel_completion_1_ms cancel_completion_2_ms
+    cancel_completion_3_ms cancel_completion_min_ms cancel_completion_p50_ms cancel_completion_max_ms
     cancelled_generation_engine_id cancelled_generation_id
     first_free_ms reload_ms reloaded_generation_ms reloaded_generation_engine_id
     reloaded_generation_id reloaded_input_tokens reloaded_output_tokens final_free_ms
@@ -75,6 +77,26 @@ if [[ -s "$metrics_file" ]]; then
       gradle_status=1
     fi
   done
+  if ! python3 - "$metrics_file" <<'PY'
+import sys
+from pathlib import Path
+values = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines() if "=" in line)
+samples = [int(values[f"cancel_completion_{i}_ms"]) for i in range(1, 4)]
+ordered = sorted(samples)
+expected = {
+    "cancel_completion_ms": str(samples[0]),
+    "cancel_completion_sample_count": "3",
+    "cancel_completion_min_ms": str(ordered[0]),
+    "cancel_completion_p50_ms": str(ordered[1]),
+    "cancel_completion_max_ms": str(ordered[2]),
+}
+if any(value < 0 for value in samples) or any(values.get(key) != value for key, value in expected.items()):
+    raise SystemExit("Native cancellation sample count or median/range did not match its three samples")
+print(f"cancel_completion_samples=3 p50_ms={ordered[1]} range_ms={ordered[0]}..{ordered[2]}")
+PY
+  then
+    gradle_status=1
+  fi
 elif [[ "$gradle_status" -eq 0 ]]; then
   echo 'Native GGUF test passed without writing its required measurement record.' >&2
   gradle_status=1

@@ -235,6 +235,96 @@ fn file_connection_policy_is_explicit_wal_fk_full_and_five_second_timeout() {
 }
 
 #[test]
+fn sqlite_full_rolls_back_write_and_recovers_after_synthetic_quota_restore() {
+    use rusqlite::ErrorCode;
+
+    let temp = TempStore::new();
+    let store = temp.open();
+    let page_count = {
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("CREATE TABLE synthetic_sqlite_full (payload BLOB NOT NULL);")
+            .unwrap();
+        let page_count = scalar(&conn, "PRAGMA page_count");
+        conn.pragma_update(None, "max_page_count", page_count)
+            .unwrap();
+        assert_eq!(scalar(&conn, "PRAGMA max_page_count"), page_count);
+        page_count
+    };
+
+    // A page quota simulates capacity exhaustion without filling the host volume.
+    let payload = vec![0x5a; 2 * 1024 * 1024];
+    let mut observed_sqlite_code = None;
+    assert_error(
+        store.transact::<()>(|tx| {
+            let failure = tx
+                .inner
+                .execute(
+                    "INSERT INTO synthetic_sqlite_full(payload) VALUES (?1)",
+                    params![payload.as_slice()],
+                )
+                .expect_err("bounded page quota must reject the synthetic write");
+            observed_sqlite_code = match &failure {
+                rusqlite::Error::SqliteFailure(error, _) => Some(error.code),
+                _ => None,
+            };
+            Err(StoreError::from(failure))
+        }),
+        StoreError::Sqlite,
+    );
+    assert_eq!(observed_sqlite_code, Some(ErrorCode::DiskFull));
+    assert_eq!(
+        scalar(
+            &store.conn.lock().unwrap(),
+            "SELECT COUNT(*) FROM synthetic_sqlite_full"
+        ),
+        0
+    );
+
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.pragma_update(None, "max_page_count", page_count + 1024)
+            .unwrap();
+        assert!(scalar(&conn, "PRAGMA max_page_count") >= page_count + 1024);
+    }
+    store
+        .transact(|tx| {
+            tx.inner.execute(
+                "INSERT INTO synthetic_sqlite_full(payload) VALUES (?1)",
+                params![payload.as_slice()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &store.conn.lock().unwrap(),
+            "SELECT COUNT(*) FROM synthetic_sqlite_full"
+        ),
+        1
+    );
+    store.verify_integrity().unwrap();
+    assert_eq!(
+        store.checkpoint_for_close().unwrap(),
+        CheckpointOutcome::Complete
+    );
+    drop(store);
+
+    let reopened = temp.open();
+    assert_eq!(
+        scalar(
+            &reopened.conn.lock().unwrap(),
+            "SELECT COUNT(*) FROM synthetic_sqlite_full"
+        ),
+        1
+    );
+    assert_eq!(
+        strings(&reopened.conn.lock().unwrap(), "PRAGMA journal_mode"),
+        vec!["wal".to_string()]
+    );
+    reopened.verify_integrity().unwrap();
+}
+
+#[test]
 fn memory_profile_reports_memory_and_not_applicable_without_claiming_durability() {
     let store = Store::open_in_memory(&FixedClock(STAMP)).unwrap();
     {

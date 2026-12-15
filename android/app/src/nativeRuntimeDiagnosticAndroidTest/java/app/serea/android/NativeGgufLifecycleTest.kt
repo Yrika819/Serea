@@ -88,30 +88,49 @@ class NativeGgufLifecycleTest {
         measurements["second_input_tokens"] = secondTurn.inputTokens.toString()
         measurements["second_output_tokens"] = secondTurn.outputTokens.toString()
 
-        val oldGenerationSequence = seam.generationSequence()
         val oldCancelCount = seam.nativeCancelCount()
-        val inFlight = async(Dispatchers.IO) {
-            runCatching {
-                first.generate(
-                    "Write a long, varied continuation with many details and keep going until stopped.",
-                    256,
-                )
+        val cancelCompletionSamples = mutableListOf<Long>()
+        var cancelledGenerationId = 0L
+        var cancelledGenerationEngineId = 0L
+        var cancelledGenerationSequence = 0
+        repeat(CANCEL_SAMPLE_COUNT) { sampleIndex ->
+            val previousSequence = seam.generationSequence()
+            val inFlight = async(Dispatchers.IO) {
+                runCatching {
+                    first.generate(
+                        "Write a long, varied continuation with many details and keep going until stopped.",
+                        256,
+                    )
+                }
             }
+            val generationId = awaitNativeGeneration(previousSequence)
+            assertTrue("native generation ID must be positive", generationId > 0L)
+            val generationEngineId = seam.generationEngineId()
+            assertTrue("native generation engine ID must be positive", generationEngineId > 0L)
+            if (cancelledGenerationEngineId != 0L) {
+                assertEquals("repeated cancellations must remain on the owned engine", cancelledGenerationEngineId, generationEngineId)
+            }
+            cancelledGenerationEngineId = generationEngineId
+            val cancellationStarted = SystemClock.elapsedRealtimeNanos()
+            first.cancelActive()
+            val cancelledResult = withTimeout(30_000) { inFlight.await() }
+            assertTrue("JNI generation must end through cancellation", cancelledResult.isFailure)
+            assertEquals("cancel must target the active generation", generationId, seam.cancelObservedGenerationId())
+            assertEquals(oldCancelCount + sampleIndex + 1, seam.nativeCancelCount())
+            assertEquals(3, seam.generationOutcome()) // TEST_GENERATION_CANCELLED
+            cancelledGenerationId = generationId
+            cancelledGenerationSequence = seam.generationSequence()
+            val cancelElapsedMs = elapsedMs(cancellationStarted)
+            cancelCompletionSamples += cancelElapsedMs
+            measurements["cancel_completion_${sampleIndex + 1}_ms"] = cancelElapsedMs.toString()
+            if (sampleIndex == 0) measurements["cancel_completion_ms"] = cancelElapsedMs.toString()
         }
-        val generationId = awaitNativeGeneration(oldGenerationSequence)
-        assertTrue("native generation ID must be positive", generationId > 0L)
-        val cancelledGenerationEngineId = seam.generationEngineId()
-        assertTrue("native generation engine ID must be positive", cancelledGenerationEngineId > 0L)
-        val cancellationStarted = SystemClock.elapsedRealtimeNanos()
-        first.cancelActive()
-        val cancelledResult = withTimeout(30_000) { inFlight.await() }
-        assertTrue("JNI generation must end through cancellation", cancelledResult.isFailure)
-        assertEquals("cancel must target the active generation", generationId, seam.cancelObservedGenerationId())
-        assertEquals(oldCancelCount + 1, seam.nativeCancelCount())
-        assertEquals(3, seam.generationOutcome()) // TEST_GENERATION_CANCELLED
-        val cancelledGenerationSequence = seam.generationSequence()
-        measurements["cancel_completion_ms"] = elapsedMs(cancellationStarted).toString()
-        measurements["cancelled_generation_id"] = generationId.toString()
+        val sortedCancelSamples = cancelCompletionSamples.sorted()
+        assertEquals(CANCEL_SAMPLE_COUNT, sortedCancelSamples.size)
+        measurements["cancel_completion_sample_count"] = sortedCancelSamples.size.toString()
+        measurements["cancel_completion_min_ms"] = sortedCancelSamples.first().toString()
+        measurements["cancel_completion_p50_ms"] = sortedCancelSamples[sortedCancelSamples.size / 2].toString()
+        measurements["cancel_completion_max_ms"] = sortedCancelSamples.last().toString()
 
         val firstFreeStarted = SystemClock.elapsedRealtimeNanos()
         first.close()
@@ -119,12 +138,12 @@ class NativeGgufLifecycleTest {
         measurements["first_free_ms"] = elapsedMs(firstFreeStarted).toString()
         assertEquals(0, first.nativeOwnershipForDiagnosticTest())
         assertEquals(NativeReleaseCoordinator.State.RELEASED, processNativeReleaseCoordinator.currentState())
-        assertEquals(generationId, seam.cancelledReleaseGenerationId())
+        assertEquals(cancelledGenerationId, seam.cancelledReleaseGenerationId())
         assertEquals(cancelledGenerationSequence, seam.cancelledReleaseSequence())
         measurements["owner_after_cancel_and_free"] = "empty"
         measurements["coordinator_after_cancel_and_free"] = "RELEASED"
         measurements["cancelled_generation_engine_id"] = cancelledGenerationEngineId.toString()
-        measurements["cancelled_generation_id"] = generationId.toString()
+        measurements["cancelled_generation_id"] = cancelledGenerationId.toString()
 
         val reload = LlamaCppLocalModelInferenceBackend(::recordPss)
         val reloadStarted = SystemClock.elapsedRealtimeNanos()
@@ -144,9 +163,9 @@ class NativeGgufLifecycleTest {
         assertTrue("reloaded backend must use a new engine ID",
             reloadedGenerationEngineId != cancelledGenerationEngineId)
         assertTrue("reloaded request must use a distinct engine/generation identity pair",
-            reloadedGenerationEngineId != cancelledGenerationEngineId || reloadedGenerationId != generationId)
+            reloadedGenerationEngineId != cancelledGenerationEngineId || reloadedGenerationId != cancelledGenerationId)
         assertFalse("stale cancellation for the released engine must be rejected",
-            seam.cancelGenerationForDiagnostic(cancelledGenerationEngineId, generationId))
+            seam.cancelGenerationForDiagnostic(cancelledGenerationEngineId, cancelledGenerationId))
         val reloadedResult = withTimeout(30_000) { reloadedRequest.await() }
         measurements["reloaded_generation_ms"] = elapsedMs(reloadedGenerationStarted).toString()
         assertTrue("reloaded native model must generate", reloadedResult.text.isNotBlank())
@@ -156,7 +175,7 @@ class NativeGgufLifecycleTest {
         measurements["reloaded_input_tokens"] = reloadedResult.inputTokens.toString()
         measurements["reloaded_output_tokens"] = reloadedResult.outputTokens.toString()
         assertEquals("prior cancellation must not target the new generation", 0, seam.cancelObservedGenerationId())
-        assertEquals(oldCancelCount + 1, seam.nativeCancelCount())
+        assertEquals(oldCancelCount + CANCEL_SAMPLE_COUNT, seam.nativeCancelCount())
         val finalFreeStarted = SystemClock.elapsedRealtimeNanos()
         reload.close()
         assertEquals(NativeReleaseResult.Released, reload.awaitReleaseResult(30, TimeUnit.SECONDS))
@@ -257,6 +276,7 @@ class NativeGgufLifecycleTest {
         const val MODEL_FILE_NAME = "serea-r7-smollm2-135m-q4_k_m.gguf"
         const val METRICS_FILE_NAME = "native-gguf-metrics.properties"
         const val METRICS_LOG_TAG = "SereaNativeGGUF"
+        const val CANCEL_SAMPLE_COUNT = 3
         const val EXPECTED_SIZE = 101_016_128L
         const val EXPECTED_SHA256 = "e3131339bf4e8065265593d4fd8f7bb7ff2d3abff1edb5618aa1197b89cad9f5"
         const val LLAMA_CPP_REVISION = "276378515ceebee5d14bcc8536603dd5c87491a2"

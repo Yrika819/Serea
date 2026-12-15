@@ -54,7 +54,7 @@ interface TaskDeadlineReminderBackend {
     fun schedule(plan: TaskDeadlineReminderPlan)
     fun cancel(taskId: String)
     fun dismissNotification(taskId: String)
-    fun dismissOrphanedNotifications(existingTaskIds: Set<String>) = Unit
+    fun dismissOrphanedNotifications(eligibleTaskIds: Set<String>) = Unit
 }
 
 /**
@@ -74,7 +74,7 @@ class TaskDeadlineReminderCoordinator(
         // The alarm index is disposable scheduling metadata; the encrypted task snapshot is
         // authoritative. If the index cannot be read or is ambiguous, rebuild it from that snapshot.
         // Unknown stale one-shot PendingIntents are harmless: delivery re-reads task status/revision/deadline.
-        // Recovery also removes visible task notifications whose IDs are absent from the authoritative snapshot.
+        // Recovery removes visible reminders that are absent or no longer eligible in the authoritative snapshot.
         var indexRecovered = false
         val oldPlans = try {
             index.read().also { plans ->
@@ -87,7 +87,13 @@ class TaskDeadlineReminderCoordinator(
             emptySet()
         }
         val oldById = oldPlans.associateBy(TaskDeadlineReminderPlan::taskId)
-        if (indexRecovered) backend.dismissOrphanedNotifications(currentById.keys)
+        if (indexRecovered) {
+            val eligibleReminderTaskIds = tasks.asSequence()
+                .filter(TaskDeadlineReminderPlanner::hasTimedDeadline)
+                .map(Task::id)
+                .toSet()
+            backend.dismissOrphanedNotifications(eligibleReminderTaskIds)
+        }
         val desired = tasks.mapNotNull { TaskDeadlineReminderPlanner.plan(it, now) }
             .associateBy(TaskDeadlineReminderPlan::taskId)
         val retained = linkedMapOf<String, TaskDeadlineReminderPlan>()

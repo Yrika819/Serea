@@ -110,8 +110,8 @@ class TaskDeadlineReminderCoordinatorTest {
         TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(task, noReminderTask), now)
 
         assertEquals(listOf(expectedPlan), backend.scheduled)
-        assertTrue("Unknown old task IDs must not be guessed or cancelled.", backend.cancelled.isEmpty())
-        assertEquals(listOf(setOf(task.id, noReminderTask.id)), backend.orphanedNotificationRetainedIds)
+        assertTrue("Unknown old alarm IDs must not be guessed or cancelled.", backend.cancelled.isEmpty())
+        assertEquals(listOf(setOf(task.id)), backend.orphanedNotificationRetainedIds)
         assertEquals(setOf(expectedPlan), index.plans)
         assertTrue("A successful replacement must make the new index readable.", index.readFailure == null)
     }
@@ -131,14 +131,18 @@ class TaskDeadlineReminderCoordinatorTest {
             dueTime = null,
             timeZoneId = null,
         )
+        val overdueTimedTask = task.copy(
+            id = "00000000-0000-0000-0000-000000000017",
+            dueDate = LocalDate.parse("2026-10-19"),
+        )
 
         TaskDeadlineReminderCoordinator(index, backend).reconcile(
-            listOf(task, completedTask, noDeadlineTask), now,
+            listOf(task, completedTask, noDeadlineTask, overdueTimedTask), now,
         )
 
         assertEquals(
-            "Recovery must retain active reminders only for currently open timed tasks.",
-            listOf(setOf(task.id)),
+            "Recovery must retain active reminders for open timed tasks, including overdue tasks.",
+            listOf(setOf(task.id, overdueTimedTask.id)),
             backend.orphanedNotificationRetainedIds,
         )
     }
@@ -200,8 +204,8 @@ class TaskDeadlineReminderCoordinatorTest {
         }
         override fun cancel(taskId: String) { cancelled += taskId }
         override fun dismissNotification(taskId: String) { dismissed += taskId }
-        override fun dismissOrphanedNotifications(existingTaskIds: Set<String>) {
-            orphanedNotificationRetainedIds += existingTaskIds.toSet()
+        override fun dismissOrphanedNotifications(eligibleTaskIds: Set<String>) {
+            orphanedNotificationRetainedIds += eligibleTaskIds.toSet()
         }
         fun clear() { scheduled.clear(); cancelled.clear(); dismissed.clear(); orphanedNotificationRetainedIds.clear() }
     }

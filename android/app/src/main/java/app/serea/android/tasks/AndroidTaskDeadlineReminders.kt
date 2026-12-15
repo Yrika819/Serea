@@ -115,13 +115,13 @@ internal fun orphanedTaskReminderNotificationTag(
     notificationId: Int,
     expectedNotificationId: Int,
     tag: String?,
-    existingTaskIds: Set<String>,
+    eligibleTaskIds: Set<String>,
 ): String? {
     if (packageName != expectedPackageName || channelId != expectedChannelId ||
         notificationId != expectedNotificationId
     ) return null
     val taskId = tag ?: return null
-    if (taskId in existingTaskIds) return null
+    if (taskId in eligibleTaskIds) return null
     return try {
         TaskValidation.validateId(taskId)
         taskId
@@ -130,7 +130,7 @@ internal fun orphanedTaskReminderNotificationTag(
     }
 }
 
-private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlineReminderBackend {
+internal class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlineReminderBackend {
     private val appContext = context.applicationContext
     private val alarmManager = appContext.getSystemService(AlarmManager::class.java)
     private val notifications = appContext.getSystemService(NotificationManager::class.java)
@@ -153,7 +153,7 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
         notifications.cancel(taskId, NOTIFICATION_ID)
     }
 
-    override fun dismissOrphanedNotifications(existingTaskIds: Set<String>) {
+    override fun dismissOrphanedNotifications(eligibleTaskIds: Set<String>) {
         val orphanedTags = try {
             notifications.activeNotifications.mapNotNull { notification ->
                 orphanedTaskReminderNotificationTag(
@@ -164,7 +164,7 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
                     notification.id,
                     NOTIFICATION_ID,
                     notification.tag,
-                    existingTaskIds,
+                    eligibleTaskIds,
                 )
             }.distinct()
         } catch (_: Exception) {

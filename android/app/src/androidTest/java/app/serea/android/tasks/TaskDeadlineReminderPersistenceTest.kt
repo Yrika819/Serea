@@ -1,12 +1,21 @@
 package app.serea.android.tasks
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,6 +42,101 @@ class TaskDeadlineReminderPersistenceTest {
             assertEquals(expected, index.read())
         } finally {
             index.replace(previous)
+        }
+    }
+
+    @Test fun orphanCleanupCancelsOnlyIneligibleOwnedSystemNotifications() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val taskChannelBefore = manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
+        val createdTaskChannel = taskChannelBefore == null
+        val controlChannelId = "task_cleanup_${UUID.randomUUID()}"
+        val taskIds = List(3) { UUID.randomUUID().toString() }
+        val openTaskId = taskIds[0]
+        val completedTaskId = taskIds[1]
+        val deletedTaskId = taskIds[2]
+        val wrongChannelId = UUID.randomUUID().toString()
+        val wrongNotificationId = UUID.randomUUID().toString()
+        val baselineEligibleTaskIds = manager.activeNotifications.asSequence()
+            .filter {
+                it.packageName == context.packageName &&
+                    it.notification.channelId == TASK_DEADLINE_NOTIFICATION_CHANNEL && it.id == 0
+            }
+            .mapNotNull { it.tag }
+            .toSet()
+
+        try {
+            if (createdTaskChannel) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                        "Synthetic task cleanup reminders",
+                        NotificationManager.IMPORTANCE_DEFAULT,
+                    ),
+                )
+            }
+            manager.createNotificationChannel(
+                NotificationChannel(controlChannelId, "Synthetic non-task control", NotificationManager.IMPORTANCE_DEFAULT),
+            )
+            assertTrue("synthetic notification delivery must be enabled", manager.areNotificationsEnabled())
+            assertNotEquals(
+                "task reminder channel must be deliverable",
+                NotificationManager.IMPORTANCE_NONE,
+                manager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)?.importance,
+            )
+            val taskNotification = Notification.Builder(context, TASK_DEADLINE_NOTIFICATION_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle("Synthetic task reminder")
+                .setContentText("Synthetic reminder cleanup fixture")
+                .build()
+            val controlNotification = Notification.Builder(context, controlChannelId)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle("Synthetic control notification")
+                .build()
+            manager.notify(openTaskId, 0, taskNotification)
+            manager.notify(completedTaskId, 0, taskNotification)
+            manager.notify(deletedTaskId, 0, taskNotification)
+            manager.notify(wrongChannelId, 0, controlNotification)
+            manager.notify(wrongNotificationId, 1, taskNotification)
+
+            val allFixtureIds = setOf(openTaskId, completedTaskId, deletedTaskId, wrongChannelId, wrongNotificationId)
+            val postedDeadline = SystemClock.uptimeMillis() + 2_000
+            fun activeFixtureIds(): Set<String> = manager.activeNotifications.asSequence()
+                .mapNotNull { it.tag }
+                .filter { it in allFixtureIds }
+                .toSet()
+            while (activeFixtureIds() != allFixtureIds && SystemClock.uptimeMillis() < postedDeadline) {
+                SystemClock.sleep(50)
+            }
+            assertEquals("all synthetic notifications must be visible before cleanup", allFixtureIds, activeFixtureIds())
+
+            AndroidTaskDeadlineReminderBackend(context).dismissOrphanedNotifications(
+                baselineEligibleTaskIds + openTaskId,
+            )
+
+            val cleanupDeadline = SystemClock.uptimeMillis() + 2_000
+            while (
+                (completedTaskId in activeFixtureIds() || deletedTaskId in activeFixtureIds()) &&
+                SystemClock.uptimeMillis() < cleanupDeadline
+            ) {
+                SystemClock.sleep(50)
+            }
+            val remaining = activeFixtureIds()
+            assertEquals(setOf(openTaskId, wrongChannelId, wrongNotificationId), remaining)
+        } finally {
+            manager.cancel(openTaskId, 0)
+            manager.cancel(completedTaskId, 0)
+            manager.cancel(deletedTaskId, 0)
+            manager.cancel(wrongChannelId, 0)
+            manager.cancel(wrongNotificationId, 1)
+            manager.deleteNotificationChannel(controlChannelId)
+            if (createdTaskChannel) manager.deleteNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL)
         }
     }
 

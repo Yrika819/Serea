@@ -31,6 +31,15 @@ case "$expected_page_size" in
   16384) profile='api35-16k' ;;
   *) echo 'Unsupported expected Android page size; allowed values are 4096 and 16384.' >&2; exit 2 ;;
 esac
+# #region agent log
+debug_run_id=''
+if [[ "$mode" == instrumentation && "$expected_page_size" == 16384 && \
+      "$method" == 'app.serea.android.SyntheticMemoryManagementNativeIntegrationTest#genericMemoryApiSearchDeleteAndForgetUseFreshOwnerCapabilitiesAndDurableGeneration' ]]; then
+  : "${GITHUB_RUN_ID:?GITHUB_RUN_ID is required for the 16 KB memory diagnostic run}"
+  : "${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is required for the 16 KB memory diagnostic run}"
+  debug_run_id="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-api35-16kb-memory-api"
+fi
+# #endregion
 if [[ "$mode" == task-notification-permission-revoke && "$expected_page_size" != 4096 ]]; then
   echo 'The host permission-revocation probe is restricted to its API 35 / 4KB exact case.' >&2
   exit 2
@@ -140,6 +149,13 @@ finish() {
   fi
   printf 'exit_code=%s\nserial=%s\nprofile=%s\nexpected_page_size=%s\nmode=%s\nmethod=%s\n' \
     "$result" "$serial" "$profile" "$expected_page_size" "$mode" "$method" > "$evidence/runtime-summary.txt"
+  # #region agent log
+  if [[ -n "$debug_run_id" ]]; then
+    printf 'SEREA_MEM_PROBE_EVENTS_BEGIN runId=%s\n' "$debug_run_id" >&2
+    grep -F 'SereaMemProbe' "$evidence/logcat.txt" >&2 || true
+    printf 'SEREA_MEM_PROBE_EVENTS_END runId=%s\n' "$debug_run_id" >&2
+  fi
+  # #endregion
   exit "$result"
 }
 trap finish EXIT
@@ -194,11 +210,17 @@ elif [[ "$mode" == task-notification-permission-revoke ]]; then
 else
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" \
     > "$evidence/fresh-namespace-seed.txt" 2>&1
+  # #region agent log
+  instrumentation_args=(-e class "$method")
+  if [[ -n "$debug_run_id" ]]; then
+    instrumentation_args+=(-e sereaDebugRunId "$debug_run_id" -e sereaDebugExpectedPageSize "$expected_page_size")
+  fi
   set +e
   adb -s "$serial" shell am instrument -w \
     -e sereaCampaignToken "$campaign_token" \
     -e listener app.serea.android.SereaInstrumentationLifecycleListener \
-    -e class "$method" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
+    "${instrumentation_args[@]}" "${test_package}/${runner}" > "$evidence/instrumentation.txt" 2>&1
+  # #endregion
   instrumentation_status=$?
   set -e
   if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \

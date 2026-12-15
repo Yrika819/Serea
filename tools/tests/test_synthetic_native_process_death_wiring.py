@@ -270,6 +270,8 @@ esac
         ).read_text()
         self.assertIn('timeZoneChangeBroadcastCount.get() > timezoneEventsBeforeChange', test_source)
         self.assertIn('timeChangeBroadcastCount.get() > timeEventsBeforeChange', test_source)
+        self.assertIn('cmd time_zone_detector suggest_manual_time_zone --zone_id', test_source)
+        self.assertNotIn('cmd alarm set-time-zone', test_source)
         runner = (ROOT / 'android/app/src/androidTest/java/app/serea/android/SereaIsolatedAndroidJUnitRunner.kt').read_text()
         self.assertNotIn(method, runner)
 

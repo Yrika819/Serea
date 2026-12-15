@@ -300,7 +300,7 @@ class TaskDeadlineReminderOsIntegrationTest {
             .trim().ifEmpty { java.util.TimeZone.getDefault().id }
         val replacementTimeZone = if (originalTimeZone == "Pacific/Honolulu") "Europe/London" else "Pacific/Honolulu"
         val originalAutoTime = readGlobalSetting(instrumentation, "auto_time")
-        val originalAutoTimeZone = readGlobalSetting(instrumentation, "auto_time_zone")
+        val originalAutoTimeZoneDetectionEnabled = isAutoTimeZoneDetectionEnabled(instrumentation)
         var originalWallClockMs: Long? = null
         var originalElapsedRealtimeMs: Long? = null
         val tasks = mutableListOf<Task>()
@@ -308,7 +308,7 @@ class TaskDeadlineReminderOsIntegrationTest {
         var wallClockChangeAttempted = false
         var timeZoneChangeAttempted = false
         var autoTimeChangeAttempted = false
-        var autoTimeZoneChangeAttempted = false
+        var autoTimeZoneDetectionChangeAttempted = false
         var systemChangeReceiverRegistered = false
         val timeChangeBroadcastCount = AtomicInteger()
         val timeZoneChangeBroadcastCount = AtomicInteger()
@@ -325,9 +325,9 @@ class TaskDeadlineReminderOsIntegrationTest {
                 autoTimeChangeAttempted = true
                 setGlobalSetting(instrumentation, "auto_time", "0")
             }
-            if (originalAutoTimeZone != "0") {
-                autoTimeZoneChangeAttempted = true
-                setGlobalSetting(instrumentation, "auto_time_zone", "0")
+            if (originalAutoTimeZoneDetectionEnabled) {
+                autoTimeZoneDetectionChangeAttempted = true
+                setAutoTimeZoneDetectionEnabled(instrumentation, false)
             }
             originalWallClockMs = System.currentTimeMillis()
             originalElapsedRealtimeMs = SystemClock.elapsedRealtime()
@@ -409,8 +409,11 @@ class TaskDeadlineReminderOsIntegrationTest {
                             }
                         } finally {
                             try {
-                                if (autoTimeZoneChangeAttempted) {
-                                    restoreGlobalSetting(instrumentation, "auto_time_zone", originalAutoTimeZone)
+                                if (autoTimeZoneDetectionChangeAttempted) {
+                                    setAutoTimeZoneDetectionEnabled(
+                                        instrumentation,
+                                        originalAutoTimeZoneDetectionEnabled,
+                                    )
                                 }
                             } finally {
                                 try {
@@ -517,6 +520,23 @@ class TaskDeadlineReminderOsIntegrationTest {
         return pendingAlarmSectionContainsAction(dump, "app.serea.android.tasks.ACTION_TASK_DEADLINE")
     }
 
+    private fun isAutoTimeZoneDetectionEnabled(instrumentation: Instrumentation): Boolean {
+        val output = executeShellCommand(instrumentation, "cmd time_zone_detector is_auto_detection_enabled").trim()
+        assertTrue(
+            "The emulator returned an invalid time-zone detection state: $output",
+            output == "true" || output == "false",
+        )
+        return output == "true"
+    }
+
+    private fun setAutoTimeZoneDetectionEnabled(instrumentation: Instrumentation, enabled: Boolean) {
+        executeShellCommand(instrumentation, "cmd time_zone_detector set_auto_detection_enabled $enabled")
+        assertTrue(
+            "The emulator did not update automatic time-zone detection to $enabled.",
+            waitUntil(10_000L) { isAutoTimeZoneDetectionEnabled(instrumentation) == enabled },
+        )
+    }
+
     private fun readGlobalSetting(instrumentation: Instrumentation, name: String): String? =
         executeShellCommand(instrumentation, "settings get global $name").trim()
             .takeUnless { it.isEmpty() || it == "null" }
@@ -566,9 +586,12 @@ class TaskDeadlineReminderOsIntegrationTest {
     }
 
     private fun setSystemTimeZone(instrumentation: Instrumentation, zoneId: String) {
-        val output = executeShellCommand(instrumentation, "cmd alarm set-time-zone $zoneId")
+        val output = executeShellCommand(
+            instrumentation,
+            "cmd time_zone_detector suggest_manual_time_zone --zone_id $zoneId",
+        )
         assertTrue(
-            "The API 35 emulator did not apply cmd alarm set-time-zone; output=${output.trim()}.",
+            "The API 35 emulator did not apply a manual time-zone suggestion; output=${output.trim()}.",
             waitUntil(15_000L) {
                 executeShellCommand(instrumentation, "getprop persist.sys.timezone").trim() == zoneId
             },

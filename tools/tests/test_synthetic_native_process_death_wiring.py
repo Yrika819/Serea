@@ -526,11 +526,16 @@ case "$*" in
     phase="$(sed -n '1p' "$MOCK_LAST_EVENT")"
     token="$(sed -n '2p' "$MOCK_LAST_EVENT")"
     request_id="$(sed -n '3p' "$MOCK_LAST_EVENT")"
-    printf 'PASS:%s:%s:%s\\n' "$token" "$phase" "$request_id"
+    if [[ "${MOCK_FAIL_PHASE:-}" == "$phase" ]]; then
+      printf 'FAIL:%s:%s:%s:IllegalStateException:%s\\n' "$token" "$phase" "$request_id" "$phase"
+    else
+      printf 'PASS:%s:%s:%s\\n' "$token" "$phase" "$request_id"
+    fi
     ;;
   'logcat -d -s SereaFormalMemoryDeath:V')
     phase="$(sed -n '1p' "$MOCK_LAST_EVENT")"
     request_id="$(sed -n '3p' "$MOCK_LAST_EVENT")"
+    if [[ "${MOCK_FAIL_PHASE:-}" == "$phase" ]]; then exit 0; fi
     case "$phase" in
       formal-outbox-seed) boundary=OUTBOX_NATIVE_COMMITTED_BEFORE_ROOM_ACK ;;
       formal-outbox-claim-seed) boundary=OUTBOX_CLAIMED_BEFORE_OWNER_AUTH ;;
@@ -547,7 +552,13 @@ esac
             fake_adb.chmod(0o755)
             (fake_bin / 'sleep').write_text('#!/bin/sh\nexit 0\n')
             (fake_bin / 'sleep').chmod(0o755)
-            def run(page_size: int, label: str, reuse_room_seed_pid: bool = False, empty_final_pid: bool = False) -> subprocess.CompletedProcess[str]:
+            def run(
+                page_size: int,
+                label: str,
+                reuse_room_seed_pid: bool = False,
+                empty_final_pid: bool = False,
+                fail_phase: str = '',
+            ) -> subprocess.CompletedProcess[str]:
                 evidence = root / label
                 evidence.mkdir()
                 environment = dict(
@@ -569,6 +580,7 @@ esac
                     MOCK_ROOM_SEED_PID_FILE=str(root / f'{label}.room-seed-pid'),
                     MOCK_REUSE_ROOM_SEED_PID='1' if reuse_room_seed_pid else '0',
                     MOCK_EMPTY_FINAL_PID='1' if empty_final_pid else '0',
+                    MOCK_FAIL_PHASE=fail_phase,
                 )
                 (root / f'{label}.event').write_text('campaign-consume\\ntoken\\nrequest\\n')
                 return subprocess.run(
@@ -613,6 +625,14 @@ esac
             self.assertNotEqual(missing_final_pid.returncode, 0, 'a missing Rust-delete verify PID must not be accepted as recovery')
             self.assertIn('Rust-delete recovery did not produce a new process', missing_final_pid.stderr)
 
+            receiver_failure = run(16384, 'receiver-failure', fail_phase='formal-outbox-auth-seed')
+            self.assertNotEqual(receiver_failure.returncode, 0)
+            receiver_log = root / 'receiver-failure' / 'formal-formal-outbox-auth-seed-receiver.log'
+            self.assertTrue(receiver_log.is_file(), 'receiver failures must survive in the evidence bundle')
+            self.assertIn('IllegalStateException', receiver_log.read_text())
+            self.assertNotIn('unique-16k-campaign-receiver-failure', receiver_log.read_text())
+            self.assertIn('receiver failure marker', receiver_failure.stderr.lower())
+
     def test_formal_process_death_16kb_matrix_uses_exact_runtime_contract(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         self.assertIn('case_name: formal-memory-process-death-16k', workflow)
@@ -623,6 +643,9 @@ esac
         self.assertIn('expected_page_size: 16384', row)
         self.assertIn('system_image_target: google_apis_ps16k', row)
         self.assertIn('emulator_memory_mb: 6144', row)
+        harness = (ROOT / 'android/app/src/syntheticMemoryIntegrationDev/java/app/serea/android/SyntheticFormalMemoryProcessDeathHarness.kt').read_text()
+        self.assertIn('OUTBOX_SEED_STAGE:purpose=$purpose:stage=before-process-due', harness)
+        self.assertIn('OUTBOX_PROCESS_DUE_RETURNED:purpose=$purpose', harness)
 
     def test_host_requires_native_boundary_and_a_different_process(self):
         version = subprocess.run(['/bin/bash', '-c', '(( BASH_VERSINFO[0] >= 4 ))'], capture_output=True)

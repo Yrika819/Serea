@@ -50,7 +50,7 @@ phase() {
 }
 
 kill_phase() {
-  local phase="$1" boundary="$2" before="$3" request_id="formal-${1}-${expected_page_size}-${run_id}" logs observed=0 after=''
+  local phase="$1" boundary="$2" before="$3" request_id="formal-${1}-${expected_page_size}-${run_id}" logs receiver_logs receiver_failure='' observed=0 after=''
   [[ "$before" =~ ^[0-9]+$ ]]
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
     --es phase "$phase" --es token "$token" --es requestId "$request_id" \
@@ -59,12 +59,22 @@ kill_phase() {
   for _ in $(seq 1 45); do
     logs="$(adb logcat -d -s SereaFormalMemoryDeath:V 2>/dev/null)"
     if grep -F "BOUNDARY:$boundary:$request_id" <<< "$logs" >/dev/null; then observed=1; break; fi
-    if adb logcat -d -s SereaProcessDeath:V 2>/dev/null \
-      | grep -F "FAIL:$token:$phase:$request_id:" >/dev/null; then break; fi
+    receiver_logs="$(adb logcat -d -s SereaProcessDeath:V 2>/dev/null)"
+    receiver_failure="$(grep -F "FAIL:$token:$phase:$request_id:" <<< "$receiver_logs" | tail -n 1 || true)"
+    [[ -z "$receiver_failure" ]] || break
     sleep 1
   done
   printf '%s\n' "$logs" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-boundary.log"
-  [[ "$observed" == 1 ]] || { echo "Boundary $boundary was not observed" >&2; return 1; }
+  if [[ "$observed" != 1 ]]; then
+    if [[ -n "$receiver_failure" ]]; then
+      printf '%s\n' "$receiver_failure" | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-receiver.log"
+      echo "Process-death receiver failure marker observed for $phase; details retained in formal-${phase}-receiver.log" >&2
+    else
+      echo "No matching process-death receiver failure marker was observed for $phase." >&2
+    fi
+    echo "Boundary $boundary was not observed" >&2
+    return 1
+  fi
   for _ in $(seq 1 30); do
     after="$(pid)"
     [[ "$after" != "$before" ]] && break

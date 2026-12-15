@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -196,6 +197,40 @@ def _expected_npm_audit_exit(counts: dict[str, int]) -> int:
     return int(any(counts[severity] for severity in NPM_DEFAULT_FAILURE_SEVERITIES))
 
 
+def _validate_package_severity_graph(records: dict[str, Any]) -> None:
+    rank = {severity: index for index, severity in enumerate(SEVERITIES)}
+    derived: dict[str, str | None] = {}
+    dependents: dict[str, list[str]] = {package_name: [] for package_name in records}
+    for package_name, record in records.items():
+        via = record["via"]
+        advisory_severities = [item["severity"] for item in via if isinstance(item, dict)]
+        derived[package_name] = max(advisory_severities, key=rank.__getitem__) if advisory_severities else None
+        references = [item for item in via if isinstance(item, str)]
+        if any(reference not in records for reference in references):
+            raise AuditGateError("npm audit report contains an unresolved vulnerable-package reference.")
+        for reference in references:
+            dependents[reference].append(package_name)
+
+    # Propagate from advisory-rooted records with a bounded worklist rather than recursive
+    # traversal. Rooted cycles inherit their source severity; unrooted cycles remain unresolved.
+    pending = deque(package_name for package_name, severity in derived.items() if severity is not None)
+    while pending:
+        dependency = pending.popleft()
+        inherited = derived[dependency]
+        if inherited is None:
+            raise AuditGateError("npm audit severity propagation entered an unresolved package state.")
+        for package_name in dependents[dependency]:
+            current = derived[package_name]
+            if current is None or rank[inherited] > rank[current]:
+                derived[package_name] = inherited
+                pending.append(package_name)
+
+    for package_name, record in records.items():
+        computed = derived[package_name]
+        if computed is None or record["severity"] != computed:
+            raise AuditGateError("npm audit package severity contradicts its advisory/reference graph.")
+
+
 def validate_audit_output(raw: bytes | str, exit_code: int) -> dict[str, int]:
     if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code not in (0, 1):
         raise AuditGateError("npm audit exited abnormally; distribution is blocked.")
@@ -253,6 +288,7 @@ def validate_audit_output(raw: bytes | str, exit_code: int) -> dict[str, int]:
         raise AuditGateError("npm audit package records do not match their severity counts.")
     if len(records) != normalized["total"]:
         raise AuditGateError("npm audit package-record total is contradictory.")
+    _validate_package_severity_graph(records)
     expected_exit = _expected_npm_audit_exit(normalized)
     if exit_code != expected_exit:
         raise AuditGateError("npm audit exit code contradicts its validated report.")

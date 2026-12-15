@@ -269,6 +269,7 @@ jobs:
         env:
           ACTIONS_ID_TOKEN_REQUEST_URL: ''
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          AUDIT_RECEIPT: ${{ needs.dependency_audit.outputs.receipt }}
         shell: bash
         run: |
           set -euo pipefail
@@ -277,6 +278,10 @@ jobs:
           npm_config_file="$RUNNER_TEMP/serea-npm-empty.npmrc"
           install -d -m 700 "$cli_dir" "$cli_home"
           cp tools/firebase-distribution/package.json tools/firebase-distribution/package-lock.json "$cli_dir/"
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py verify \
+              --package-dir "$cli_dir" \
+              --receipt "$AUDIT_RECEIPT"
           npm_bin="$(command -v npm)"
           node_bin="$(command -v node)"
           [[ "$npm_bin" = /* && -x "$npm_bin" && "$node_bin" = /* && -x "$node_bin" ]]
@@ -295,6 +300,10 @@ jobs:
               npm_config_globalconfig="$npm_config_file" \
               "$npm_bin" ci --ignore-scripts --no-audit --no-fund
           )
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py verify \
+              --package-dir "$cli_dir" \
+              --receipt "$AUDIT_RECEIPT"
           firebase_cli="$cli_dir/node_modules/.bin/firebase"
           test -x "$firebase_cli"
           printf 'node_binary=%s\n' "$node_bin" >> "$GITHUB_OUTPUT"

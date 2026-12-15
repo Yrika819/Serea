@@ -399,6 +399,26 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertIn("if: inputs.distribute", workflow[receipt_step : workflow.index("Require protected Environment review")])
         self.assertIn("--receipt \"$AUDIT_RECEIPT\"", workflow[receipt_step : workflow.index("Require protected Environment review")])
 
+    def test_firebase_install_copy_is_receipt_checked_before_and_after_npm_ci(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        install_step = workflow.split("Install Firebase CLI without package lifecycle scripts", 1)[1].split(
+            "Materialize Owner Beta keystore in runner temporary storage", 1
+        )[0]
+        checks = [match.start() for match in re.finditer("firebase_distribution_audit.py verify", install_step)]
+        copied = install_step.index('cp tools/firebase-distribution/package.json tools/firebase-distribution/package-lock.json "$cli_dir/"')
+        install = install_step.index('"$npm_bin" ci --ignore-scripts --no-audit --no-fund')
+        executable_check = install_step.index('test -x "$firebase_cli"')
+
+        self.assertEqual(len(checks), 2)
+        self.assertLess(copied, checks[0])
+        self.assertLess(checks[0], install)
+        self.assertLess(install, checks[1])
+        self.assertLess(checks[1], executable_check)
+        self.assertIn("AUDIT_RECEIPT:", install_step)
+        self.assertEqual(install_step.count('--package-dir "$cli_dir"'), 2)
+        self.assertEqual(install_step.count('--receipt "$AUDIT_RECEIPT"'), 2)
+        self.assertEqual(install_step.count('CHECKOUT_SHA="$(git rev-parse HEAD)"'), 2)
+
     def test_signing_key_path_is_step_scoped_and_removed_after_apk_verification(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         materialize = workflow.split("Materialize Owner Beta keystore in runner temporary storage", 1)[1].split(

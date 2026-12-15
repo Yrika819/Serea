@@ -65,13 +65,27 @@ def audit_report(records: dict[str, dict], counts: dict[str, int]) -> bytes:
     ).encode()
 
 
+def advisory(name: str, severity: str, *, source: int = 1) -> dict:
+    return {
+        "source": source,
+        "name": name,
+        "dependency": name,
+        "title": f"Synthetic {name} advisory",
+        "url": f"https://github.com/advisories/{source}",
+        "severity": severity,
+        "range": "<1.0.0",
+        "cwe": [],
+        "cvss": {"score": 0.0, "vectorString": None},
+    }
+
+
 def vulnerability(name: str, severity: str) -> dict:
     return {
         "name": name,
         "severity": severity,
         "isDirect": False,
-        "via": ["synthetic advisory"],
-        "effects": ["firebase-tools"],
+        "via": [advisory(name, severity)],
+        "effects": [],
         "range": "<1.0.0",
         "nodes": [f"node_modules/{name}"],
         "fixAvailable": False,
@@ -182,6 +196,59 @@ class FirebaseDistributionAuditTests(unittest.TestCase):
         self.assertEqual(receipt["decision"], "PASS")
         self.assertEqual(receipt["counts"], {"info": 0, "low": 0, "moderate": 1, "high": 0, "critical": 0, "total": 1})
         self.assertEqual(receipt["audit_exit_code"], 1)
+
+    def test_package_severity_cannot_hide_a_higher_advisory_severity(self):
+        record = vulnerability("synthetic", "moderate")
+        record["via"] = [advisory("synthetic", "high")]
+        report = audit_report(
+            {"synthetic": record},
+            {"info": 0, "low": 0, "moderate": 1, "high": 0, "critical": 0, "total": 1},
+        )
+        with self.assertRaises(audit.AuditGateError):
+            audit.validate_audit_output(report, 1)
+
+    def test_unresolved_via_package_reference_fails_closed(self):
+        record = vulnerability("synthetic", "moderate")
+        record["via"] = ["nonexistent-package"]
+        report = audit_report(
+            {"synthetic": record},
+            {"info": 0, "low": 0, "moderate": 1, "high": 0, "critical": 0, "total": 1},
+        )
+        with self.assertRaises(audit.AuditGateError):
+            audit.validate_audit_output(report, 1)
+
+    def test_indirect_package_cannot_hide_referenced_high_severity(self):
+        leaf = vulnerability("leaf", "high")
+        wrapper = vulnerability("wrapper", "moderate")
+        wrapper["via"] = ["leaf"]
+        records = {"wrapper": wrapper, "leaf": leaf}
+        counts = {"info": 0, "low": 0, "moderate": 1, "high": 1, "critical": 0, "total": 2}
+        with self.assertRaises(audit.AuditGateError):
+            audit.validate_audit_output(audit_report(records, counts), 1)
+
+    def test_direct_and_indirect_advisories_and_rooted_reference_cycles_are_consistent(self):
+        leaf = vulnerability("leaf", "high")
+        leaf["via"] = [advisory("leaf", "moderate", source=10), advisory("leaf", "high", source=11)]
+        leaf["isDirect"] = True
+        leaf["effects"] = ["wrapper"]
+        wrapper = vulnerability("wrapper", "high")
+        wrapper["via"] = ["leaf"]
+        cycle_a = vulnerability("cycle-a", "low")
+        cycle_a["via"] = [advisory("cycle-a", "low", source=20), "cycle-b"]
+        cycle_b = vulnerability("cycle-b", "low")
+        cycle_b["via"] = ["cycle-a"]
+        records = {"leaf": leaf, "wrapper": wrapper, "cycle-a": cycle_a, "cycle-b": cycle_b}
+        counts = {"info": 0, "low": 2, "moderate": 0, "high": 2, "critical": 0, "total": 4}
+        self.assertEqual(audit.validate_audit_output(audit_report(records, counts), 1), counts)
+
+    def test_unrooted_reference_cycle_is_rejected_without_recursive_traversal(self):
+        first = vulnerability("cycle-a", "moderate")
+        first["via"] = ["cycle-b"]
+        second = vulnerability("cycle-b", "moderate")
+        second["via"] = ["cycle-a"]
+        counts = {"info": 0, "low": 0, "moderate": 2, "high": 0, "critical": 0, "total": 2}
+        with self.assertRaises(audit.AuditGateError):
+            audit.validate_audit_output(audit_report({"cycle-a": first, "cycle-b": second}, counts), 1)
 
     def test_high_finding_is_a_valid_report_but_a_security_rejection(self):
         _, fake_run = self.mock_tools(HIGH_REPORT, 1)
@@ -440,6 +507,30 @@ class FirebaseDistributionAuditTests(unittest.TestCase):
         (self.package_dir / "package-lock.json").write_text("{}\n", encoding="utf-8")
         with self.assertRaises(audit.AuditGateError):
             audit.verify_receipt(encoded, self.package_dir, self.context, now=self.now)
+
+    def test_receipt_binds_install_copy_and_rejects_preinstall_and_postinstall_mutations(self):
+        _, fake_run = self.mock_tools(MODERATE_REPORT, 1)
+        with patch.object(audit.subprocess, "run", side_effect=fake_run):
+            receipt = audit.run_distribution_audit(self.package_dir, self.context, now=self.now)
+        encoded = audit.encode_receipt(receipt)
+        copied = self.root / "copied-firebase-cli"
+        copied.mkdir()
+        for filename in ("package.json", "package-lock.json"):
+            (copied / filename).write_bytes((self.package_dir / filename).read_bytes())
+
+        manifest = copied / "package.json"
+        manifest_bytes = manifest.read_bytes()
+        manifest.write_bytes(manifest_bytes + b"\n")  # altered copy before npm ci
+        with self.assertRaises(audit.AuditGateError):
+            audit.verify_receipt(encoded, copied, self.context, now=self.now)
+        manifest.write_bytes(manifest_bytes)
+        audit.verify_receipt(encoded, copied, self.context, now=self.now)  # exact audited copy
+
+        lock = copied / "package-lock.json"
+        lock_bytes = lock.read_bytes()
+        lock.write_bytes(lock_bytes + b"\n")  # simulate npm ci or install-time mutation
+        with self.assertRaises(audit.AuditGateError):
+            audit.verify_receipt(encoded, copied, self.context, now=self.now)
 
     def test_stale_future_tampered_and_security_rejection_receipts_cannot_authorize(self):
         _, fake_run = self.mock_tools(MODERATE_REPORT, 1)

@@ -5,6 +5,6 @@
   "description": "Locked Firebase CLI used by the REL-C release workflow",
   "license": "UNLICENSED",
   "dependencies": {
-    "firebase-tools": "15.39.0"
+    "firebase-tools": "15.40.0"
   }
 }

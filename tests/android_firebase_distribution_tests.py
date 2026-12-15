@@ -35,6 +35,13 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.notes.write_text("Serea Personal Beta test release\n", encoding="utf-8")
         self.result_file = self.root / "distribution-result.txt"
         self.marker_file = self.root / "firebase-invocations.txt"
+        self.child_env_file = self.root / "firebase-child-environment.json"
+        self.credentials_file = self.root / "gha-creds-test.json"
+        self.credentials_file.write_text('{"type":"external_account","synthetic":true}\n', encoding="utf-8")
+        self.firebase_home = self.root / "firebase-home"
+        self.firebase_home.mkdir(mode=0o700)
+        self.runner_temp = self.root / "runner-temp"
+        self.runner_temp.mkdir(mode=0o700)
         self.cli = self.root / "fake-firebase"
 
     def tearDown(self):
@@ -43,10 +50,12 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
     def write_fake_firebase(self, stdout: str, stderr: str, exit_code: int) -> None:
         script = "\n".join(
             [
-                "#!/usr/bin/env python3",
-                "import os, sys",
-                "with open(os.environ['FAKE_FIREBASE_MARKER'], 'a', encoding='utf-8') as stream:",
+                f"#!{sys.executable}",
+                "import json, os, sys",
+                f"with open({str(self.marker_file)!r}, 'a', encoding='utf-8') as stream:",
                 "    stream.write('called\\n')",
+                f"with open({str(self.child_env_file)!r}, 'w', encoding='utf-8') as stream:",
+                "    json.dump(dict(os.environ), stream)",
                 f"sys.stdout.write({stdout!r})",
                 f"sys.stderr.write({stderr!r})",
                 f"raise SystemExit({exit_code})",
@@ -63,10 +72,20 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         env.update(
             {
                 "FIREBASE_CLI": str(self.cli),
+                "FIREBASE_NODE_BIN": sys.executable,
+                "FIREBASE_CLI_HOME": str(self.firebase_home),
+                "RUNNER_TEMP": str(self.runner_temp),
+                "GOOGLE_APPLICATION_CREDENTIALS": str(self.credentials_file),
+                "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.actions.example.invalid/oidc",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "synthetic-oidc-request-token",
+                "GOOGLE_GHA_CREDS_PATH": str(self.credentials_file),
+                "GITHUB_TOKEN": "synthetic-github-token",
+                "GH_TOKEN": "synthetic-gh-token",
+                "SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH": "/sensitive/signing-key.p12",
+                "SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD": "synthetic-signing-password",
                 "SEREA_FIREBASE_APP_ID": FIREBASE_APP_ID,
                 "SEREA_FIREBASE_APPROVED_TESTER_GROUP": "serea-personal-beta",
                 "SEREA_FIREBASE_DISTRIBUTION_ENABLED": distribution_enabled,
-                "FAKE_FIREBASE_MARKER": str(self.marker_file),
             }
         )
         return subprocess.run(
@@ -80,6 +99,8 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
                 expected_sha or hashlib.sha256(self.apk.read_bytes()).hexdigest(),
                 "--release-notes-file",
                 str(self.notes),
+                "--firebase-credentials-file",
+                str(self.credentials_file),
                 "--result-file",
                 str(self.result_file),
             ],
@@ -89,6 +110,26 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
             check=False,
         )
 
+    def test_firebase_subprocess_receives_only_minimal_wif_and_runtime_environment(self):
+        self.write_fake_firebase("uploaded\n", "", 0)
+        completed = self.run_deploy()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        child_env = json.loads(self.child_env_file.read_text(encoding="utf-8"))
+        self.assertEqual(child_env["HOME"], str(self.firebase_home))
+        self.assertEqual(child_env["TMPDIR"], str(self.runner_temp))
+        self.assertEqual(child_env["GOOGLE_APPLICATION_CREDENTIALS"], str(self.credentials_file))
+        self.assertEqual(
+            child_env["PATH"],
+            os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+        )
+        for forbidden in (
+            "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GOOGLE_GHA_CREDS_PATH",
+            "GITHUB_TOKEN", "GH_TOKEN", "SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH",
+            "SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD", "SEREA_FIREBASE_APP_ID", "GITHUB_ENV",
+            "GITHUB_OUTPUT", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+        ):
+            self.assertNotIn(forbidden, child_env)
+
     def test_firebase_distribution_success_suppresses_cli_and_tester_output(self):
         self.write_fake_firebase("uploaded for beta-owner@example.test\n", "token=private\n", 0)
         completed = self.run_deploy()
@@ -97,6 +138,15 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertEqual(self.marker_file.read_text(encoding="utf-8").strip(), "called")
         self.assertNotIn("beta-owner@example.test", completed.stdout + completed.stderr)
         self.assertNotIn("private", completed.stdout + completed.stderr)
+
+    def test_missing_wif_credential_file_blocks_cli_without_static_key_fallback(self):
+        self.write_fake_firebase("should not run\\n", "", 0)
+        self.credentials_file.unlink()
+        completed = self.run_deploy()
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(self.result_file.read_text(encoding="utf-8").strip(), "FAILED_PREFLIGHT")
+        self.assertFalse(self.marker_file.exists())
+        self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS_JSON", completed.stdout + completed.stderr)
 
     def test_firebase_distribution_failure_is_recorded_without_raw_cli_output(self):
         self.write_fake_firebase("", "private Firebase request body\n", 1)
@@ -285,7 +335,7 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertNotIn("pull_request_target:", workflow)
         self.assertNotIn("actions/upload-artifact", workflow)
         self.assertIn("ref: ${{ github.sha }}", workflow)
-        self.assertIn("if: github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
         self.assertIn("name: serea-personal-beta", workflow)
         self.assertIn("branches/main/protection", workflow)
         self.assertIn("verify-main-protection", workflow)
@@ -312,6 +362,147 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
         self.assertIn(":app:compileBetaKotlin", ci_workflow)
         self.assertNotIn("assembleBeta", ci_workflow)
         self.assertNotIn("outputs/apk/beta", ci_workflow)
+
+    def test_distribution_audit_is_conditional_read_only_and_precedes_signing(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        audit_job = workflow.split("  dependency_audit:", 1)[1].split(
+            "  build-verify-attest-distribute:", 1
+        )[0]
+        release_job = workflow.split("  build-verify-attest-distribute:", 1)[1]
+
+        self.assertIn("if: github.ref == 'refs/heads/main' && inputs.distribute == true", audit_job)
+        self.assertIn("permissions:\n      contents: read", audit_job)
+        self.assertNotIn("id-token:", audit_job)
+        self.assertNotIn("secrets.", audit_job)
+        self.assertNotIn("environment:", audit_job)
+        self.assertIn("node-version: '22'", audit_job)
+        self.assertIn("firebase_distribution_audit.py audit", audit_job)
+        self.assertNotIn("npm ci", audit_job)
+        self.assertNotIn("npm install", audit_job)
+        self.assertIn("needs: dependency_audit", release_job)
+        self.assertIn("always()", release_job)
+        self.assertIn("inputs.distribute != true", release_job)
+        self.assertIn("needs.dependency_audit.result == 'success'", release_job)
+        self.assertIn("needs.dependency_audit.outputs.decision == 'PASS'", release_job)
+        self.assertIn("needs.dependency_audit.outputs.run_attempt", release_job)
+        self.assertIn("needs.dependency_audit.outputs.lock_sha256", release_job)
+
+        receipt_step = workflow.index("Verify same-run dependency audit receipt before signing inputs or WIF")
+        for later_gate in (
+            "Require protected Environment review and branch policy",
+            "Require protected signing and optional distribution settings",
+            "Materialize Owner Beta keystore in runner temporary storage",
+            "Authenticate to Google Cloud using Workload Identity Federation",
+            "Install Firebase CLI without package lifecycle scripts",
+        ):
+            self.assertGreater(workflow.index(later_gate), receipt_step, later_gate)
+        self.assertIn("if: inputs.distribute", workflow[receipt_step : workflow.index("Require protected Environment review")])
+        self.assertIn("--receipt \"$AUDIT_RECEIPT\"", workflow[receipt_step : workflow.index("Require protected Environment review")])
+
+    def test_signing_key_path_is_step_scoped_and_removed_after_apk_verification(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        materialize = workflow.split("Materialize Owner Beta keystore in runner temporary storage", 1)[1].split(
+            "Build the Owner-signed Personal Beta variant", 1
+        )[0]
+        build = workflow.split("Build the Owner-signed Personal Beta variant", 1)[1].split(
+            "Verify Beta APK identity", 1
+        )[0]
+        key_cleanup = workflow.split("Remove signing key material immediately after APK verification", 1)[1].split(
+            "Publish build provenance attestation", 1
+        )[0]
+
+        self.assertNotIn("SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH=%s", materialize)
+        self.assertNotIn("SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH", materialize)
+        self.assertIn("umask 077", materialize)
+        self.assertIn('mkdir -m 700 -- "$key_dir"', materialize)
+        self.assertIn('base64 --decode 2>/dev/null > "$key_file"', materialize)
+        self.assertLess(materialize.index("umask 077"), materialize.index('mkdir -m 700 -- "$key_dir"'))
+        self.assertLess(materialize.index("umask 077"), materialize.index('base64 --decode'))
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", materialize)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", materialize)
+        self.assertIn(
+            "SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH: ${{ runner.temp }}/serea-personal-beta-key/personal-beta.p12",
+            build,
+        )
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", build)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", build)
+        self.assertIn('rm -f -- "$key_file"', key_cleanup)
+        self.assertIn('rmdir "$key_dir"', key_cleanup)
+        self.assertLess(
+            workflow.index("Remove signing key material immediately after APK verification"),
+            workflow.index("Publish build provenance attestation"),
+        )
+
+    def test_wif_credential_file_and_cli_environment_are_scoped_and_cleaned(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        auth = workflow.split("Authenticate to Google Cloud using Workload Identity Federation", 1)[1].split(
+            "Confirm Firebase app ID is registered for the Beta package", 1
+        )[0]
+        app_list = workflow.split("Confirm Firebase app ID is registered for the Beta package", 1)[1].split(
+            "Create generic Firebase release notes", 1
+        )[0]
+        distribute = workflow.split("Distribute the verified APK directly to the approved Firebase group", 1)[1].split(
+            "Remove WIF credentials immediately after Firebase attempt", 1
+        )[0]
+        cli_install = workflow.split("Install Firebase CLI without package lifecycle scripts", 1)[1].split(
+            "Materialize Owner Beta keystore in runner temporary storage", 1
+        )[0]
+        wif_cleanup = workflow.split("Remove WIF credentials immediately after Firebase attempt", 1)[1].split(
+            "Record provenance and Firebase result", 1
+        )[0]
+
+        self.assertIn("export_environment_variables: true", auth)
+        self.assertIn("cleanup_credentials: true", auth)
+        self.assertIn("GOOGLE_APPLICATION_CREDENTIALS=\\n", workflow)
+        self.assertIn("env -i", cli_install)
+        self.assertIn("--ignore-scripts", cli_install)
+        self.assertIn("npm_config_registry=https://registry.npmjs.org/", cli_install)
+        self.assertIn("GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.firebase-auth.outputs.credentials_file_path }}", app_list)
+        self.assertIn("env -i", app_list)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", app_list)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", app_list)
+        self.assertIn("GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.firebase-auth.outputs.credentials_file_path }}", distribute)
+        self.assertIn("--firebase-credentials-file", distribute)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", distribute)
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", distribute)
+        self.assertIn("WIF_CREDENTIALS_FILE: ${{ steps.firebase-auth.outputs.credentials_file_path }}", wif_cleanup)
+        self.assertIn('rm -f -- "$credential_file"', wif_cleanup)
+        self.assertIn("GOOGLE_GHA_CREDS_PATH=\\n", wif_cleanup)
+        self.assertLess(
+            workflow.index("Remove WIF credentials immediately after Firebase attempt"),
+            workflow.index("Record provenance and Firebase result"),
+        )
+        self.assertNotIn('>> "$GITHUB_PATH"', workflow)
+        self.assertNotIn('rm -f "$RUNNER_TEMP"/gha-creds-*.json', workflow)
+
+    def test_id_token_request_environment_is_blank_outside_authentication_and_attestation(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        release_workflow = workflow.split("  build-verify-attest-distribute:", 1)[1]
+        protected_steps = (
+            "Check out exact workflow dispatch SHA",
+            "Verify same-run dependency audit receipt before signing inputs or WIF",
+            "Require protected signing and optional distribution settings",
+            "Set up Node for the pinned Firebase CLI",
+            "Install Firebase CLI without package lifecycle scripts",
+            "Build the Owner-signed Personal Beta variant",
+            "Verify Beta APK identity, checksum, and Owner certificate",
+            "Confirm Firebase app ID is registered for the Beta package",
+            "Distribute the verified APK directly to the approved Firebase group",
+        )
+        for name in protected_steps:
+            block = release_workflow.split(f"- name: {name}", 1)[1].split("\n      - name:", 1)[0]
+            with self.subTest(step=name):
+                self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", block)
+                self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", block)
+        for name in (
+            "Publish build provenance attestation for the APK digest",
+            "Authenticate to Google Cloud using Workload Identity Federation",
+        ):
+            block = release_workflow.split(f"- name: {name}", 1)[1].split("\n      - name:", 1)[0]
+            with self.subTest(step=name):
+                self.assertNotIn("ACTIONS_ID_TOKEN_REQUEST_URL: ''", block)
+                self.assertNotIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''", block)
+        self.assertIn("id-token: write", workflow)
 
     def test_owner_version_baseline_is_required_for_beta_builds(self):
         required = {
@@ -357,9 +548,9 @@ class AndroidPersonalBetaDistributionTests(unittest.TestCase):
     def test_firebase_cli_and_transitive_dependencies_are_locked(self):
         package = json.loads((ROOT / "tools/firebase-distribution/package.json").read_text(encoding="utf-8"))
         lock = json.loads((ROOT / "tools/firebase-distribution/package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["dependencies"]["firebase-tools"], "15.39.0")
+        self.assertEqual(package["dependencies"]["firebase-tools"], "15.40.0")
         firebase_tools = lock["packages"]["node_modules/firebase-tools"]
-        self.assertEqual(firebase_tools["version"], "15.39.0")
+        self.assertEqual(firebase_tools["version"], "15.40.0")
         self.assertEqual(firebase_tools["dependencies"]["tar"], "^7.5.21")
         self.assertEqual(lock["packages"]["node_modules/tar"]["version"], "7.5.24")
         self.assertEqual(lock["packages"]["node_modules/cross-spawn"]["version"], "7.1.2")

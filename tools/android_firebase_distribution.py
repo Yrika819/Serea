@@ -250,6 +250,34 @@ def _write_result(path: Path | None, result: str) -> None:
         path.write_text(result + "\n", encoding="utf-8")
 
 
+def _firebase_cli_environment(credentials_file: Path) -> dict[str, str]:
+    node_binary = Path(os.environ.get("FIREBASE_NODE_BIN", ""))
+    cli_home = Path(os.environ.get("FIREBASE_CLI_HOME", ""))
+    runner_temp = Path(os.environ.get("RUNNER_TEMP", ""))
+    if (
+        not node_binary.is_absolute()
+        or not node_binary.is_file()
+        or not os.access(node_binary, os.X_OK)
+        or not cli_home.is_absolute()
+        or cli_home.is_symlink()
+        or not cli_home.is_dir()
+        or not runner_temp.is_absolute()
+        or runner_temp.is_symlink()
+        or not runner_temp.is_dir()
+        or not credentials_file.is_absolute()
+        or credentials_file.is_symlink()
+        or not credentials_file.is_file()
+    ):
+        raise PipelineError("Firebase CLI runtime or WIF credentials are missing or invalid.")
+    return {
+        "PATH": os.pathsep.join((str(node_binary.parent), os.defpath)),
+        "HOME": str(cli_home),
+        "TMPDIR": str(runner_temp),
+        "CI": "true",
+        "GOOGLE_APPLICATION_CREDENTIALS": str(credentials_file),
+    }
+
+
 def distribute_apk(
     apk: Path,
     expected_sha256: str,
@@ -258,6 +286,7 @@ def distribute_apk(
     group_alias: str,
     distribution_enabled: str,
     release_notes_file: Path,
+    firebase_credentials_file: Path,
     result_file: Path | None = None,
 ) -> str:
     try:
@@ -274,8 +303,12 @@ def distribute_apk(
         if not release_notes_file.is_file():
             raise PipelineError("Firebase release notes are unavailable.")
 
+        cli_path = Path(firebase_cli)
+        if not cli_path.is_absolute() or not cli_path.is_file() or not os.access(cli_path, os.X_OK):
+            raise PipelineError("Firebase CLI executable path is missing or invalid.")
+        child_environment = _firebase_cli_environment(firebase_credentials_file)
         command = [
-            firebase_cli,
+            str(cli_path),
             "appdistribution:distribute",
             str(apk),
             "--app",
@@ -286,7 +319,9 @@ def distribute_apk(
             str(release_notes_file),
         ]
         try:
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, env=child_environment
+            )
         except OSError as error:
             _write_result(result_file, "FAILED")
             raise PipelineError("Firebase CLI could not be started.") from error
@@ -486,6 +521,7 @@ def _build_parser() -> argparse.ArgumentParser:
     deploy.add_argument("--apk", type=Path, required=True)
     deploy.add_argument("--expected-sha256", required=True)
     deploy.add_argument("--release-notes-file", type=Path, required=True)
+    deploy.add_argument("--firebase-credentials-file", type=Path, required=True)
     deploy.add_argument("--result-file", type=Path, required=True)
 
     report = subparsers.add_parser("report")
@@ -552,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get("SEREA_FIREBASE_APPROVED_TESTER_GROUP", ""),
                 os.environ.get("SEREA_FIREBASE_DISTRIBUTION_ENABLED", ""),
                 args.release_notes_file,
+                args.firebase_credentials_file,
                 args.result_file,
             )
         elif args.command == "report":

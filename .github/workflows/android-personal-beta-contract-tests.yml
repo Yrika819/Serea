@@ -19,6 +19,8 @@ on:
       - 'tools/test_android_update_compatibility.sh'
       - 'tools/test_android_update_compatibility_guard.sh'
       - 'tests/android_firebase_distribution_tests.py'
+      - 'tests/firebase_distribution_audit_tests.py'
+      - 'tools/firebase_distribution_audit.py'
 
 permissions:
   contents: read
@@ -62,7 +64,7 @@ jobs:
         working-directory: tools/firebase-distribution
         run: |
           set -euo pipefail
-          test "$(./node_modules/.bin/firebase --version)" = '15.39.0'
+          test "$(./node_modules/.bin/firebase --version)" = '15.40.0'
           ./node_modules/.bin/firebase --help > "$RUNNER_TEMP/firebase-help.txt"
           ./node_modules/.bin/firebase appdistribution:distribute --help > "$RUNNER_TEMP/firebase-appdistribution-help.txt"
           grep -F -- '--app <app_id>' "$RUNNER_TEMP/firebase-appdistribution-help.txt"
@@ -71,6 +73,11 @@ jobs:
 
       - name: Run mock Firebase and signing contract tests
         run: python3 -m unittest discover -s tests -p android_firebase_distribution_tests.py
+
+      - name: Verify read-only fail-closed dependency audit contract
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -B -m unittest discover -s tests -p firebase_distribution_audit_tests.py
 
       - name: Test update emulator guard using Mock ADB
         run: bash tools/test_android_update_compatibility_guard.sh

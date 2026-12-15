@@ -7,6 +7,7 @@ case "$method" in
   'app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume'|\
+  'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation'|\
   'app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage'|\
   'app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply'|\
@@ -179,6 +180,7 @@ expected = {
     "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume",
+    "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation",
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
     "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",

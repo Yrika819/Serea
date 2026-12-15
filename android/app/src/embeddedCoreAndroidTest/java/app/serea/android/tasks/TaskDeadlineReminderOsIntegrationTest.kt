@@ -1,12 +1,15 @@
 package app.serea.android.tasks
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Instrumentation
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -24,6 +27,7 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -273,6 +277,141 @@ class TaskDeadlineReminderOsIntegrationTest {
         }
     }
 
+    @Test fun systemTimeAndTimezoneChangesRestorePendingAlarm() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        assertEquals(
+            "This probe must run only in the disposable CI application namespace.",
+            "app.serea.android.isolated",
+            context.packageName,
+        )
+        assertEquals("System clock mutation is restricted to the API 35 CI emulator.", 35, Build.VERSION.SDK_INT)
+
+        val repository = EncryptedTaskRepository(TasksDatabase.open(context).taskDao(), KeystoreTaskCipher())
+        assertTrue(
+            "The disposable package must start with an empty synthetic task store.",
+            runBlocking { repository.list() }.isEmpty(),
+        )
+
+        val originalTimeZone = executeShellCommand(instrumentation, "getprop persist.sys.timezone")
+            .trim().ifEmpty { java.util.TimeZone.getDefault().id }
+        val replacementTimeZone = if (originalTimeZone == "Pacific/Honolulu") "Europe/London" else "Pacific/Honolulu"
+        val originalAutoTime = readGlobalSetting(instrumentation, "auto_time")
+        val originalAutoTimeZone = readGlobalSetting(instrumentation, "auto_time_zone")
+        var originalWallClockMs: Long? = null
+        var originalElapsedRealtimeMs: Long? = null
+        val tasks = mutableListOf<Task>()
+        var reminders: AndroidTaskDeadlineReminderService? = null
+        var wallClockChangeAttempted = false
+        var timeZoneChangeAttempted = false
+        var autoTimeChangeAttempted = false
+        var autoTimeZoneChangeAttempted = false
+        try {
+            if (originalAutoTime != "0") {
+                autoTimeChangeAttempted = true
+                setGlobalSetting(instrumentation, "auto_time", "0")
+            }
+            if (originalAutoTimeZone != "0") {
+                autoTimeZoneChangeAttempted = true
+                setGlobalSetting(instrumentation, "auto_time_zone", "0")
+            }
+            originalWallClockMs = System.currentTimeMillis()
+            originalElapsedRealtimeMs = SystemClock.elapsedRealtime()
+            val reminderService = AndroidTaskDeadlineReminderService(context)
+            reminders = reminderService
+            val task = createTimedTask(repository, "Synthetic system time-change deadline", secondsFromNow = 900)
+            tasks += task
+            reminderService.reconcile(runBlocking { repository.list() }, Instant.now())
+            assertTrue(
+                "The synthetic inexact alarm must be pending before system changes.",
+                taskDeadlineAlarmPending(instrumentation),
+            )
+
+            // Cancel only the system alarm while retaining the encrypted task and reminder index.
+            // This models loss of AlarmManager's one-shot state; the following changes are real
+            // system broadcasts delivered to the manifest receiver, not direct onReceive calls.
+            cancelTaskDeadlineAlarm(context, task.id)
+            assertTrue(
+                "The synthetic pending alarm must be absent before the time-change broadcast.",
+                waitUntil(10_000L) { !taskDeadlineAlarmPending(instrumentation) },
+            )
+            wallClockChangeAttempted = true
+            val shiftedWallClockMs = requireNotNull(originalWallClockMs) +
+                (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs)) - 30_000L
+            setSystemWallClock(instrumentation, shiftedWallClockMs)
+            assertTrue(
+                "The actual ACTION_TIME_CHANGED delivery must restore the pending alarm from encrypted state.",
+                waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
+            )
+
+            cancelTaskDeadlineAlarm(context, task.id)
+            assertTrue("The synthetic pending alarm must be absent before the timezone broadcast.", waitUntil(10_000L) {
+                !taskDeadlineAlarmPending(instrumentation)
+            })
+            timeZoneChangeAttempted = true
+            setSystemTimeZone(instrumentation, replacementTimeZone)
+            assertTrue(
+                "The actual ACTION_TIMEZONE_CHANGED delivery must restore the pending alarm from encrypted state.",
+                waitUntil(20_000L) {
+                    val actualTimeZone = executeShellCommand(instrumentation, "getprop persist.sys.timezone").trim()
+                    actualTimeZone == replacementTimeZone && taskDeadlineAlarmPending(instrumentation)
+                },
+            )
+        } finally {
+            try {
+                if (timeZoneChangeAttempted) {
+                    cancelTaskDeadlineAlarm(context, tasks.single().id)
+                    assertTrue("The alarm must be absent before restoring the original timezone.", waitUntil(10_000L) {
+                        !taskDeadlineAlarmPending(instrumentation)
+                    })
+                    setSystemTimeZone(instrumentation, originalTimeZone)
+                    assertTrue(
+                        "The original timezone broadcast must restore the alarm before cleanup.",
+                        waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
+                    )
+                }
+            } finally {
+                try {
+                    if (wallClockChangeAttempted) {
+                        cancelTaskDeadlineAlarm(context, tasks.single().id)
+                        assertTrue("The alarm must be absent before restoring the original clock.", waitUntil(10_000L) {
+                            !taskDeadlineAlarmPending(instrumentation)
+                        })
+                        val restoredWallClockMs = requireNotNull(originalWallClockMs) +
+                            (SystemClock.elapsedRealtime() - requireNotNull(originalElapsedRealtimeMs))
+                        setSystemWallClock(instrumentation, restoredWallClockMs)
+                        assertTrue(
+                            "The original clock broadcast must restore the alarm before cleanup.",
+                            waitUntil(20_000L) { taskDeadlineAlarmPending(instrumentation) },
+                        )
+                    }
+                } finally {
+                    try {
+                        tasks.forEach { task -> runBlocking { repository.delete(task.id, task.revision) } }
+                    } finally {
+                        try {
+                            reminders?.reconcile(runBlocking { repository.list() }, Instant.now())
+                        } finally {
+                            try {
+                                if (autoTimeZoneChangeAttempted) {
+                                    restoreGlobalSetting(instrumentation, "auto_time_zone", originalAutoTimeZone)
+                                }
+                            } finally {
+                                if (autoTimeChangeAttempted) {
+                                    restoreGlobalSetting(instrumentation, "auto_time", originalAutoTime)
+                                }
+                                assertFalse(
+                                    "Cleanup must remove the synthetic pending deadline alarm.",
+                                    taskDeadlineAlarmPending(instrumentation),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun scheduleAlarmBeforeHostPermissionRevocation() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -350,6 +489,64 @@ class TaskDeadlineReminderOsIntegrationTest {
     private fun taskDeadlineAlarmPending(instrumentation: Instrumentation): Boolean {
         val dump = executeShellCommand(instrumentation, "dumpsys alarm")
         return pendingAlarmSectionContainsAction(dump, "app.serea.android.tasks.ACTION_TASK_DEADLINE")
+    }
+
+    private fun readGlobalSetting(instrumentation: Instrumentation, name: String): String? =
+        executeShellCommand(instrumentation, "settings get global $name").trim()
+            .takeUnless { it.isEmpty() || it == "null" }
+
+    private fun setGlobalSetting(instrumentation: Instrumentation, name: String, value: String) {
+        executeShellCommand(instrumentation, "settings put global $name $value")
+        assertEquals(
+            "The disposable emulator did not apply global setting $name.",
+            value,
+            readGlobalSetting(instrumentation, name),
+        )
+    }
+
+    private fun restoreGlobalSetting(instrumentation: Instrumentation, name: String, value: String?) {
+        if (value == null) {
+            executeShellCommand(instrumentation, "settings delete global $name")
+        } else {
+            executeShellCommand(instrumentation, "settings put global $name $value")
+        }
+        assertEquals(
+            "The disposable emulator did not restore global setting $name.",
+            value,
+            readGlobalSetting(instrumentation, name),
+        )
+    }
+
+    private fun cancelTaskDeadlineAlarm(context: Context, taskId: String) {
+        val intent = Intent(context, TaskDeadlineReminderReceiver::class.java)
+            .setAction(TASK_DEADLINE_ALARM_ACTION)
+            .setData(Uri.Builder().scheme("serea").authority("task-deadline").appendPath(taskId).build())
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            0,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        ) ?: return
+        context.getSystemService(AlarmManager::class.java).cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
+    private fun setSystemWallClock(instrumentation: Instrumentation, epochMs: Long) {
+        val output = executeShellCommand(instrumentation, "cmd alarm set-time $epochMs")
+        assertTrue(
+            "The API 35 emulator did not apply cmd alarm set-time; output=${output.trim()}.",
+            waitUntil(10_000L) { abs(System.currentTimeMillis() - epochMs) <= 5_000L },
+        )
+    }
+
+    private fun setSystemTimeZone(instrumentation: Instrumentation, zoneId: String) {
+        val output = executeShellCommand(instrumentation, "cmd alarm set-time-zone $zoneId")
+        assertTrue(
+            "The API 35 emulator did not apply cmd alarm set-time-zone; output=${output.trim()}.",
+            waitUntil(15_000L) {
+                executeShellCommand(instrumentation, "getprop persist.sys.timezone").trim() == zoneId
+            },
+        )
     }
 
     private fun taskDeadlinePermissionBlockedDeliveryCount(instrumentation: Instrumentation): Int {
@@ -435,5 +632,6 @@ class TaskDeadlineReminderOsIntegrationTest {
 
     private companion object {
         const val HOST_PERMISSION_REVOKE_LOG_TAG = "SereaTaskPermRevoke"
+        const val TASK_DEADLINE_ALARM_ACTION = "app.serea.android.tasks.ACTION_TASK_DEADLINE"
     }
 }

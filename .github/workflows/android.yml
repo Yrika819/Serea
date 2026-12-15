@@ -268,6 +268,11 @@ jobs:
           - case_name: task-reminder-channel-disabled-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume
             mode: instrumentation
+          - case_name: task-reminder-system-time-timezone-reconcile
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm
+            mode: instrumentation
+            page_size_label: 4KB
+            expected_page_size: 4096
           - case_name: task-reminder-permission-revocation-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation
             mode: task-notification-permission-revoke

@@ -245,6 +245,28 @@ esac
         self.assertNotIn('expected_page_size: 16384', row)
         self.assertIn(method, (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text())
 
+    def test_system_time_and_timezone_reconcile_probe_is_a_disposable_api35_case(self):
+        workflow = (ROOT / '.github/workflows/android.yml').read_text()
+        method = (
+            'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#'
+            'systemTimeAndTimezoneChangesRestorePendingAlarm'
+        )
+        case_name = 'task-reminder-system-time-timezone-reconcile'
+        self.assertIn(f'case_name: {case_name}', workflow)
+        row = workflow.split(f'case_name: {case_name}', 1)[1].split('case_name:', 1)[0]
+        self.assertIn(f'test_method: {method}', row)
+        self.assertIn('mode: instrumentation', row)
+        self.assertIn('page_size_label: 4KB', row)
+        self.assertIn('expected_page_size: 4096', row)
+        self.assertNotIn('page_size_label: 16KB', row)
+        self.assertNotIn('expected_page_size: 16384', row)
+        probe = (ROOT / 'tools/run_android_cloud_core_probe_ci.sh').read_text()
+        self.assertIn(method, probe)
+        apk_verifier = (ROOT / 'tools/verify_cloud_core_probe_apks.py').read_text()
+        self.assertIn('systemTimeAndTimezoneChangesRestorePendingAlarm', apk_verifier)
+        runner = (ROOT / 'android/app/src/androidTest/java/app/serea/android/SereaIsolatedAndroidJUnitRunner.kt').read_text()
+        self.assertNotIn(method, runner)
+
     def test_channel_disabled_reminder_probe_uses_a_separate_alarm_quota_case(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()
         job = workflow.split('android-cloud-core-loopback:', 1)[1].split('\n  android-', 1)[0]

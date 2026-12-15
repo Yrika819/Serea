@@ -21,6 +21,8 @@ REQUIRED_METHODS = (
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
+     "systemTimeAndTimezoneChangesRestorePendingAlarm"),
+    ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "scheduleAlarmBeforeHostPermissionRevocation"),
     ("Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;",
 

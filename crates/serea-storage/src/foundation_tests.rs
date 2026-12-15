@@ -252,7 +252,7 @@ fn sqlite_full_rolls_back_write_and_recovers_after_synthetic_quota_restore() {
     };
 
     // A page quota simulates capacity exhaustion without filling the host volume.
-    let payload = vec![0x5a; 2 * 1024 * 1024];
+    let payload = vec![0x5a_u8; 2 * 1024 * 1024];
     let mut observed_sqlite_code = None;
     assert_error(
         store.transact::<()>(|tx| {

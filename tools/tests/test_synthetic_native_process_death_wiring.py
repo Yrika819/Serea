@@ -510,6 +510,10 @@ case "$*" in
         *) shift ;;
       esac
     done
+    if [[ "$phase" == "${MOCK_BROADCAST_FAILURE_PHASE:-}" && -n "${MOCK_BROADCAST_FAILURE_PHASE:-}" ]]; then
+      echo 'cmd: Failure calling service activity: Broken pipe (32)' >&2
+      exit 1
+    fi
     printf '%s\\n%s\\n%s\\n' "$phase" "$token" "$request_id" > "$MOCK_LAST_EVENT"
     if [[ "$phase" == formal-room-delete-seed ]]; then
       cat "$MOCK_PID_FILE" > "$MOCK_ROOM_SEED_PID_FILE"
@@ -558,6 +562,7 @@ esac
                 reuse_room_seed_pid: bool = False,
                 empty_final_pid: bool = False,
                 fail_phase: str = '',
+                broadcast_failure_phase: str = '',
             ) -> subprocess.CompletedProcess[str]:
                 evidence = root / label
                 evidence.mkdir()
@@ -581,6 +586,7 @@ esac
                     MOCK_REUSE_ROOM_SEED_PID='1' if reuse_room_seed_pid else '0',
                     MOCK_EMPTY_FINAL_PID='1' if empty_final_pid else '0',
                     MOCK_FAIL_PHASE=fail_phase,
+                    MOCK_BROADCAST_FAILURE_PHASE=broadcast_failure_phase,
                 )
                 (root / f'{label}.event').write_text('campaign-consume\\ntoken\\nrequest\\n')
                 return subprocess.run(
@@ -632,6 +638,21 @@ esac
             self.assertIn('IllegalStateException', receiver_log.read_text())
             self.assertNotIn('unique-16k-campaign-receiver-failure', receiver_log.read_text())
             self.assertIn('receiver failure marker', receiver_failure.stderr.lower())
+
+            previous_event_count = len(adb_log.read_text().splitlines())
+            not_delivered = run(
+                16384,
+                'broadcast-not-delivered',
+                broadcast_failure_phase='formal-outbox-verify',
+            )
+            self.assertNotEqual(not_delivered.returncode, 0)
+            self.assertIn('NOT_DELIVERED formal-outbox-verify', not_delivered.stderr)
+            failed_broadcast = root / 'broadcast-not-delivered' / 'formal-formal-outbox-verify-broadcast.txt'
+            self.assertIn('Failure calling service activity: Broken pipe', failed_broadcast.read_text())
+            events = adb_log.read_text().splitlines()[previous_event_count:]
+            verify_broadcasts = [line for line in events if 'phase formal-outbox-verify' in line]
+            self.assertEqual(len(verify_broadcasts), 1, 'an ambiguous/non-delivered verify phase must not be retried')
+            self.assertFalse((root / 'broadcast-not-delivered' / 'formal-outbox-recovery-status.txt').exists())
 
     def test_formal_process_death_16kb_matrix_uses_exact_runtime_contract(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()

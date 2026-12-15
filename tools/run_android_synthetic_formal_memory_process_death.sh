@@ -28,11 +28,19 @@ run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
 pid() { adb shell pidof "$package" 2>/dev/null | tr -d '\r' | xargs || true; }
 
 phase() {
-  local phase="$1" request_id="formal-${1}-${expected_page_size}-${run_id}" logs
+  local phase="$1" request_id="formal-${1}-${expected_page_size}-${run_id}" logs broadcast_status=0
   adb shell am broadcast -f 0x20 -n "$receiver" -a "$action" \
     --es phase "$phase" --es token "$token" --es requestId "$request_id" \
     --ei expectedPageSize "$expected_page_size" 2>&1 \
-    | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || true
+    | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || broadcast_status=$?
+  if grep -Fq 'Failure calling service activity:' "$evidence/formal-${phase}-broadcast.txt"; then
+    echo "NOT_DELIVERED $phase: Android activity service rejected the harness broadcast." >&2
+    return 1
+  fi
+  if [[ "$broadcast_status" != 0 ]]; then
+    echo "BROADCAST_DELIVERY_UNCONFIRMED $phase: adb broadcast command exited $broadcast_status; refusing to retry an ambiguous phase." >&2
+    return 1
+  fi
   for _ in $(seq 1 45); do
     logs="$(adb logcat -d -s SereaProcessDeath:V 2>/dev/null)"
     if grep -F "FAIL:$token:$phase:$request_id:" <<< "$logs" >/dev/null; then

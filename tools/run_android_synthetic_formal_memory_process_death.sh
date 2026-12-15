@@ -34,7 +34,7 @@ phase() {
     --ei expectedPageSize "$expected_page_size" 2>&1 \
     | sed "s/$token/[REDACTED]/g" > "$evidence/formal-${phase}-broadcast.txt" || broadcast_status=$?
   if grep -Fq 'Failure calling service activity:' "$evidence/formal-${phase}-broadcast.txt"; then
-    echo "NOT_DELIVERED $phase: Android activity service rejected the harness broadcast." >&2
+    echo "BROADCAST_DELIVERY_UNCONFIRMED $phase: Android activity service failed during the harness broadcast; refusing to retry an ambiguous phase." >&2
     return 1
   fi
   if [[ "$broadcast_status" != 0 ]]; then

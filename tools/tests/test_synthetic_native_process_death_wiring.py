@@ -640,19 +640,19 @@ esac
             self.assertIn('receiver failure marker', receiver_failure.stderr.lower())
 
             previous_event_count = len(adb_log.read_text().splitlines())
-            not_delivered = run(
+            delivery_unconfirmed = run(
                 16384,
-                'broadcast-not-delivered',
+                'broadcast-delivery-unconfirmed',
                 broadcast_failure_phase='formal-outbox-verify',
             )
-            self.assertNotEqual(not_delivered.returncode, 0)
-            self.assertIn('NOT_DELIVERED formal-outbox-verify', not_delivered.stderr)
-            failed_broadcast = root / 'broadcast-not-delivered' / 'formal-formal-outbox-verify-broadcast.txt'
+            self.assertNotEqual(delivery_unconfirmed.returncode, 0)
+            self.assertIn('BROADCAST_DELIVERY_UNCONFIRMED formal-outbox-verify', delivery_unconfirmed.stderr)
+            failed_broadcast = root / 'broadcast-delivery-unconfirmed' / 'formal-formal-outbox-verify-broadcast.txt'
             self.assertIn('Failure calling service activity: Broken pipe', failed_broadcast.read_text())
             events = adb_log.read_text().splitlines()[previous_event_count:]
             verify_broadcasts = [line for line in events if 'phase formal-outbox-verify' in line]
-            self.assertEqual(len(verify_broadcasts), 1, 'an ambiguous/non-delivered verify phase must not be retried')
-            self.assertFalse((root / 'broadcast-not-delivered' / 'formal-outbox-recovery-status.txt').exists())
+            self.assertEqual(len(verify_broadcasts), 1, 'an ambiguous verify phase must not be retried')
+            self.assertFalse((root / 'broadcast-delivery-unconfirmed' / 'formal-outbox-recovery-status.txt').exists())
 
     def test_formal_process_death_16kb_matrix_uses_exact_runtime_contract(self):
         workflow = (ROOT / '.github/workflows/android.yml').read_text()

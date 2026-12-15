@@ -37,6 +37,7 @@ class TaskDeadlineReminderCoordinatorTest {
         coordinator.reconcile(listOf(task), now)
         assertEquals(setOf(TaskDeadlineReminderPlanner.plan(task, now)), index.plans)
         assertEquals(listOf(TaskDeadlineReminderPlanner.plan(task, now)), backend.scheduled)
+        assertTrue(backend.orphanedNotificationRetainedIds.isEmpty())
         coordinator.reconcile(listOf(task), now)
         assertEquals("An unchanged refresh must not reset the OS alarm.", 1, backend.scheduled.size)
         coordinator.reconcile(listOf(task), now, forceReschedule = true)
@@ -97,15 +98,74 @@ class TaskDeadlineReminderCoordinatorTest {
         assertEquals(setOf(oldPlan), index.plans)
     }
 
-    private class FakeIndex(var plans: Set<TaskDeadlineReminderPlan> = emptySet()) : TaskDeadlineReminderIndex {
-        override fun read(): Set<TaskDeadlineReminderPlan> = plans.toSet()
-        override fun replace(plans: Set<TaskDeadlineReminderPlan>) { this.plans = plans.toSet() }
+    @Test fun unreadableIndexRebuildsFromCurrentTasksAndSchedulesDesiredAlarms() {
+        val index = FakeIndex(readFailure = TaskStorageUnavailableException("Synthetic corrupt index."))
+        val backend = FakeBackend()
+        val noReminderTask = task.copy(
+            id = "00000000-0000-0000-0000-000000000013", title = "No deadline",
+            dueDate = null, dueTime = null, timeZoneId = null,
+        )
+        val expectedPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(task, noReminderTask), now)
+
+        assertEquals(listOf(expectedPlan), backend.scheduled)
+        assertTrue("Unknown old task IDs must not be guessed or cancelled.", backend.cancelled.isEmpty())
+        assertEquals(listOf(setOf(task.id, noReminderTask.id)), backend.orphanedNotificationRetainedIds)
+        assertEquals(setOf(expectedPlan), index.plans)
+        assertTrue("A successful replacement must make the new index readable.", index.readFailure == null)
+    }
+
+    @Test fun duplicateTaskEntriesInIndexAreDiscardedAndRebuilt() {
+        val oldPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val duplicateIdPlan = oldPlan.copy(taskRevision = oldPlan.taskRevision + 1)
+        val index = FakeIndex(setOf(oldPlan, duplicateIdPlan))
+        val backend = FakeBackend()
+        val expectedPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(task), now)
+
+        assertEquals(listOf(expectedPlan), backend.scheduled)
+        assertEquals(setOf(expectedPlan), index.plans)
+    }
+
+    @Test fun orphanedNotificationFilterOnlyMatchesMissingOwnTaskReminders() {
+        val missingId = "00000000-0000-0000-0000-000000000014"
+        val retainedIds = setOf(task.id)
+        fun match(
+            packageName: String = "app.serea.android",
+            channelId: String? = "task_deadlines",
+            notificationId: Int = 0,
+            tag: String? = missingId,
+        ) = orphanedTaskReminderNotificationTag(
+            packageName, "app.serea.android", channelId, "task_deadlines", notificationId, 0, tag, retainedIds,
+        )
+
+        assertEquals(missingId, match())
+        assertEquals(null, match(tag = task.id))
+        assertEquals(null, match(packageName = "another.package"))
+        assertEquals(null, match(channelId = "another_channel"))
+        assertEquals(null, match(notificationId = 1))
+        assertEquals(null, match(tag = "not-a-task-id"))
+        assertEquals(null, match(tag = null))
+    }
+
+    private class FakeIndex(
+        var plans: Set<TaskDeadlineReminderPlan> = emptySet(),
+        var readFailure: TaskStorageUnavailableException? = null,
+    ) : TaskDeadlineReminderIndex {
+        override fun read(): Set<TaskDeadlineReminderPlan> = readFailure?.let { throw it } ?: plans.toSet()
+        override fun replace(plans: Set<TaskDeadlineReminderPlan>) {
+            this.plans = plans.toSet()
+            readFailure = null
+        }
     }
 
     private class FakeBackend(private val failSchedule: Boolean = false) : TaskDeadlineReminderBackend {
         val scheduled = mutableListOf<TaskDeadlineReminderPlan>()
         val cancelled = mutableListOf<String>()
         val dismissed = mutableListOf<String>()
+        val orphanedNotificationRetainedIds = mutableListOf<Set<String>>()
 
         override fun schedule(plan: TaskDeadlineReminderPlan) {
             if (failSchedule) throw IllegalStateException("Synthetic alarm failure.")
@@ -113,6 +173,9 @@ class TaskDeadlineReminderCoordinatorTest {
         }
         override fun cancel(taskId: String) { cancelled += taskId }
         override fun dismissNotification(taskId: String) { dismissed += taskId }
-        fun clear() { scheduled.clear(); cancelled.clear(); dismissed.clear() }
+        override fun dismissOrphanedNotifications(existingTaskIds: Set<String>) {
+            orphanedNotificationRetainedIds += existingTaskIds.toSet()
+        }
+        fun clear() { scheduled.clear(); cancelled.clear(); dismissed.clear(); orphanedNotificationRetainedIds.clear() }
     }
 }

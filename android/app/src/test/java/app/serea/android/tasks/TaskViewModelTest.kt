@@ -40,6 +40,7 @@ class TaskViewModelTest {
         var updateFailure: Exception? = null
         var listEntered: CompletableDeferred<Unit>? = null
         var allowList: CompletableDeferred<Unit>? = null
+        var listResponses: java.util.ArrayDeque<CompletableDeferred<List<Task>>>? = null
         var listFailure: Exception? = null
         var deleteEntered: CompletableDeferred<Unit>? = null
         var allowDelete: CompletableDeferred<Unit>? = null
@@ -66,6 +67,7 @@ class TaskViewModelTest {
         override suspend fun get(id: String): Task? = tasks[id]
         override suspend fun list(): List<Task> {
             listEntered?.complete(Unit)
+            listResponses?.pollFirst()?.let { return it.await() }
             allowList?.await()
             listFailure?.let { throw it }
             return tasks.values.toList()
@@ -117,6 +119,36 @@ class TaskViewModelTest {
             if (task.revision != revision) throw TaskConflictException()
             return task
         }
+    }
+
+    @Test fun staleListGenerationDoesNotReconcileReminderProjection() = runTest(mainDispatcher.dispatcher) {
+        val now = Instant.parse("2026-10-20T00:00:00Z")
+        val olderTask = Task(
+            id = "00000000-0000-0000-0000-000000000011", title = "Older snapshot", description = "",
+            status = TaskStatus.TODO, priority = TaskPriority.NORMAL, createdAt = now, updatedAt = now,
+        )
+        val latestTask = olderTask.copy(id = "00000000-0000-0000-0000-000000000012", title = "Latest snapshot")
+        val olderResponse = CompletableDeferred<List<Task>>()
+        val latestResponse = CompletableDeferred<List<Task>>()
+        val repository = FakeRepository().apply {
+            listResponses = java.util.ArrayDeque(listOf(olderResponse, latestResponse))
+        }
+        val reconciler = RecordingReminderReconciler()
+        val viewModel = TaskViewModel(
+            repository, clock = { now }, ioDispatcher = mainDispatcher.dispatcher, reminderReconciler = reconciler,
+        )
+        runCurrent()
+
+        viewModel.refresh()
+        runCurrent()
+        latestResponse.complete(listOf(latestTask))
+        runCurrent()
+        olderResponse.complete(listOf(olderTask))
+        runCurrent()
+
+        assertEquals(listOf(listOf(latestTask)), reconciler.reconciled)
+        assertEquals(listOf(latestTask), viewModel.state.value.tasks)
+        assertFalse(viewModel.state.value.loading)
     }
 
     @Test fun reminderReconciliationFailureIsVisibleWithoutDiscardingLoadedTasks() = runTest(mainDispatcher.dispatcher) {

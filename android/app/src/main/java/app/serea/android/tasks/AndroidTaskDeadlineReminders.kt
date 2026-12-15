@@ -41,14 +41,34 @@ internal class AndroidTaskDeadlineReminderIndex(context: Context, private val ci
     private val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     override fun read(): Set<TaskDeadlineReminderPlan> {
-        val encrypted = preferences.getString(KEY_PLANS, null) ?: return emptySet()
-        val plaintext = cipher.decrypt(CIPHER_RECORD_ID, encrypted)
-        val serialized = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-            .decode(java.nio.ByteBuffer.wrap(plaintext)).toString()
-        if (serialized.isEmpty()) return emptySet()
-        return serialized.lineSequence().map(::decode).toSet()
+        val encrypted = try {
+            preferences.getString(KEY_PLANS, null)
+        } catch (error: ClassCastException) {
+            throw invalidIndex(error)
+        } ?: return emptySet()
+        val plaintext = try {
+            cipher.decrypt(CIPHER_RECORD_ID, encrypted)
+        } catch (error: Exception) {
+            throw invalidIndex(error)
+        }
+        val serialized = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(plaintext)).toString()
+        } catch (error: java.nio.charset.CharacterCodingException) {
+            throw invalidIndex(error)
+        }
+        if (serialized.isEmpty()) throw invalidIndex()
+        val records = try {
+            serialized.lineSequence().map(::decode).toList()
+        } catch (error: TaskStorageUnavailableException) {
+            throw invalidIndex(error)
+        }
+        if (records.map(TaskDeadlineReminderPlan::taskId).toSet().size != records.size) {
+            throw invalidIndex()
+        }
+        return records.toSet()
     }
 
     override fun replace(plans: Set<TaskDeadlineReminderPlan>) {
@@ -65,21 +85,48 @@ internal class AndroidTaskDeadlineReminderIndex(context: Context, private val ci
 
     private fun decode(value: String): TaskDeadlineReminderPlan {
         val parts = value.split('|')
-        require(parts.size == 3) { "Invalid task reminder index." }
+        if (parts.size != 3) throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
         try { TaskValidation.validateId(parts[0]) } catch (_: InvalidTaskException) {
             throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
         }
         val revision = parts[1].toLongOrNull()?.takeIf { it > 0 }
             ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid revision.")
-        val triggerAt = parts[2].toLongOrNull()
+        val triggerAt = parts[2].toLongOrNull()?.takeIf { it > 0 }
             ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid deadline.")
         return TaskDeadlineReminderPlan(parts[0], revision, triggerAt)
     }
+
+    private fun invalidIndex(cause: Exception? = null) =
+        TaskStorageUnavailableException("Saved task reminder index is invalid; rebuild it from current tasks.", cause)
+            .also { Log.w("SereaTaskReminder", "Saved task reminder index is invalid; rebuilding from current tasks.") }
 
     private companion object {
         const val PREFS_NAME = "task_deadline_reminder_index"
         const val KEY_PLANS = "plans"
         const val CIPHER_RECORD_ID = "task-deadline-reminder-index-v1"
+    }
+}
+
+internal fun orphanedTaskReminderNotificationTag(
+    packageName: String,
+    expectedPackageName: String,
+    channelId: String?,
+    expectedChannelId: String,
+    notificationId: Int,
+    expectedNotificationId: Int,
+    tag: String?,
+    existingTaskIds: Set<String>,
+): String? {
+    if (packageName != expectedPackageName || channelId != expectedChannelId ||
+        notificationId != expectedNotificationId
+    ) return null
+    val taskId = tag ?: return null
+    if (taskId in existingTaskIds) return null
+    return try {
+        TaskValidation.validateId(taskId)
+        taskId
+    } catch (_: InvalidTaskException) {
+        null
     }
 }
 
@@ -106,6 +153,33 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
         notifications.cancel(taskId, NOTIFICATION_ID)
     }
 
+    override fun dismissOrphanedNotifications(existingTaskIds: Set<String>) {
+        val orphanedTags = try {
+            notifications.activeNotifications.mapNotNull { notification ->
+                orphanedTaskReminderNotificationTag(
+                    notification.packageName,
+                    appContext.packageName,
+                    notification.notification.channelId,
+                    TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                    notification.id,
+                    NOTIFICATION_ID,
+                    notification.tag,
+                    existingTaskIds,
+                )
+            }.distinct()
+        } catch (_: Exception) {
+            Log.w(TAG, "Active task reminder state could not be reconciled after index recovery.")
+            return
+        }
+        orphanedTags.forEach { taskId ->
+            try {
+                notifications.cancel(taskId, NOTIFICATION_ID)
+            } catch (_: Exception) {
+                Log.w(TAG, "An orphaned task reminder notification could not be cancelled after index recovery.")
+            }
+        }
+    }
+
     private fun alarmPendingIntent(taskId: String, revision: Long, triggerAt: Long, create: Boolean): PendingIntent? {
         val intent = Intent(appContext, TaskDeadlineReminderReceiver::class.java)
             .setAction(ACTION_TASK_DEADLINE)
@@ -123,6 +197,7 @@ private class AndroidTaskDeadlineReminderBackend(context: Context) : TaskDeadlin
         const val EXTRA_TASK_REVISION = "task_revision"
         const val EXTRA_TRIGGER_AT = "trigger_at"
         const val NOTIFICATION_ID = 0
+        const val TAG = "SereaTaskReminder"
     }
 }
 

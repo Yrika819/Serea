@@ -54,6 +54,7 @@ interface TaskDeadlineReminderBackend {
     fun schedule(plan: TaskDeadlineReminderPlan)
     fun cancel(taskId: String)
     fun dismissNotification(taskId: String)
+    fun dismissOrphanedNotifications(existingTaskIds: Set<String>) = Unit
 }
 
 /**
@@ -70,9 +71,23 @@ class TaskDeadlineReminderCoordinator(
     override fun reconcile(tasks: List<Task>, now: Instant, forceReschedule: Boolean) = synchronized(LOCK) {
         val currentById = tasks.associateBy(Task::id)
         require(currentById.size == tasks.size) { "Task repository returned duplicate IDs." }
-        val oldPlans = index.read()
+        // The alarm index is disposable scheduling metadata; the encrypted task snapshot is
+        // authoritative. If the index cannot be read or is ambiguous, rebuild it from that snapshot.
+        // Unknown stale one-shot PendingIntents are harmless: delivery re-reads task status/revision/deadline.
+        // Recovery also removes visible task notifications whose IDs are absent from the authoritative snapshot.
+        var indexRecovered = false
+        val oldPlans = try {
+            index.read().also { plans ->
+                if (plans.associateBy(TaskDeadlineReminderPlan::taskId).size != plans.size) {
+                    throw TaskStorageUnavailableException("Saved task reminder index is ambiguous.")
+                }
+            }
+        } catch (_: TaskStorageUnavailableException) {
+            indexRecovered = true
+            emptySet()
+        }
         val oldById = oldPlans.associateBy(TaskDeadlineReminderPlan::taskId)
-        require(oldById.size == oldPlans.size) { "Reminder index returned duplicate task IDs." }
+        if (indexRecovered) backend.dismissOrphanedNotifications(currentById.keys)
         val desired = tasks.mapNotNull { TaskDeadlineReminderPlanner.plan(it, now) }
             .associateBy(TaskDeadlineReminderPlan::taskId)
         val retained = linkedMapOf<String, TaskDeadlineReminderPlan>()

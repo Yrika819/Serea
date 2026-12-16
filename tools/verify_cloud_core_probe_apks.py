@@ -24,6 +24,8 @@ REQUIRED_METHODS = (
      "systemTimeAndTimezoneChangesRestorePendingAlarm"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "scheduleAlarmBeforeHostPermissionRevocation"),
+    ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
+     "seedSyntheticAlarmForHostReboot"),
     ("Lapp/serea/android/EmbeddedCoreCloudChatIntegrationTest;",
 
      "fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage"),

@@ -109,6 +109,10 @@ Class descriptor  : 'Lapp/serea/android/OtherTest;'
         self.assertIn(method, METHODS)
         self.assertIn(cancellation_method, METHODS)
         self.assertIn(task_delivery_method, METHODS)
+        self.assertIn(
+            "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#seedSyntheticAlarmForHostReboot",
+            METHODS,
+        )
         require_exact_method(
             """
 Class descriptor  : 'Lapp/serea/android/core/EmbeddedCoreAdapterTest;'

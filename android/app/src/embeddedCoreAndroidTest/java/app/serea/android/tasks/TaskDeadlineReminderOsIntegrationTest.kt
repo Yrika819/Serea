@@ -441,6 +441,57 @@ class TaskDeadlineReminderOsIntegrationTest {
         }
     }
 
+    @Test fun seedSyntheticAlarmForHostReboot() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        assertEquals(
+            "This probe must run only in the disposable CI application namespace.",
+            "app.serea.android.isolated",
+            context.packageName,
+        )
+        assertEquals("The host reboot probe is restricted to API 35.", 35, Build.VERSION.SDK_INT)
+
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        assertNull(notificationManager.getNotificationChannel(TASK_DEADLINE_NOTIFICATION_CHANNEL))
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, permission)
+        }
+        assertTrue(notificationManager.areNotificationsEnabled())
+        notificationManager.createNotificationChannel(
+            NotificationChannel(
+                TASK_DEADLINE_NOTIFICATION_CHANNEL,
+                "Synthetic reboot recovery test",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
+
+        val repository = EncryptedTaskRepository(TasksDatabase.open(context).taskDao(), KeystoreTaskCipher())
+        assertTrue(
+            "The private synthetic task database must be empty before seed.",
+            runBlocking { repository.list() }.isEmpty(),
+        )
+        val task = createTimedTask(repository, "Synthetic reboot recovery deadline", secondsFromNow = 3600)
+        AndroidTaskDeadlineReminderService(context).reconcile(runBlocking { repository.list() }, Instant.now())
+
+        val taskIntent = Intent(context, TaskDeadlineReminderReceiver::class.java)
+            .setAction(TASK_DEADLINE_ALARM_ACTION)
+            .setData(Uri.Builder().scheme("serea").authority("task-deadline").appendPath(task.id).build())
+        assertNotNull(
+            "The seed must create a PendingIntent bound to the persisted task ID.",
+            PendingIntent.getBroadcast(
+                context,
+                0,
+                taskIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            ),
+        )
+        assertTrue("The one-shot inexact alarm must be pending before the host reboot.", taskDeadlineAlarmPending(instrumentation))
+        Log.i(HOST_REBOOT_LOG_TAG, "TASK_PREPARED_ID=${task.id};TASK_REVISION=${task.revision}")
+        // Deliberately leave the synthetic encrypted task, channel and alarm for the host's
+        // actual adb reboot. The orchestrator uninstalls only this fresh isolated package.
+    }
+
     @Test fun scheduleAlarmBeforeHostPermissionRevocation() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -681,6 +732,7 @@ class TaskDeadlineReminderOsIntegrationTest {
 
     private companion object {
         const val HOST_PERMISSION_REVOKE_LOG_TAG = "SereaTaskPermRevoke"
+        const val HOST_REBOOT_LOG_TAG = "SereaTaskReboot"
         const val TASK_DEADLINE_ALARM_ACTION = "app.serea.android.tasks.ACTION_TASK_DEADLINE"
     }
 }

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+serial="${1:?emulator serial required}"
+target_package="${2:?target package required}"
+test_package="${3:?instrumentation package required}"
+runner="${4:?instrumentation runner required}"
+seed_method="${5:?exact seed test method required}"
+campaign_token="${6:?campaign token required}"
+evidence="${7:?evidence directory required}"
+expected_seed='app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#seedSyntheticAlarmForHostReboot'
+action='app.serea.android.tasks.ACTION_TASK_DEADLINE'
+
+[[ "${GITHUB_ACTIONS:-}" == true && "${SEREA_DISPOSABLE_CI_EMULATOR:-}" == 1 ]]
+[[ "$serial" =~ ^emulator-[0-9]+$ ]]
+[[ "$target_package" == 'app.serea.android.isolated' ]]
+[[ "$test_package" == 'app.serea.android.isolated.test' ]]
+[[ "$runner" == 'app.serea.android.SereaIsolatedAndroidJUnitRunner' ]]
+[[ "$seed_method" == "$expected_seed" ]]
+[[ "$campaign_token" =~ ^[A-Za-z0-9-]{1,120}$ ]]
+mkdir -p "$evidence"
+
+api="$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')"
+page_size="$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')"
+[[ "$api" == 35 && "$page_size" == 4096 ]]
+printf 'api=%s\npage_size_bytes=%s\nserial=%s\n' "$api" "$page_size" "$serial" > "$evidence/task-boot-preflight.txt"
+
+set +e
+adb -s "$serial" shell am instrument -w \
+  -e sereaCampaignToken "$campaign_token" \
+  -e listener app.serea.android.SereaInstrumentationLifecycleListener \
+  -e class "$seed_method" "${test_package}/${runner}" \
+  > "$evidence/task-boot-seed-instrumentation.txt" 2>&1
+seed_status=$?
+set -e
+if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \
+  "$seed_status" "$evidence/task-boot-seed-instrumentation.txt"; then
+  echo "Exact task alarm seed did not report exactly one passing test: $seed_method" >&2
+  exit 1
+fi
+
+seed_log="$(adb -s "$serial" logcat -d -s SereaTaskReboot:I 2>&1 | tr -d '\r')"
+printf '%s\n' "$seed_log" > "$evidence/task-boot-seed-marker.txt"
+mapfile -t task_ids < <(grep -Eo 'TASK_PREPARED_ID=[A-Za-z0-9_-]+' <<< "$seed_log" | sed 's/^TASK_PREPARED_ID=//')
+[[ "${#task_ids[@]}" -eq 1 && "${task_ids[0]}" =~ ^[A-Za-z0-9_-]{1,64}$ ]]
+task_id="${task_ids[0]}"
+identity="serea://task-deadline/$task_id"
+
+# Instrumentation runners may mark the target package stopped on exit. Clear only
+# that state on the fresh synthetic package, without starting an Activity, so the
+# system can deliver its real BOOT_COMPLETED manifest broadcast.
+adb -s "$serial" shell cmd package set-stopped-state "$target_package" false \
+  > "$evidence/package-stopped-state.txt" 2>&1
+package_state="$(adb -s "$serial" shell dumpsys package "$target_package" | tr -d '\r')"
+printf '%s\n' "$package_state" > "$evidence/package-state-before-reboot.txt"
+grep -q 'stopped=false' "$evidence/package-state-before-reboot.txt"
+
+adb -s "$serial" shell dumpsys alarm > "$evidence/pre-reboot-pending-alarm.txt" 2>&1
+python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --identity "$identity" --expect-count 1 \
+  < "$evidence/pre-reboot-pending-alarm.txt"
+pre_uptime="$(adb -s "$serial" shell cat /proc/uptime | awk 'NR==1 {print $1}')"
+[[ "$pre_uptime" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+activity_before="$(adb -s "$serial" shell dumpsys activity activities 2>&1 | tr -d '\r')"
+printf '%s\n' "$activity_before" > "$evidence/activity-before-reboot.txt"
+if grep -E 'mResumedActivity|topResumedActivity' <<< "$activity_before" | grep -Fq "$target_package"; then
+  echo 'The isolated app had a foreground activity before the reboot probe.' >&2
+  exit 1
+fi
+
+wait_for_adb_reconnected() {
+  local phase="$1" deadline=$((SECONDS + 180)) stable=0 state sdk qemu page
+  while (( SECONDS < deadline )); do
+    timeout 8s adb -s "$serial" wait-for-device >/dev/null 2>&1 || true
+    state="$(timeout 5s adb -s "$serial" get-state 2>/dev/null | tr -d '\r' || true)"
+    sdk="$(timeout 5s adb -s "$serial" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' || true)"
+    qemu="$(timeout 5s adb -s "$serial" shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r' || true)"
+    page="$(timeout 5s adb -s "$serial" shell getconf PAGE_SIZE 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$state" == device && "$sdk" == 35 && "$qemu" == 1 && "$page" == 4096 ]]; then
+      stable=$((stable + 1))
+      if (( stable >= 3 )); then
+        printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\npage_size_bytes=%s\nstable_samples=%s\n' "$phase" "$state" "$sdk" "$qemu" "$page" "$stable" > "$evidence/adb-state-${phase}.txt"
+        return 0
+      fi
+    else
+      stable=0
+    fi
+    sleep 2
+  done
+  printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\npage_size_bytes=%s\n' "$phase" "${state:-unknown}" "${sdk:-unknown}" "${qemu:-unknown}" "${page:-unknown}" > "$evidence/adb-state-${phase}.txt"
+  echo "ADB did not reconnect to the expected API 35/4KB emulator during $phase." >&2
+  return 1
+}
+
+wait_for_stable_boot() {
+  local phase="$1" deadline=$((SECONDS + 180)) stable=0 state sdk qemu completed user_unlocked page
+  while (( SECONDS < deadline )); do
+    timeout 8s adb -s "$serial" wait-for-device >/dev/null 2>&1 || true
+    state="$(timeout 5s adb -s "$serial" get-state 2>/dev/null | tr -d '\r' || true)"
+    sdk="$(timeout 5s adb -s "$serial" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' || true)"
+    qemu="$(timeout 5s adb -s "$serial" shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r' || true)"
+    completed="$(timeout 5s adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+    page="$(timeout 5s adb -s "$serial" shell getconf PAGE_SIZE 2>/dev/null | tr -d '\r' || true)"
+    user_unlocked="$(timeout 5s adb -s "$serial" shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$state" == device && "$sdk" == 35 && "$qemu" == 1 && "$completed" == 1 && "$page" == 4096 && "$user_unlocked" == true ]]; then
+      stable=$((stable + 1))
+      if (( stable >= 3 )); then
+        printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_unlocked=%s\npage_size_bytes=%s\nstable_samples=%s\n' \
+          "$phase" "$state" "$sdk" "$qemu" "$completed" "$user_unlocked" "$page" "$stable" \
+          > "$evidence/boot-state-${phase}.txt"
+        return 0
+      fi
+    else
+      stable=0
+    fi
+    sleep 2
+  done
+  printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_unlocked=%s\npage_size_bytes=%s\n' \
+    "$phase" "${state:-unknown}" "${sdk:-unknown}" "${qemu:-unknown}" \
+    "${completed:-unknown}" "${user_unlocked:-unknown}" "${page:-unknown}" \
+    > "$evidence/boot-state-${phase}.txt"
+  echo "The emulator did not reach three stable, unlocked API 35/4KB boot samples during $phase." >&2
+  return 1
+}
+
+set +e
+timeout 15s adb -s "$serial" reboot > "$evidence/adb-reboot-command.txt" 2>&1
+reboot_status=$?
+set -e
+if [[ "$reboot_status" -ne 0 && "$reboot_status" -ne 124 ]] && ! grep -Eiq 'device offline|device .*not found|connection.*closed|closed' "$evidence/adb-reboot-command.txt"; then
+  echo 'adb reboot failed for a reason other than its expected transport disconnect.' >&2
+  exit 1
+fi
+wait_for_adb_reconnected after-reboot
+source "$GITHUB_WORKSPACE/tools/android_emulator_lifecycle.sh"
+if ! serea_restart_adbd_and_require_root "$serial" "$evidence/adb-root-after-reboot.txt" 5; then
+  cat "$evidence/adb-root-after-reboot.txt" >&2
+  exit 1
+fi
+# A reboot resets the ephemeral guest firewall. Restore the exact loopback-only rules
+# before any post-reboot test action; never permit provider/network egress.
+for firewall in iptables ip6tables; do
+  if ! adb -s "$serial" shell "$firewall" -C OUTPUT -j REJECT; then
+    adb -s "$serial" shell "$firewall" -I OUTPUT 1 -j REJECT
+  fi
+  if ! adb -s "$serial" shell "$firewall" -C OUTPUT -o lo -j ACCEPT; then
+    adb -s "$serial" shell "$firewall" -I OUTPUT 1 -o lo -j ACCEPT
+  fi
+  rules="$(adb -s "$serial" shell "$firewall" -S OUTPUT | tr -d '\r')"
+  printf '%s\n' "$rules" > "$evidence/${firewall}-output-after-reboot.txt"
+  first_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '1p')"
+  second_rule="$(printf '%s\n' "$rules" | grep '^-A OUTPUT' | sed -n '2p')"
+  [[ "$first_rule" == '-A OUTPUT -o lo -j ACCEPT' ]]
+  case "$second_rule" in
+    '-A OUTPUT -j REJECT'|\
+    '-A OUTPUT -j REJECT --reject-with icmp-port-unreachable'|\
+    '-A OUTPUT -j REJECT --reject-with icmp6-port-unreachable') ;;
+    *) echo "Unexpected $firewall post-reboot OUTPUT rule order: $first_rule / $second_rule" >&2; exit 1 ;;
+  esac
+done
+wait_for_stable_boot after-root-firewall
+
+post_uptime="$(adb -s "$serial" shell cat /proc/uptime | awk 'NR==1 {print $1}')"
+[[ "$post_uptime" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+if ! awk -v before="$pre_uptime" -v after="$post_uptime" 'BEGIN { exit !(after < before) }'; then
+  echo 'The post-reboot uptime did not reset below its pre-reboot value.' >&2
+  exit 1
+fi
+printf 'pre_reboot_uptime_seconds=%s\npost_reboot_uptime_seconds=%s\nactual_reboot_verified=true\n' \
+  "$pre_uptime" "$post_uptime" > "$evidence/uptime-reboot-proof.txt"
+
+# Read alarm state and foreground activity before any post-boot app launch.
+# The one-use campaign marker is consumed by the seed run; do not re-run instrumentation.
+activity_after="$(adb -s "$serial" shell dumpsys activity activities 2>&1 | tr -d '\r')"
+printf '%s\n' "$activity_after" > "$evidence/activity-after-reboot-before-alarm-proof.txt"
+if grep -E 'mResumedActivity|topResumedActivity' <<< "$activity_after" | grep -Fq "$target_package"; then
+  echo 'An isolated app activity was in the foreground before the alarm proof; refusing to count launch-based recovery.' >&2
+  exit 1
+fi
+
+alarm_deadline=$((SECONDS + 120))
+restored=0
+while (( SECONDS < alarm_deadline )); do
+  adb -s "$serial" shell dumpsys alarm > "$evidence/post-reboot-pending-alarm.txt" 2>&1
+  if python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --identity "$identity" --expect-count 1 \
+    < "$evidence/post-reboot-pending-alarm.txt" > "$evidence/post-reboot-alarm-parse.txt" 2>&1; then
+    restored=1
+    break
+  fi
+  sleep 2
+done
+[[ "$restored" == 1 ]] || {
+  cat "$evidence/post-reboot-alarm-parse.txt" >&2
+  echo 'BOOT_COMPLETED did not restore the task-ID-bound pending alarm before any app launch.' >&2
+  exit 1
+}
+
+notification_dump="$(timeout 15s adb -s "$serial" shell dumpsys notification 2>&1 | tr -d '\r')"
+[[ -n "$notification_dump" ]] || {
+  echo 'NotificationManager returned no state for the post-reboot synthetic task check.' >&2
+  exit 1
+}
+notification_lines="$(wc -l <<< "$notification_dump" | tr -d '[:space:]')"
+notification_state_evidence="$evidence/notification-state-after-reboot-before-app-launch.txt"
+if grep -Fq "tag=$task_id" <<< "$notification_dump"; then
+  printf 'query=dumpsys_notification\ntask_id=%s\nactive_task_tag_match=true\n' "$task_id" > "$notification_state_evidence"
+  echo 'A notification for the future synthetic task was unexpectedly active after reboot.' >&2
+  exit 1
+fi
+printf 'query=dumpsys_notification\nquery_succeeded=true\noutput_lines=%s\ntask_id=%s\nactive_task_tag_matches=0\n' "$notification_lines" "$task_id" > "$notification_state_evidence"
+printf 'result=PASS\nactual_adb_reboot=true\nboot_receiver_alarm_restored_before_app_launch=true\nuser_0_unlocked=true\napp_activity_launched_before_alarm_proof=false\nnotification_active_for_task=false\npage_size_bytes=4096\ntask_id=%s\ncleanup=parent-harness-uninstall\n' \
+  "$task_id" > "$evidence/task-boot-reconcile-result.txt"

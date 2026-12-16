@@ -276,6 +276,11 @@ jobs:
           - case_name: task-reminder-permission-revocation-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#scheduleAlarmBeforeHostPermissionRevocation
             mode: task-notification-permission-revoke
+          - case_name: task-reminder-boot-reconcile-os
+            test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#seedSyntheticAlarmForHostReboot
+            mode: task-notification-boot-reconcile
+            page_size_label: 4KB
+            expected_page_size: 4096
           - case_name: joined-chat-memory-16k
             test_method: app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply
             mode: instrumentation
@@ -580,6 +585,11 @@ jobs:
         run: python3 -m unittest discover -s tests -p android_instrumentation_results_tests.py
       - name: Android emulator campaign script regression tests
         run: python3 -m unittest discover -s tests -p android_emulator_workflow_tests.py
+      - name: Task boot-reconciliation host contract regression tests
+        run: |
+          python3 -B -m unittest discover -s tests -p 'test_android_pending_alarm.py'
+          python3 -B -m unittest discover -s tests -p 'test_task_boot_recovery_workflow.py'
+          python3 -B -m unittest discover -s tests -p 'test_cloud_core_ci_artifacts.py'
       - name: Synthetic native process-death guard regression tests
         run: python3 -m unittest discover -s tools/tests -p test_synthetic_native_process_death_wiring.py
       - name: Android package runtime permission state parser tests

@@ -35,7 +35,9 @@ class TaskBootRecoveryWorkflowTests(unittest.TestCase):
         self.assertIn("serea_restart_adbd_and_require_root", script)
         self.assertIn("android_pending_alarm.py", script)
         self.assertEqual(2, script.count("--expect-count 1"))
-        self.assertIn('cmd package set-stopped-state "$target_package" false', script)
+        self.assertNotIn("set-stopped-state", script)
+        self.assertIn('dumpsys package "$target_package"', script)
+        self.assertIn("grep -q 'stopped=false'", script)
         self.assertIn("serea://task-deadline/$task_id", script)
         isolated_runner = (
             ROOT

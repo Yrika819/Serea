@@ -46,11 +46,9 @@ mapfile -t task_ids < <(grep -Eo 'TASK_PREPARED_ID=[A-Za-z0-9_-]+' <<< "$seed_lo
 task_id="${task_ids[0]}"
 identity="serea://task-deadline/$task_id"
 
-# Instrumentation runners may mark the target package stopped on exit. Clear only
-# that state on the fresh synthetic package, without starting an Activity, so the
-# system can deliver its real BOOT_COMPLETED manifest broadcast.
-adb -s "$serial" shell cmd package set-stopped-state "$target_package" false \
-  > "$evidence/package-stopped-state.txt" 2>&1
+# Confirm the seed instrumentation left the isolated target package started, so
+# the system can deliver its real BOOT_COMPLETED manifest broadcast. Avoid relying
+# on package-manager shell subcommands that are unavailable on the CI API image.
 package_state="$(adb -s "$serial" shell dumpsys package "$target_package" | tr -d '\r')"
 printf '%s\n' "$package_state" > "$evidence/package-state-before-reboot.txt"
 grep -q 'stopped=false' "$evidence/package-state-before-reboot.txt"

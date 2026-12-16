@@ -64,9 +64,10 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             // #region agent log
             probe.stage("fixture-seed", "start")
             // #endregion
-            seedSyntheticMemoryManagementFixture(coreHandle)
+            val seedGeneration = seedSyntheticMemoryManagementFixture(coreHandle)
+            assertTrue("Synthetic memory fixture must advance its generation.", seedGeneration > 0)
             // #region agent log
-            probe.stage("fixture-seed", "returned")
+            probe.stage("fixture-seed", "returned", resultKind = "generation:$seedGeneration")
             // #endregion
             // #region agent log
             probe.stage("compose-mount", "start")
@@ -79,10 +80,21 @@ class SyntheticMemoryManagementNativeIntegrationTest {
             // #region agent log
             probe.stage("initial-state-wait", "start")
             // #endregion
-            compose.waitUntil(10_000) {
-                val ready = controller.state.value as? MemoryManagementUiState.Ready
-                ready?.snapshot?.records?.size == 2
-            }
+            val initialStateWaitFailure = runCatching {
+                compose.waitUntil(10_000) {
+                    val ready = controller.state.value as? MemoryManagementUiState.Ready
+                    ready?.snapshot?.records?.size == 2
+                }
+            }.exceptionOrNull()
+            val observedState = controller.state.value
+            val observedReady = observedState as? MemoryManagementUiState.Ready
+            assertTrue(
+                "Expected two synthetic memory records; observedState=${observedState.javaClass.simpleName}, " +
+                    "recordCount=${observedReady?.snapshot?.records?.size}, " +
+                    "generation=${observedReady?.snapshot?.generation}, " +
+                    "waitFailure=${initialStateWaitFailure?.javaClass?.simpleName}",
+                initialStateWaitFailure == null,
+            )
             // #region agent log
             probe.stateCheckpoint("initial-state", controller.state.value)
             // #endregion

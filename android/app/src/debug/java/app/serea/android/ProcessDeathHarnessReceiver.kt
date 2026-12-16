@@ -7,6 +7,7 @@ import android.os.Build
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import androidx.lifecycle.viewModelScope
 import app.serea.android.KeystoreAesGcm
 import app.serea.android.tasks.EncryptedTaskRepository
 import app.serea.android.tasks.TaskDraft
@@ -14,7 +15,11 @@ import app.serea.android.tasks.TaskPriority
 import app.serea.android.tasks.TaskStatus
 import app.serea.android.tasks.TasksDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 
@@ -34,7 +39,9 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
                 check(intent.action == ACTION) { "Unsupported harness action" }
                 validateTargetPackage(context, phase)
                 validateDisposableDevice()
-                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) validateFormalMemoryProcessDeathDevice()
+                if (phase in FORMAL_MEMORY_PROCESS_DEATH_PHASES) {
+                    validateFormalMemoryProcessDeathDevice(intent.getIntExtra(EXPECTED_PAGE_SIZE_EXTRA, -1))
+                }
                 if (phase == "local-model-consent-seed") {
                     operation = "seed ephemeral fake local-model consent"
                     seedLocalModelConsent(context)
@@ -177,12 +184,15 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun validateFormalMemoryProcessDeathDevice() {
+    private fun validateFormalMemoryProcessDeathDevice(expectedPageSize: Int) {
         check(Build.VERSION.SDK_INT == 35) {
             "Formal Memory process-death phases require the disposable API 35 emulator"
         }
-        check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) {
-            "Formal Memory process-death phases require a 4 KB page-size emulator"
+        check(expectedPageSize == 4096 || expectedPageSize == 16384) {
+            "Formal Memory process-death phases require an explicitly selected 4 KB or 16 KB page size"
+        }
+        check(Os.sysconf(OsConstants._SC_PAGESIZE) == expectedPageSize.toLong()) {
+            "Formal Memory process-death page size does not match the host-attested page size"
         }
     }
 
@@ -454,7 +464,10 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         UsageRepository(database.usageDao()) { base }.reserve("process-death-usage-$token", 30)
         // A database read completes before the external force-stop boundary.
         check(repository.get("process-death-complete")?.messages?.size == 2)
-        if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox(context, token, base)
+        if (context.packageName == ISOLATED_PACKAGE) {
+            prepareSyntheticLongHistories(context, repository, token, base)
+            prepareSyntheticOutbox(context, token, base)
+        }
     }
 
     private suspend fun verify(context: Context, repository: ConversationRepository, token: String, stage: (String) -> Unit) {
@@ -462,8 +475,26 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         val completed = checkNotNull(repository.get("process-death-complete"))
         check(completed.messages.map { it.id } == listOf("pd-user", "pd-assistant"))
         check(completed.messages.last().text == "completed answer")
+        // MainActivity recovery runs asynchronously after the launcher becomes visible. Poll the
+        // durable repository state instead of racing that startup work with a fixed host sleep.
+        stage("wait for pending history recovery")
+        var recoveredPending: StoredConversation? = null
+        withTimeout(30_000L) {
+            while (recoveredPending == null) {
+                val conversation = repository.get("process-death-pending")
+                val pendingMessage = conversation?.messages?.singleOrNull()
+                if (conversation != null && pendingMessage?.let {
+                        it.id == "pd-pending" && it.status == "OUTCOME_UNKNOWN"
+                    } == true
+                ) {
+                    recoveredPending = conversation
+                } else {
+                    delay(100L)
+                }
+            }
+        }
+        val pending = checkNotNull(recoveredPending)
         stage("verify pending history")
-        val pending = checkNotNull(repository.get("process-death-pending"))
         check(pending.messages.count { it.id == "pd-pending" } == 1)
         // MainActivity startup must have converted the orphan and never retried it.
         check(pending.messages.single().status == "OUTCOME_UNKNOWN")
@@ -480,8 +511,102 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         check(usage.snapshot().uncertainRequests >= 1)
         check(SereaHistoryDatabase.open(context).usageDao().reservation("process-death-usage-$token")?.state == "OUTCOME_UNKNOWN")
         if (context.packageName == ISOLATED_PACKAGE) {
+            stage("verify long Chat histories after process restart")
+            verifySyntheticLongHistories(context, repository, token)
+            stage("verify ChatViewModel restoration and conversation separation")
+            verifySyntheticLongHistoryViewModel(repository, token)
             stage("verify synthetic outbox recovery")
             verifySyntheticOutbox(context, token)
+        }
+    }
+
+    private fun syntheticLongHistoryIds(token: String): List<String> {
+        val suffix = java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8)).toString()
+        return (0 until LONG_HISTORY_CONVERSATIONS).map { index -> "synthetic-long-$suffix-$index" }
+    }
+
+    private suspend fun prepareSyntheticLongHistories(
+        context: Context,
+        repository: ConversationRepository,
+        token: String,
+        base: Long,
+    ) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val suffix = java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8)).toString()
+        syntheticLongHistoryIds(token).forEachIndexed { conversationIndex, conversationId ->
+            check(repository.get(conversationId) == null) { "Refusing to replace a synthetic long-history conversation" }
+            val createdAt = base - 100_000L + conversationIndex * 10_000L
+            repository.create(conversationId, "Synthetic long history $conversationIndex", now = createdAt)
+            repeat(LONG_HISTORY_MESSAGES / 2) { turn ->
+                val timestamp = createdAt + turn * 2L
+                val userText = "synthetic-long-history-$suffix-$conversationIndex-$turn-user"
+                val assistantText = "synthetic-long-history-$suffix-$conversationIndex-$turn-assistant"
+                repository.addMessage(StoredMessage(
+                    "long-user-$suffix-$conversationIndex-$turn", conversationId, MessageRole.USER, userText,
+                    DataClassification.PUBLIC, timestamp, "COMPLETED", DataOrigin.USER_AUTHORED,
+                ))
+                repository.addMessage(StoredMessage(
+                    "long-assistant-$suffix-$conversationIndex-$turn", conversationId, MessageRole.ASSISTANT,
+                    assistantText, DataClassification.PUBLIC, timestamp + 1L, "COMPLETED", DataOrigin.MODEL_OUTPUT,
+                ))
+            }
+        }
+        val database = SereaHistoryDatabase.open(context)
+        val first = checkNotNull(database.historyDao().messages(syntheticLongHistoryIds(token).first()).firstOrNull())
+        check(!first.encryptedBody.contains("synthetic-long-history")) {
+            "Synthetic long Chat history was stored outside the encrypted body contract"
+        }
+    }
+
+    private suspend fun verifySyntheticLongHistories(
+        context: Context,
+        repository: ConversationRepository,
+        token: String,
+    ) {
+        check(context.packageName == ISOLATED_PACKAGE)
+        val suffix = java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8)).toString()
+        val ids = syntheticLongHistoryIds(token)
+        check(repository.list().count { it.id in ids } == LONG_HISTORY_CONVERSATIONS)
+        ids.forEachIndexed { conversationIndex, conversationId ->
+            val conversation = checkNotNull(repository.get(conversationId))
+            check(conversation.messages.size == LONG_HISTORY_MESSAGES)
+            conversation.messages.forEachIndexed { messageIndex, message ->
+                val turn = messageIndex / 2
+                val isUser = messageIndex % 2 == 0
+                val role = if (isUser) MessageRole.USER else MessageRole.ASSISTANT
+                val kind = if (isUser) "user" else "assistant"
+                val origin = if (isUser) DataOrigin.USER_AUTHORED else DataOrigin.MODEL_OUTPUT
+                check(message.id == "long-$kind-$suffix-$conversationIndex-$turn")
+                check(message.conversationId == conversationId && message.role == role && message.origin == origin)
+                check(message.status == "COMPLETED")
+                check(message.text == "synthetic-long-history-$suffix-$conversationIndex-$turn-$kind")
+            }
+        }
+    }
+
+    private suspend fun verifySyntheticLongHistoryViewModel(
+        repository: ConversationRepository,
+        token: String,
+    ) {
+        val viewModel = ChatViewModel(MockModelChatPort(0), repository)
+        try {
+            withTimeout(60_000L) { viewModel.state.first { it.isRestoring } }
+            val restoredLatest = withTimeout(60_000L) { viewModel.state.first { !it.isRestoring } }
+            check(restoredLatest.conversation.id == "process-death-pending") {
+                "Fresh ChatViewModel selected the wrong conversation after process restart"
+            }
+            syntheticLongHistoryIds(token).forEachIndexed { index, conversationId ->
+                viewModel.openConversation(conversationId)
+                val restored = withTimeout(60_000L) {
+                    viewModel.state.first { !it.isRestoring && it.conversation.id == conversationId }
+                }
+                check(restored.conversation.messages.size == LONG_HISTORY_MESSAGES)
+                check(restored.conversation.messages.first().text ==
+                    "synthetic-long-history-${java.util.UUID.nameUUIDFromBytes(token.toByteArray(Charsets.UTF_8))}-$index-0-user")
+            }
+        } finally {
+            // The standalone harness owns no LifecycleOwner/ViewModelStore, so cancel its scope explicitly.
+            viewModel.viewModelScope.cancel()
         }
     }
 
@@ -590,10 +715,13 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
             "prepare", "verify", "delete-all", "verify-empty", "task-prepare", "task-verify",
             "local-model-consent-seed", "local-model-consent-verify", "native-memory-seed", "native-memory-verify",
         ) + FORMAL_MEMORY_PROCESS_DEATH_PHASES
+        private const val LONG_HISTORY_CONVERSATIONS = 3
+        private const val LONG_HISTORY_MESSAGES = 200
         private const val TASK_COMPLETED_ID = "00000000-0000-0000-0000-000000000026"
         private const val TASK_TODO_ID = "00000000-0000-0000-0000-000000000035"
         private const val TASK_DELETED_ID = "00000000-0000-0000-0000-000000000099"
         const val ACTION = "app.serea.android.action.PROCESS_DEATH_HARNESS"
+        private const val EXPECTED_PAGE_SIZE_EXTRA = "expectedPageSize"
         private const val TAG = "SereaProcessDeath"
     }
 }

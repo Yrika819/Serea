@@ -235,7 +235,9 @@ internal class EgressCheckedModelChatPort(
     private val localModelAuthorizations: LocalModelAuthorizationPort? = null,
     private val localMonotonicClock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         if (request.message.length > ChatContextBuilder.MAX_INPUT_CHARS ||
             request.context.sumOf { it.text.length.toLong() } > ChatContextBuilder.MAX_CONTEXT_CHARS ||
             request.timeoutMillis !in 1..60_000) {
@@ -310,6 +312,6 @@ internal class EgressCheckedModelChatPort(
             memoryAuthorization?.cancel()
             throw PreDispatchModelChatFailure("Memory context requires an authorized local Demo dispatch.")
         }
-        return delegate.send(request)
+        return delegate.send(request, onDelta)
     }
 }

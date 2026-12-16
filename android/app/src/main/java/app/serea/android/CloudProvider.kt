@@ -489,6 +489,8 @@ internal class OllamaModelChatPort(
     )
 
     override suspend fun send(request: ModelChatRequest): ModelChatResponse = delegate.send(request)
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse =
+        delegate.send(request, onDelta)
 }
 
 /** Shared Chat contract/gate validation followed by one registry-selected provider transport. */
@@ -498,7 +500,9 @@ internal class CloudProviderModelChatPort(
     private val clock: () -> Long = System::currentTimeMillis,
     private val enabled: Boolean = true,
 ) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         val contract = request.egressContract ?: throw PreDispatchModelChatFailure("Cloud send intent has not been approved.")
         val requestBodyLineage = request.bodySourceLineage.toSet()
         val contractBodyLineage = contract.plannedBodySourceLineage.toSet()
@@ -526,29 +530,38 @@ internal class CloudProviderModelChatPort(
         if (!enabled) throw PreDispatchModelChatFailure("Cloud mode is disabled.")
         return try {
             val outputTokenLimit = currentCoroutineContext()[CloudProviderRequestContext]?.outputTokenLimit
-            providers.sendOnce(payload, request.selectedModelId, catalog, outputTokenLimit).let { ModelChatResponse(it.text, it.usage) }
+            providers.sendOnce(payload, request.selectedModelId, catalog, outputTokenLimit, onDelta)
+                .let { ModelChatResponse(it.text, it.usage) }
         } catch (failure: ProviderFailure) {
             if (failure is ProviderPreDispatchFailure || !failure.mayHaveDispatched) {
                 throw PreDispatchModelChatFailure(failure.message ?: "The local provider request was rejected before dispatch.")
             }
-            throw ProviderModelChatFailure(failure.kind, failure.message ?: "Cloud request failed.")
+            throw ProviderModelChatFailure(
+                failure.kind,
+                failure.message ?: "Cloud request failed.",
+                mayHaveDispatched = failure.mayHaveDispatched,
+            )
         }
     }
 }
 
 /** Default-deny barrier around every live-provider composition, before routing, Egress and Usage. */
 internal class CloudLiveDispatchGate(private val routed: ModelChatPort) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         if (!CloudLiveDispatchPolicy.allows(CloudProviderNetworkScope.EXTERNAL, request)) {
             throw PreDispatchModelChatFailure("Only the fixed, confirmed synthetic Cloud probe is available.")
         }
-        return routed.send(request)
+        return routed.send(request, onDelta)
     }
 }
 
 /** Marker for a Chat port assembled through Cloud routing, egress and usage gates. */
 internal class GatedCloudModelChatPort internal constructor(private val routed: ModelChatPort) : ModelChatPort {
     override suspend fun send(request: ModelChatRequest): ModelChatResponse = routed.send(request)
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse =
+        routed.send(request, onDelta)
 }
 
 /** Direct Android composition root: gate -> durable usage reservation -> typed adapter. */

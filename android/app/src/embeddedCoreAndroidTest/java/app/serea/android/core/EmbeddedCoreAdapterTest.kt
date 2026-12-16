@@ -13,8 +13,9 @@ import androidx.lifecycle.Lifecycle
 import app.serea.android.MainActivity
 import java.util.concurrent.ExecutionException
 import uniffi.serea_android_bridge.BridgeException
+import uniffi.serea_android_bridge.beginInitialization as rawBeginInitialization
 import uniffi.serea_android_bridge.getStatus as rawStatus
-import uniffi.serea_android_bridge.initialize as rawInitialize
+import uniffi.serea_android_bridge.initializeCancellable as rawInitializeCancellable
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +25,9 @@ import java.util.concurrent.CompletableFuture
 
 @RunWith(AndroidJUnit4::class)
 class EmbeddedCoreAdapterTest {
+    private fun rawInitialize(path: String): ULong =
+        rawInitializeCancellable(path, rawBeginInitialization())
+
     @Test fun processOwnerSurvivesAdapterReplacement(): Unit = synchronized(EmbeddedCoreTestLock.monitor) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val first = EmbeddedCoreAdapter(context)
@@ -58,10 +62,24 @@ class EmbeddedCoreAdapterTest {
         adapter.close().get(10, TimeUnit.SECONDS)
         assertThrows(Exception::class.java) { adapter.close().get(10, TimeUnit.SECONDS) }
         assertThrows(Exception::class.java) { adapter.getStatus().get(10, TimeUnit.SECONDS) }
-        val reopenStart = SystemClock.elapsedRealtime()
-        adapter.initialize().get(60, TimeUnit.SECONDS)
-        Log.i("SereaEmbeddedCoreTest", "reopen_ms=${SystemClock.elapsedRealtime() - reopenStart}")
-        adapter.close().get(10, TimeUnit.SECONDS)
+        val reopenSamplesMs = mutableListOf<Long>()
+        repeat(3) { sampleIndex ->
+            val reopenStart = SystemClock.elapsedRealtime()
+            adapter.initialize().get(60, TimeUnit.SECONDS)
+            val reopenMs = SystemClock.elapsedRealtime() - reopenStart
+            reopenSamplesMs += reopenMs
+            Log.i("SereaEmbeddedCoreTest", "reopen_${sampleIndex + 1}_ms=$reopenMs")
+            assertTrue(adapter.getStatus().get(10, TimeUnit.SECONDS))
+            assertTrue(adapter.schemaVersion().get(10, TimeUnit.SECONDS) > 0u)
+            adapter.close().get(10, TimeUnit.SECONDS)
+        }
+        val sortedReopenSamples = reopenSamplesMs.sorted()
+        Log.i(
+            "SereaEmbeddedCoreTest",
+            "reopen_samples_ms=${reopenSamplesMs.joinToString(",")}; " +
+                "median_ms=${sortedReopenSamples[sortedReopenSamples.size / 2]}; " +
+                "range_ms=${sortedReopenSamples.last() - sortedReopenSamples.first()}",
+        )
         assertThrows(BridgeException.InvalidHandle::class.java) { rawStatus(ULong.MAX_VALUE) }
         assertThrows(BridgeException.StorageUnavailable::class.java) { rawInitialize("/dev/null/synthetic.db") }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->

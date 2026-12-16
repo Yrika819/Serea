@@ -508,14 +508,16 @@ internal class UsageControlledModelChatPort(
     private val attributionResolver: UsageAttributionResolver = RequestModelAttribution,
     private val maxConcurrentRequests: Int? = null,
 ) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         val promptChars = try { Math.addExact(request.message.length.toLong(), request.context.fold(0L) { total, item -> Math.addExact(total, item.text.length.toLong()) }).also { require(it <= Int.MAX_VALUE) }.toInt() }
             catch (_: ArithmeticException) { throw UsageAccountingOverflowException() }
         val attribution = attributionResolver.resolve(request)
         val outputLimit = currentCoroutineContext()[CloudProviderRequestContext]?.outputTokenLimit ?: outputReservationTokens
         usage.reserve(request.sendId, promptChars, outputLimit, attribution, maxConcurrentRequests)
         try {
-            val response = delegate.send(request)
+            val response = delegate.send(request, onDelta)
             withContext(NonCancellable) { usage.complete(request.sendId, response.usage) }
             return response
         } catch (rejected: PreDispatchModelChatFailure) {

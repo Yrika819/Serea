@@ -153,8 +153,9 @@ internal class EncryptedTaskRepository(
         TaskValidation.validateId(id)
         val old = readForMutation(id, expectedRevision)
         if (old.status == TaskStatus.COMPLETED) return@withLock old
-        save(old.copy(status = TaskStatus.COMPLETED, completedAt = monotonicNow(old.updatedAt),
-            updatedAt = monotonicNow(old.updatedAt), revision = old.revision + 1))
+        val completedAt = monotonicNow(old.updatedAt)
+        save(old.copy(status = TaskStatus.COMPLETED, completedAt = completedAt,
+            updatedAt = completedAt, revision = old.revision + 1))
     }
 
     override suspend fun reopen(id: String, expectedRevision: Long): Task = mutex.withLock {

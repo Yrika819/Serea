@@ -29,6 +29,8 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import android.security.keystore.KeyInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** AES-GCM backed by a non-exportable Android Keystore key. Ciphertext includes IV and tag. */
 internal class KeystoreAesGcm(private val alias: String) {
@@ -629,6 +631,7 @@ interface HistoryDao {
     suspend fun revokeMemoryRuntimeOperations(ownerBinding: String, revokedBeforeGeneration: Long): Int
     @Query("SELECT id FROM conversations WHERE deletedAt IS NULL") suspend fun activeConversationIds(): List<String>
     @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC") suspend fun conversations(): List<ConversationRow>
+    @Query("SELECT * FROM conversations WHERE deletedAt IS NULL ORDER BY updatedAt DESC LIMIT 1") suspend fun latestConversation(): ConversationRow?
     @Query("SELECT * FROM conversations WHERE id = :id AND deletedAt IS NULL") suspend fun conversation(id: String): ConversationRow?
     @Query("SELECT * FROM conversations WHERE id = :id") suspend fun conversationIncludingDeleted(id: String): ConversationRow?
     @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id") suspend fun messages(id: String): List<MessageRow>
@@ -1136,6 +1139,7 @@ data class StoredConversation(val id: String, val title: String, val createdAt: 
 
 internal interface ConversationHistoryPort {
     suspend fun list(): List<StoredConversation>
+    suspend fun latest(): StoredConversation? = list().firstOrNull()
     suspend fun get(id: String): StoredConversation?
     suspend fun addMessage(message: StoredMessage)
     suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String = "demo-local")
@@ -1161,8 +1165,15 @@ internal class ConversationRepository(
     suspend fun create(id: String, title: String, modelId: String = "demo-local", now: Long = System.currentTimeMillis()) {
         dao.createConversation(ConversationRow(id, encrypt(title, "conversation:$id:title"), now, now, modelId))
     }
-    override suspend fun list(): List<StoredConversation> = dao.conversations().map { load(it) }
-    override suspend fun get(id: String): StoredConversation? = dao.conversation(id)?.let { load(it) }
+    override suspend fun list(): List<StoredConversation> = withContext(Dispatchers.IO) {
+        dao.conversations().map { load(it) }
+    }
+    override suspend fun latest(): StoredConversation? = withContext(Dispatchers.IO) {
+        dao.latestConversation()?.let { load(it) }
+    }
+    override suspend fun get(id: String): StoredConversation? = withContext(Dispatchers.IO) {
+        dao.conversation(id)?.let { load(it) }
+    }
     override suspend fun addMessage(message: StoredMessage) {
         dao.putMessageIfConversationIsActive(MessageRow(message.id, message.conversationId, message.role.name,
             encrypt(message.text, historyMessageBodyAad(message.id)), message.classification.name,

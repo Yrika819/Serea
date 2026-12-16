@@ -238,6 +238,41 @@ class OllamaCloudAdapterTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test fun interruptedNdjsonStreamAfterPartialDeltaIsUnknownAndNeverRetried() = runBlocking {
+        val completePartialFrame = """{"message":{"content":"partial"},"done":false}
+"""
+        val truncatedFrame = """{"message":{"content":""" + "x".repeat(4096)
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/x-ndjson")
+            .setBody(completePartialFrame + truncatedFrame)
+            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+
+        val deltas = mutableListOf<String>()
+        val failure = capture {
+            adapter().send(EgressApprovedPayload.fixedPublicContractProbe(), onDelta = { deltas += it })
+        }
+
+        assertEquals(ProviderFailureKind.NETWORK, failure.kind)
+        assertTrue("A response-body disconnect occurs after possible remote dispatch.", failure.mayHaveDispatched)
+        assertEquals(listOf("partial"), deltas)
+        assertEquals("An incomplete generation must not be retried automatically.", 1, server.requestCount)
+    }
+
+    @Test fun cleanEndOfStreamWithoutDoneFrameIsInvalidAndNeverRetried() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/x-ndjson")
+            .setChunkedBody("""{"message":{"content":"partial"},"done":false}
+""", 3))
+
+        val deltas = mutableListOf<String>()
+        val failure = capture {
+            adapter().send(EgressApprovedPayload.fixedPublicContractProbe(), onDelta = { deltas += it })
+        }
+
+        assertEquals(ProviderFailureKind.INVALID_RESPONSE, failure.kind)
+        assertTrue("The server delivered a partial response, so dispatch is possible.", failure.mayHaveDispatched)
+        assertEquals(listOf("partial"), deltas)
+        assertEquals("Incomplete output must not trigger a second request.", 1, server.requestCount)
+    }
+
     @Test fun fragmentedUtf8CodePointIsDecodedWithoutCorruption() = runBlocking {
         server.enqueue(MockResponse().setHeader("Content-Type", "application/x-ndjson")
             .setChunkedBody("""{"message":{"content":"🌱"},"done":true,"prompt_eval_count":1,"eval_count":1}

@@ -32,6 +32,37 @@ class TaskDomainTest {
         assertThrows(InvalidTaskException::class.java) { TaskValidation.validateDraft(TaskDraft("overlap", dueDate = LocalDate.parse("2026-11-01"), dueTime = LocalTime.of(1, 30), timeZoneId = "America/New_York")) }
     }
 
+    @Test fun deadlineReminderPlannerRequiresAFutureTimedTodoAndUsesItsResolvedInstant() {
+        val now = Instant.parse("2026-10-20T00:00:00Z")
+        val timed = Task("00000000-0000-0000-0000-000000000001", "x", "", TaskStatus.TODO, TaskPriority.NORMAL,
+            now, now, LocalDate.parse("2026-10-25"), LocalTime.of(18, 0), "Asia/Tokyo")
+
+        assertEquals(
+            TaskDeadlineReminderPlan(timed.id, timed.revision, Instant.parse("2026-10-25T09:00:00Z").toEpochMilli()),
+            TaskDeadlineReminderPlanner.plan(timed, now),
+        )
+        assertNull(TaskDeadlineReminderPlanner.plan(timed.copy(dueTime = null, timeZoneId = null), now))
+        assertNull(TaskDeadlineReminderPlanner.plan(timed.copy(status = TaskStatus.COMPLETED, completedAt = now), now))
+        assertNull(TaskDeadlineReminderPlanner.plan(timed, Instant.parse("2026-10-25T09:00:00Z")))
+        assertNull(TaskDeadlineReminderPlanner.plan(timed, Instant.parse("2026-10-25T09:01:00Z")))
+        val unrepresentable = timed.copy(dueDate = LocalDate.MAX, dueTime = LocalTime.MAX)
+        assertNull(TaskDeadlineReminderPlanner.plan(unrepresentable, now))
+    }
+
+    @Test fun taskSearchMatchesTitleAndDescriptionWithoutChangingRepositoryOrder() {
+        val created = Instant.EPOCH
+        val first = Task("00000000-0000-0000-0000-000000000001", "Buy Milk", "from the market", TaskStatus.TODO,
+            TaskPriority.NORMAL, created, created)
+        val second = Task("00000000-0000-0000-0000-000000000002", "Review", "Discuss café plans", TaskStatus.COMPLETED,
+            TaskPriority.HIGH, created, created, completedAt = created)
+        val tasks = listOf(first, second)
+
+        assertEquals(tasks, TaskSearch.filter(tasks, "  "))
+        assertEquals(listOf(first), TaskSearch.filter(tasks, "milk"))
+        assertEquals(listOf(second), TaskSearch.filter(tasks, "CAFÉ"))
+        assertTrue(TaskSearch.filter(tasks, "missing").isEmpty())
+    }
+
     @Test fun overdueUsesInjectedInstantAndCompletedAtMustMatch() {
         val task = Task("00000000-0000-0000-0000-000000000001", "x", "", TaskStatus.TODO, TaskPriority.NORMAL,
             Instant.EPOCH, Instant.EPOCH, LocalDate.parse("2026-01-01"))

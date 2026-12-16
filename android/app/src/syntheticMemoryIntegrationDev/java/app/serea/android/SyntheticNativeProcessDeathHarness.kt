@@ -50,7 +50,7 @@ internal object SyntheticNativeProcessDeathHarness {
                     val found = syntheticMemorySearchTextFixture(handle, "Kyoto", "PUBLIC").split('|', limit = 3)
                     check(found.size == 3 && found[0].isNotBlank() && found[1] == "Synthetic note: Synthetic preference: Kyoto" && found[2] == USER_ID)
                     check(preferences.edit().putString("memoryId", found[0]).putInt("pid", Process.myPid()).commit())
-                    Log.i("SereaNativeDeath", "NATIVE_SAVED:$requestId")
+                    Log.i("SereaNativeDeath", "NATIVE_SAVED:$requestId:${Process.myPid()}")
                     Process.killProcess(Process.myPid())
                     error("Process termination unexpectedly returned")
                 })
@@ -76,6 +76,7 @@ internal object SyntheticNativeProcessDeathHarness {
                 check(completed.state == "COMPLETED" && completed.attempts == 2)
                 check(syntheticMemorySearchTextFixture(handle, "Kyoto", "PUBLIC") == "$memoryId|Synthetic note: Synthetic preference: Kyoto|$USER_ID")
                 core.close().get(20, TimeUnit.SECONDS)
+                Log.i("SereaNativeDeath", "NATIVE_RECOVERED:$requestId:${Process.myPid()}")
             }
             else -> error("Unsupported synthetic native process-death phase")
         }

@@ -139,22 +139,29 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         boundary: String,
         afterOwnerAuth: Boolean,
     ) {
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=started")
         val database = SereaHistoryDatabase.open(context)
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=database-opened")
         val preferences = preferences(context)
         val prefix = "outbox${purpose.replaceFirstChar { it.uppercase() }}"
         check(!preferences.contains("${prefix}OperationId"))
         val runtime = openRuntime(context, database)
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=runtime-opened")
         drainDueOutbox(runtime.session)
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=outbox-drained")
         val baselineCount = memoryRecords(runtime.session).size
         val turn = createAndEnqueueSyntheticTurn(runtime.session, token, "outbox-$purpose")
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=turn-enqueued")
         val operation = checkNotNull(database.historyDao().memoryRuntimeOperationsForConversation(turn.conversationId).singleOrNull())
         check(operation.state == "PENDING" && operation.isValid())
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=operation-validated")
         check(preferences.edit()
             .putInt("${prefix}OriginalPid", Process.myPid())
             .putString("${prefix}OperationId", operation.operationId)
             .putString("${prefix}ConversationId", turn.conversationId)
             .putInt("${prefix}BaselineMemoryCount", baselineCount)
             .commit())
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=metadata-persisted")
 
         val storeOverride = if (!afterOwnerAuth) {
             val delegate = RoomMemoryRuntimeOutboxStore(database.historyDao())
@@ -182,8 +189,20 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
         } else null
         val coreOverride = if (afterOwnerAuth) {
             MemoryRuntimeCorePort { claimed, capability ->
-                check(claimed.operationId == operation.operationId && claimed.attempts == 1)
-                check(capability.isBoundTo(claimed, AndroidMemoryRuntimeClock(context).sample()))
+                val operationMatches = claimed.operationId == operation.operationId && claimed.attempts == 1
+                if (!operationMatches) {
+                    Log.i(
+                        TAG,
+                        "OUTBOX_NATIVE_CALLBACK:purpose=auth:operationMatches=false:capabilityBound=NOT_CHECKED:attempts=${claimed.attempts}",
+                    )
+                    check(operationMatches)
+                }
+                val capabilityBound = capability.isBoundTo(claimed, AndroidMemoryRuntimeClock(context).sample())
+                Log.i(
+                    TAG,
+                    "OUTBOX_NATIVE_CALLBACK:purpose=auth:operationMatches=true:capabilityBound=$capabilityBound:attempts=${claimed.attempts}",
+                )
+                check(capabilityBound)
                 Log.i(TAG, "BOUNDARY:$boundary:$requestId")
                 terminateCurrentProcess()
             }
@@ -195,7 +214,20 @@ internal object SyntheticFormalMemoryProcessDeathHarness {
             outboxCoreOverride = coreOverride,
             embeddedPort = runtime.embeddedPort,
         )
-        checkNotNull(crashRuntime.session.memoryRuntimeOutboxWorkPort).processDue()
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=crash-runtime-opened")
+        Log.i(TAG, "OUTBOX_SEED_STAGE:purpose=$purpose:stage=before-process-due")
+        val report = checkNotNull(crashRuntime.session.memoryRuntimeOutboxWorkPort).processDue()
+        val outcomeCounts = report.outcomes
+            .groupingBy { it.name }
+            .eachCount()
+            .entries
+            .sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
+            .ifEmpty { "NONE" }
+        Log.i(
+            TAG,
+            "OUTBOX_PROCESS_DUE_RETURNED:purpose=$purpose:outcomes=$outcomeCounts:enumerated=${report.enumerated}:discoveryFailed=${report.discoveryFailed}:invalidClock=${report.invalidClock}",
+        )
         error("Formal outbox did not terminate at $boundary")
     }
 

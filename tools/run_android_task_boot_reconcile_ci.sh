@@ -53,9 +53,20 @@ package_state="$(adb -s "$serial" shell dumpsys package "$target_package" | tr -
 printf '%s\n' "$package_state" > "$evidence/package-state-before-reboot.txt"
 grep -q 'stopped=false' "$evidence/package-state-before-reboot.txt"
 
-adb -s "$serial" shell dumpsys alarm > "$evidence/pre-reboot-pending-alarm.txt" 2>&1
-python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --identity "$identity" --expect-count 1 \
-  < "$evidence/pre-reboot-pending-alarm.txt"
+timeout 15s adb -s "$serial" shell dumpsys alarm > "$evidence/pre-reboot-pending-alarm.txt" 2>&1
+if ! python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --expect-count 1 \
+  < "$evidence/pre-reboot-pending-alarm.txt" > "$evidence/pre-reboot-alarm-parse.txt" 2>&1; then
+  cat "$evidence/pre-reboot-alarm-parse.txt" >&2
+  echo 'The seed did not leave exactly one pending task-deadline action in AlarmManager.' >&2
+  exit 1
+fi
+if ! timeout 15s adb -s "$serial" shell dumpsys activity intents "$target_package" \
+  | python3 "$GITHUB_WORKSPACE/tools/android_pending_intent.py" "$target_package" "$action" \
+      --identity "$identity" --expect-count 1 > "$evidence/pre-reboot-intent-parse.txt" 2>&1; then
+  cat "$evidence/pre-reboot-intent-parse.txt" >&2
+  echo 'The seed did not leave exactly one task-ID-bound broadcast PendingIntent.' >&2
+  exit 1
+fi
 pre_uptime="$(adb -s "$serial" shell cat /proc/uptime | awk 'NR==1 {print $1}')"
 [[ "$pre_uptime" =~ ^[0-9]+(\.[0-9]+)?$ ]]
 activity_before="$(adb -s "$serial" shell dumpsys activity activities 2>&1 | tr -d '\r')"
@@ -176,19 +187,30 @@ if grep -E 'mResumedActivity|topResumedActivity' <<< "$activity_after" | grep -F
 fi
 
 alarm_deadline=$((SECONDS + 120))
-restored=0
+alarm_restored=0
+intent_restored=0
 while (( SECONDS < alarm_deadline )); do
-  adb -s "$serial" shell dumpsys alarm > "$evidence/post-reboot-pending-alarm.txt" 2>&1
-  if python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --identity "$identity" --expect-count 1 \
+  timeout 15s adb -s "$serial" shell dumpsys alarm > "$evidence/post-reboot-pending-alarm.txt" 2>&1
+  if python3 "$GITHUB_WORKSPACE/tools/android_pending_alarm.py" "$action" --expect-count 1 \
     < "$evidence/post-reboot-pending-alarm.txt" > "$evidence/post-reboot-alarm-parse.txt" 2>&1; then
-    restored=1
-    break
+    alarm_restored=1
+    if timeout 15s adb -s "$serial" shell dumpsys activity intents "$target_package" \
+      | python3 "$GITHUB_WORKSPACE/tools/android_pending_intent.py" "$target_package" "$action" \
+          --identity "$identity" --expect-count 1 > "$evidence/post-reboot-intent-parse.txt" 2>&1; then
+      intent_restored=1
+      break
+    fi
   fi
   sleep 2
 done
-[[ "$restored" == 1 ]] || {
+[[ "$alarm_restored" == 1 && "$intent_restored" == 1 ]] || {
   cat "$evidence/post-reboot-alarm-parse.txt" >&2
-  echo 'BOOT_COMPLETED did not restore the task-ID-bound pending alarm before any app launch.' >&2
+  if [[ -f "$evidence/post-reboot-intent-parse.txt" ]]; then
+    cat "$evidence/post-reboot-intent-parse.txt" >&2
+  else
+    echo 'PendingIntent identity was not queried because the AlarmManager action count never matched.' >&2
+  fi
+  echo 'BOOT_COMPLETED did not restore exactly one task-ID-bound pending alarm before any app launch.' >&2
   exit 1
 }
 
@@ -205,5 +227,5 @@ if grep -Fq "tag=$task_id" <<< "$notification_dump"; then
   exit 1
 fi
 printf 'query=dumpsys_notification\nquery_succeeded=true\noutput_lines=%s\ntask_id=%s\nactive_task_tag_matches=0\n' "$notification_lines" "$task_id" > "$notification_state_evidence"
-printf 'result=PASS\nactual_adb_reboot=true\nboot_receiver_alarm_restored_before_app_launch=true\nuser_0_unlocked=true\napp_activity_launched_before_alarm_proof=false\nnotification_active_for_task=false\npage_size_bytes=4096\ntask_id=%s\ncleanup=parent-harness-uninstall\n' \
+printf 'result=PASS\nactual_adb_reboot=true\nboot_receiver_alarm_restored_before_app_launch=true\ntask_bound_pending_intent_restored_before_app_launch=true\nuser_0_unlocked=true\napp_activity_launched_before_alarm_proof=false\nnotification_active_for_task=false\npage_size_bytes=4096\ntask_id=%s\ncleanup=parent-harness-uninstall\n' \
   "$task_id" > "$evidence/task-boot-reconcile-result.txt"

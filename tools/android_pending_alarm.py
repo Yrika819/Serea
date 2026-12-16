@@ -111,13 +111,11 @@ def main() -> int:
     parser.add_argument(
         "--expect-count",
         type=int,
-        help="require exactly this many matching Alarm records (requires --identity for task probes)",
+        help="require exactly this many Alarm records matching the action and optional identity",
     )
     args = parser.parse_args()
     if args.expect_count is not None and args.expect_count < 0:
         parser.error("--expect-count must be non-negative")
-    if args.expect_count is not None and not args.identity:
-        parser.error("--expect-count requires --identity")
     try:
         dump = sys.stdin.read()
         if args.expect_count is not None:

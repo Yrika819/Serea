@@ -588,6 +588,7 @@ jobs:
       - name: Task boot-reconciliation host contract regression tests
         run: |
           python3 -B -m unittest discover -s tests -p 'test_android_pending_alarm.py'
+          python3 -B -m unittest discover -s tests -p 'test_android_pending_intent.py'
           python3 -B -m unittest discover -s tests -p 'test_task_boot_recovery_workflow.py'
           python3 -B -m unittest discover -s tests -p 'test_cloud_core_ci_artifacts.py'
       - name: Synthetic native process-death guard regression tests

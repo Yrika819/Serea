@@ -15,20 +15,26 @@ These are exercised by unit and emulator tests, not certified on physical device
 ### Synthetic only
 
 - **Chat replies:** a fictional local demo model; no inference.
-- **Gmail and Calendar tabs:** fake, read-only providers. An item can be handed to the local chat only after an explicit confirmation, and is not sent to Cloud AI.
+- **Gmail and Calendar tabs:** fake, read-only providers in default builds. An item can be handed to the local chat only after an explicit confirmation, and is not sent to Cloud AI.
 - **Task proposal demo:** uses an in-memory fake repository, not your tasks.
 - **Google authorization panel:** uses a fake gateway in the ordinary build.
-- **Calendar and Gmail HTTP adapters:** tested against loopback mock servers only.
+- **Calendar and Gmail HTTP adapters:** automated tests use loopback mock servers only. Real access is described below.
 - **Embedded Rust Core:** opt-in with `-PsereaEmbeddedCore=true`, limited to the `isolated` variant. It needs Rust, `cargo-ndk`, and NDK 28.2.13676358. Ordinary builds do not compile Rust.
 - **Memory:** synthetic fixtures only, behind an additional Embedded Core opt-in.
 - **Local on-device model:** an adapter and a diagnostic native runtime exist, but the ordinary chat does not use them.
 
+### Off by default: real Google Calendar read
+
+- Google OAuth and Calendar HTTP are two separate build-time gates in the `privateBeta` variant. Both are off unless explicitly set at build time. The Calendar path is limited to read-only events on the primary calendar.
+- The Calendar HTTP gate is an intended change, approved by the Owner in PR #259.
+- The Owner reports confirming a real calendar read on 2026-11-23 with Private Beta v44. This is an Owner report and has not been independently verified.
+- A gate being available does not authorize using it. See the [activation checklist](../docs/security/private-google-calendar-live-activation-checklist.md).
+
 ### Not approved / disabled
 
-- **Real Google OAuth and Calendar HTTP.** These are two separate build-time gates in the `privateBeta` variant, both off unless explicitly set at build time. Having the code path does not authorize using it. The Calendar path is limited to read-only events on the primary calendar. See the [activation checklist](../docs/security/private-google-calendar-live-activation-checklist.md).
-- **Real Gmail access.** No app screen opens the Gmail HTTP adapter.
+- **Real Gmail access.** Not performed. No app screen opens the Gmail HTTP adapter.
 - **Live Cloud AI.** General Cloud chat sending is off in code. Settings can store an Ollama Cloud API key only when the Android Keystore key is hardware-backed. A single fixed, public probe prompt is available only in the Embedded Core build, with further confirmations; do not treat it as authorization to contact the provider.
-- **Production signing, public distribution, and physical-device operation.** The `release`, `beta`, and `privateBeta` variants have no checked-in signing configuration.
+- **Production signing, public distribution, and physical-device operation.** The standing development authorization does not cover these. The `release`, `beta`, and `privateBeta` variants have no checked-in signing configuration.
 
 ADR-0044 and ADR-0045 are still proposed and not ratified.
 

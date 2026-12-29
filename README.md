@@ -1,6 +1,6 @@
 # Serea
 
-Serea is an offline-first assistant project with two parts: a Rust workspace that implements a durable task runtime, and a Kotlin Android demo app. It is pre-release software. Real AI inference, real Google account access, and real capability providers are not active.
+Serea is an offline-first assistant project with two parts: a Rust workspace that implements a durable task runtime, and a Kotlin Android demo app. It is pre-release software. Real AI inference and real capability providers are not active, and real Google Calendar access is off by default.
 
 ## Current status
 
@@ -8,7 +8,8 @@ Status words used in this README:
 
 - **Implemented**: the code works locally and has tests in this repository. This is not a production or device certification.
 - **Synthetic only**: the code exists but has been exercised only with fakes, fixtures, loopback servers, or test emulators.
-- **Not approved / disabled**: off by default, and using it needs a new Owner decision.
+- **Off by default**: available only when explicitly enabled at build time.
+- **Not approved / disabled**: off, and using it needs a new Owner decision.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -18,11 +19,12 @@ Status words used in this README:
 | Embedded Core in Android, including Memory | Synthetic only | Opt-in isolated builds; not part of the ordinary app. |
 | Android chat history and local tasks with deadline reminders | Implemented | Stored on the device with encryption. |
 | Android chat replies | Synthetic only | Deterministic local demo replies. |
-| Android Gmail and Calendar screens | Synthetic only | Fake providers with fictional data. |
+| Android Gmail and Calendar screens | Synthetic only | Fake providers with fictional data in default builds. |
 | Local on-device model | Synthetic only | Diagnostic code; not connected to the ordinary chat. |
-| Real Google OAuth, Calendar, and Gmail access | Not approved / disabled | HTTP adapters exist for Calendar and Gmail; see [`android/README.md`](android/README.md). |
+| Real Google Calendar read (Private Beta) | Off by default | The Owner reports one real read on 2026-11-23 with Private Beta v44; not independently verified. See [`android/README.md`](android/README.md). |
+| Real Gmail access | Not approved / disabled | Not performed. |
 | Live Cloud AI | Not approved / disabled | General Cloud chat sending is switched off in code. |
-| Production signing, public distribution, physical-device operation | Not approved / disabled | |
+| Production signing, public distribution, physical-device operation | Not approved / disabled | Not covered by the standing development authorization. |
 
 Not implemented: a GoalLatch provider, a Codex path, real capability providers, and PC pairing.
 

@@ -382,6 +382,9 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Run exact loopback probe with IPv4 and IPv6 external egress rejected
         id: cloud-core-runtime
+        # A failed 16 KB attempt is judged by the next step, which fails the job
+        # unless system_server died before the test started.
+        continue-on-error: ${{ matrix.expected_page_size == 16384 }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
@@ -400,9 +403,56 @@ jobs:
           emulator-options: >-
             -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
             ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}
+            ${{ matrix.expected_page_size == 16384 && format('-logcat Zygote:v,*:s -logcat-output {0}/serea-emulator-logcat-attempt-1.txt', runner.temp) || '' }}
+          force-avd-creation: true
           disable-linux-hw-accel: false
           working-directory: android
           script: bash ../tools/run_android_cloud_core_probe_ci.sh
+      - name: Keep the Zygote lines of attempt 1
+        if: always() && matrix.expected_page_size == 16384
+        run: >-
+          bash tools/android_save_zygote_log.sh
+          "$RUNNER_TEMP/serea-emulator-logcat-attempt-1.txt"
+          android/app/build/outputs/c09c-cloud-core/emulator-zygote-attempt-1.txt
+
+      - name: Decide whether the 16 KB probe may be retried
+        id: pre-test-retry
+        if: steps.cloud-core-runtime.outcome == 'failure'
+        run: bash tools/android_pre_test_retry_gate.sh android/app/build/outputs/c09c-cloud-core
+
+      - name: Retry the 16 KB probe once on a new emulator
+        id: cloud-core-runtime-retry
+        if: steps.pre-test-retry.outcome == 'success'
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          SEREA_DISPOSABLE_CI_EMULATOR: '1'
+          SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
+          SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
+          SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE: ${{ matrix.expected_page_size || 4096 }}
+          SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence
+        timeout-minutes: 45
+        with:
+          api-level: 35
+          target: ${{ matrix.system_image_target || 'google_apis' }}
+          arch: x86_64
+          profile: ${{ matrix.emulator_profile || 'pixel_7' }}
+          emulator-boot-timeout: 900
+          # Repeated lifecycle stress needs 6 GiB after a 4 GiB guest killed system_server; probes preflight before APK install.
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+            ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}
+            ${{ matrix.expected_page_size == 16384 && format('-logcat Zygote:v,*:s -logcat-output {0}/serea-emulator-logcat-attempt-2.txt', runner.temp) || '' }}
+          force-avd-creation: true
+          disable-linux-hw-accel: false
+          working-directory: android
+          script: bash ../tools/run_android_cloud_core_probe_ci.sh
+      - name: Keep the Zygote lines of attempt 2
+        if: always() && steps.pre-test-retry.outcome == 'success'
+        run: >-
+          bash tools/android_save_zygote_log.sh
+          "$RUNNER_TEMP/serea-emulator-logcat-attempt-2.txt"
+          android/app/build/outputs/c09c-cloud-core/emulator-zygote-attempt-2.txt
+
       - name: Upload Owner candidate, runtime pair, and isolation evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -591,6 +641,7 @@ jobs:
           python3 -B -m unittest discover -s tests -p 'test_android_pending_intent.py'
           python3 -B -m unittest discover -s tests -p 'test_task_boot_recovery_workflow.py'
           python3 -B -m unittest discover -s tests -p 'test_cloud_core_ci_artifacts.py'
+          python3 -B -m unittest discover -s tests -p 'test_android_pre_test_retry.py'
       - name: Synthetic native process-death guard regression tests
         run: python3 -m unittest discover -s tools/tests -p test_synthetic_native_process_death_wiring.py
       - name: Android package runtime permission state parser tests

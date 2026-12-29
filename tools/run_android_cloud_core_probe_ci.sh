@@ -74,6 +74,9 @@ if [[ "${#devices[@]}" -ne 1 || ! "${devices[0]}" =~ ^emulator-[0-9]+$ ]]; then
 fi
 serial="${devices[0]}"
 adb -s "$serial" wait-for-device
+source "$(dirname "$0")/android_pre_test_retry.sh"
+serea_record_system_server_baseline "$serial" "$evidence"
+trap 'serea_record_early_failure "$serial" "$evidence" "$?"' EXIT
 [[ "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]
 [[ "$(adb -s "$serial" shell getconf PAGE_SIZE | tr -d '\r')" == "$expected_page_size" ]]
 
@@ -129,6 +132,7 @@ finish() {
   local result=$?
   trap - EXIT
   set +e
+  serea_decide_pre_test_retry "$serial" "$evidence" "$result"
   if [[ "$cleanup_needed" == 1 ]]; then
     for package in "$test_package" "$target_package"; do
       adb -s "$serial" uninstall "$package" >> "$evidence/package-cleanup.txt" 2>&1
@@ -204,6 +208,7 @@ adb -s "$serial" install --no-streaming "$test_apk" | tee "$evidence/install-tes
 [[ "$(adb -s "$serial" shell pm path "$target_package" | tr -d '\r')" == package:* ]]
 [[ "$(adb -s "$serial" shell pm path "$test_package" | tr -d '\r')" == package:* ]]
 campaign_token="c09c-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(printf '%s|%s|%s' "$method" "$mode" "$expected_page_size" | sha256sum | cut -c1-10)"
+serea_mark_test_started "$evidence"
 if [[ "$mode" == native-memory-process-death ]]; then
   EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$campaign_token" process-death 2>&1 \
     | sed "s/$campaign_token/[REDACTED]/g" > "$evidence/fresh-namespace-seed.txt"

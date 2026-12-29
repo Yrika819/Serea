@@ -86,6 +86,113 @@ class TaskDeadlineReminderCoordinatorTest {
         assertEquals(setOf(plan), index.plans)
     }
 
+    @Test fun systemReconciliationReArmsADeadlineMissedWhilePoweredOff() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan))
+        val backend = FakeBackend()
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(
+            listOf(task), Instant.ofEpochMilli(plan.triggerAtEpochMillis).plusSeconds(60), forceReschedule = true,
+        )
+
+        assertEquals("A past-due, undelivered alarm must be re-armed so it fires once.", listOf(plan), backend.scheduled)
+        assertTrue(backend.cancelled.isEmpty())
+        assertTrue(backend.dismissed.isEmpty())
+    }
+
+    @Test fun shownAlertIsNeverShownOrReArmedAgain() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan))
+        val backend = FakeBackend()
+        val coordinator = TaskDeadlineReminderCoordinator(index, backend)
+        var shown = 0
+
+        assertTrue(coordinator.notifyOnce(plan) { shown++; true })
+        assertTrue(coordinator.notifyOnce(plan) { shown++; true })
+        assertEquals("A second alarm for the same deadline must stay silent.", 1, shown)
+
+        coordinator.reconcile(listOf(task), Instant.ofEpochMilli(plan.triggerAtEpochMillis).plusSeconds(60), true)
+        coordinator.reconcile(listOf(task), now, forceReschedule = true) // Clock moved back before the deadline.
+        assertTrue(backend.scheduled.isEmpty())
+        assertEquals(setOf(plan.copy(alert = TaskDeadlineAlert.DELIVERED)), index.plans)
+    }
+
+    @Test fun blockedAlertStaysPendingUntilALaterSystemReconciliation() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan))
+        val backend = FakeBackend()
+        val coordinator = TaskDeadlineReminderCoordinator(index, backend)
+
+        assertFalse(coordinator.notifyOnce(plan) { false })
+        coordinator.reconcile(listOf(task), Instant.ofEpochMilli(plan.triggerAtEpochMillis).plusSeconds(60), true)
+
+        assertEquals(listOf(plan), backend.scheduled)
+        assertEquals(setOf(plan), index.plans)
+    }
+
+    @Test fun editedDeadlineAlertsAgain() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan.copy(alert = TaskDeadlineAlert.DELIVERED)))
+        val backend = FakeBackend()
+        val revised = task.copy(dueDate = LocalDate.parse("2026-10-26"), revision = task.revision + 1)
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(revised), now, forceReschedule = true)
+
+        assertEquals(listOf(TaskDeadlineReminderPlanner.plan(revised, now)), backend.scheduled)
+    }
+
+    @Test fun overdueRecordFromBeforeAlertRecordingIsNotReArmedButItsAlarmStillAlerts() {
+        val legacy = TaskDeadlineReminderPlanner.plan(task, now)!!.copy(alert = TaskDeadlineAlert.UNRECORDED)
+        val index = FakeIndex(setOf(legacy))
+        val backend = FakeBackend()
+        val coordinator = TaskDeadlineReminderCoordinator(index, backend)
+
+        coordinator.reconcile(listOf(task), Instant.ofEpochMilli(legacy.triggerAtEpochMillis).plusSeconds(60), true)
+        assertTrue("It may already have been shown.", backend.scheduled.isEmpty())
+        assertEquals(setOf(legacy), index.plans)
+
+        var shown = 0
+        assertTrue(coordinator.notifyOnce(legacy.copy(alert = TaskDeadlineAlert.PENDING)) { shown++; true })
+        assertEquals(1, shown)
+        assertEquals(setOf(legacy.copy(alert = TaskDeadlineAlert.DELIVERED)), index.plans)
+    }
+
+    @Test fun futureRecordFromBeforeAlertRecordingIsReArmedAsPending() {
+        val pending = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(pending.copy(alert = TaskDeadlineAlert.UNRECORDED)))
+        val backend = FakeBackend()
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(listOf(task), now, forceReschedule = true)
+
+        assertEquals(listOf(pending), backend.scheduled)
+        assertEquals(setOf(pending), index.plans)
+    }
+
+    @Test fun unreadableIndexDoesNotSuppressAnAlert() {
+        val index = FakeIndex(readFailure = TaskStorageUnavailableException("Synthetic corrupt index."))
+        var shown = 0
+
+        assertTrue(TaskDeadlineReminderCoordinator(index, FakeBackend())
+            .notifyOnce(TaskDeadlineReminderPlanner.plan(task, now)!!) { shown++; true })
+
+        assertEquals(1, shown)
+    }
+
+    @Test fun indexRecordsRoundTripAndReadRecordsWithoutAlertState() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        TaskDeadlineAlert.entries.forEach { alert ->
+            val record = plan.copy(alert = alert)
+            assertEquals(record, TaskDeadlineReminderRecord.decode(TaskDeadlineReminderRecord.encode(record)))
+        }
+        assertEquals(
+            plan.copy(alert = TaskDeadlineAlert.UNRECORDED),
+            TaskDeadlineReminderRecord.decode("${plan.taskId}|${plan.taskRevision}|${plan.triggerAtEpochMillis}"),
+        )
+        assertThrows(TaskStorageUnavailableException::class.java) {
+            TaskDeadlineReminderRecord.decode("${plan.taskId}|1|1|shown")
+        }
+    }
+
     @Test fun failedScheduleLeavesOldIndexForRetry() {
         val oldPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
         val revised = task.copy(dueDate = LocalDate.parse("2026-10-26"), revision = task.revision + 1)

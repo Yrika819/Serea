@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -83,6 +85,100 @@ class TaskBootRecoveryWorkflowTests(unittest.TestCase):
         self.assertLess(second_intent_proof, notification_proof)
         self.assertGreater(second_intent_proof, reboot)
         self.assertNotIn('adb -s "$serial" shell am instrument -w', script[alarm_proof:])
+
+    def _wait_for_stable_boot(
+        self, user_state: str, stderr: str = ""
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        """Run the script's real boot wait against a fake adb and a fast clock."""
+        script = (ROOT / "tools/run_android_task_boot_reconcile_ci.sh").read_text(encoding="utf-8")
+        start = script.index("wait_for_stable_boot() {")
+        function = script[start : script.index("\n}\n", start) + 3]
+        harness = r"""
+set -euo pipefail
+serial=emulator-5554
+evidence="$1"
+fake_user_state="$2"
+fake_stderr="$3"
+timeout() { shift; "$@"; }
+sleep() { SECONDS=$((SECONDS + 50)); }
+adb() {
+  case "${*:3}" in
+    wait-for-device) ;;
+    get-state) echo device ;;
+    'shell getprop ro.build.version.sdk') echo 35 ;;
+    'shell getprop ro.kernel.qemu'|'shell getprop sys.boot_completed') echo 1 ;;
+    'shell getconf PAGE_SIZE') echo 4096 ;;
+    'shell am get-started-user-state 0')
+      printf '%s\r\n' "$fake_user_state"
+      printf '%s' "$fake_stderr" >&2
+      ;;
+    *) return 97 ;;
+  esac
+}
+"""
+        with tempfile.TemporaryDirectory() as evidence:
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"{harness}\n{function}\nwait_for_stable_boot after-root-firewall\n",
+                    "boot-wait",
+                    evidence,
+                    user_state,
+                    stderr,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            recorded = (Path(evidence) / "boot-state-after-root-firewall.txt").read_text(
+                encoding="utf-8"
+            )
+        return result, recorded
+
+    def test_only_an_exact_running_unlocked_state_passes_the_boot_wait(self) -> None:
+        result, recorded = self._wait_for_stable_boot("RUNNING_UNLOCKED")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("user_0_state=RUNNING_UNLOCKED\n", recorded)
+        self.assertIn("stable_samples=3\n", recorded)
+
+    def test_not_yet_unlocked_states_time_out_and_are_logged(self) -> None:
+        for state in (
+            "RUNNING_LOCKED",
+            "RUNNING_UNLOCKING",
+            "BOOTING",
+            "User is not started: 0",
+            "",
+        ):
+            with self.subTest(state=state):
+                result, recorded = self._wait_for_stable_boot(state)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertNotIn("stable_samples", recorded)
+                self.assertIn(f"user_0_state={state or 'unknown'}\n", result.stderr)
+                self.assertIn("did not reach three stable", result.stderr)
+
+    def test_unsupported_command_or_unexpected_output_fails_at_once_with_the_value(self) -> None:
+        for state in (
+            "Unknown command: get-started-user-state",
+            "true",
+            "running_unlocked",
+            " RUNNING_UNLOCKED",
+            "RUNNING_UNLOCKED extra",
+            "RUNNING_UNLOCKED\nRUNNING_UNLOCKED",
+        ):
+            with self.subTest(state=state):
+                result, recorded = self._wait_for_stable_boot(state)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"user_0_state={state}\n", result.stderr)
+                self.assertIn("Unexpected output", result.stderr)
+                self.assertNotIn("did not reach three stable", result.stderr)
+                self.assertNotIn("stable_samples", recorded)
+
+    def test_probe_errors_on_stderr_reach_the_ci_log_when_the_wait_fails(self) -> None:
+        result, _ = self._wait_for_stable_boot("", "cmd: Can't find service: activity")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("cmd: Can't find service: activity", result.stderr)
 
     def test_task_fixture_methods_use_only_the_isolated_synthetic_namespace(self) -> None:
         source = (

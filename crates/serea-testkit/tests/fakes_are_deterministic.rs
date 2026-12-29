@@ -961,7 +961,7 @@ fn a_cancellation_token_starts_clear_and_is_observable() {
 /// forward compatibility with the real orchestrator, but a test double has
 /// nothing to await, so a no-op executor is both sufficient and dependency-free.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     match std::future::Future::poll(future.as_mut(), &mut context) {
         std::task::Poll::Ready(value) => value,

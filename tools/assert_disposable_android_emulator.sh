@@ -28,7 +28,10 @@ if ! devices_output="$(adb devices)"; then
   guard_fail "Could not enumerate Android devices; refusing Android data mutation."
   return 1
 fi
-mapfile -t device_rows < <(printf '%s\n' "$devices_output" | awk 'NR > 1 && NF >= 2 { print $1 "\t" $2 }')
+device_rows=()
+while IFS= read -r device_row; do
+  device_rows[${#device_rows[@]}]="$device_row"
+done < <(printf '%s\n' "$devices_output" | awk 'NR > 1 && NF >= 2 { print $1 "\t" $2 }')
 if [[ "${#device_rows[@]}" -ne 1 ]]; then
   guard_fail "Expected exactly one connected Android device; refusing to choose an unknown target."
   return 1

@@ -43,6 +43,17 @@ data class Task(
     }
 }
 
+/** Case-insensitive title/description search that preserves repository ordering and status grouping. */
+object TaskSearch {
+    fun filter(tasks: List<Task>, query: String): List<Task> {
+        val needle = query.trim()
+        if (needle.isEmpty()) return tasks
+        return tasks.filter { task ->
+            task.title.contains(needle, ignoreCase = true) || task.description.contains(needle, ignoreCase = true)
+        }
+    }
+}
+
 enum class TaskStatus { TODO, COMPLETED }
 enum class TaskPriority { LOW, NORMAL, HIGH }
 

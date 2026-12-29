@@ -1872,8 +1872,40 @@ class SereaAppShellTest {
         assertEquals("Upcoming selection must reset the first visible list position", 0 to 0, upcomingSelectionPosition)
         calendarStage("agenda-semantics", "FINISH")
         calendarStage("scroll-event-50", "START")
-        scrollAgendaUntilDisplayed("calendar_agenda_list", "Fictional paged event 50")
-        calendarTargetTextNode("Fictional paged event 50").assertIsDisplayed()
+        val calendarList = calendarNodeWithTag("calendar_agenda_list")
+        val event50 = FakeCalendarProvider.Fixtures.events.single { it.title == "Fictional paged event 50" }
+        val event50ItemIndex = checkNotNull(
+            afterUpcomingSelection.agendaItems?.eventItemIndices?.get(event50.key.eventId.value),
+        ) { "The long-agenda fixture must expose the stable semantics index for event 50" }
+        assertTrue("the performance target must be deep in the long agenda", event50ItemIndex > 0)
+        assertTrue(
+            "the performance target must be inside the selected agenda item range",
+            event50ItemIndex < checkNotNull(afterUpcomingSelection.viewport).totalItems,
+        )
+        val calendarScrollSamplesMs = mutableListOf<Long>()
+        repeat(3) {
+            scrollCalendarToSemanticsIndex(calendarList, 0)
+            val startedAtNanos = SystemClock.elapsedRealtimeNanos()
+            scrollCalendarToSemanticsIndex(calendarList, event50ItemIndex)
+            compose.waitUntil(10_000) {
+                runCatching { calendarTargetTextNode("Fictional paged event 50").assertIsDisplayed() }.isSuccess
+            }
+            calendarScrollSamplesMs += (SystemClock.elapsedRealtimeNanos() - startedAtNanos) / 1_000_000L
+        }
+        val orderedCalendarScrollSamplesMs = calendarScrollSamplesMs.sorted()
+        assertEquals("the synthetic long-agenda metric must retain all three trials", 3, orderedCalendarScrollSamplesMs.size)
+        assertTrue("elapsed realtime must produce non-negative calendar durations", orderedCalendarScrollSamplesMs.all { it >= 0 })
+        val calendarScrollMedianMs = orderedCalendarScrollSamplesMs[orderedCalendarScrollSamplesMs.lastIndex / 2]
+        val calendarScrollMinMs = orderedCalendarScrollSamplesMs.first()
+        val calendarScrollMaxMs = orderedCalendarScrollSamplesMs.last()
+        Log.i(
+            CALENDAR_STAGE_TAG,
+            "PERF|stage=synthetic-long-agenda-semantics-scroll-to-event50|action=ScrollToIndex|" +
+                "clock=elapsedRealtimeNanos|target_item_index=$event50ItemIndex|trials=${calendarScrollSamplesMs.size}|" +
+                "samples_ms=${calendarScrollSamplesMs.joinToString(",")} median_ms=$calendarScrollMedianMs|" +
+                "min_ms=$calendarScrollMinMs|max_ms=$calendarScrollMaxMs|range_ms=${calendarScrollMaxMs - calendarScrollMinMs}|" +
+                "fixture_events=${FakeCalendarProvider.Fixtures.events.size}",
+        )
         calendarStage("scroll-event-50", "FINISH")
         val agendaBeforeDetail = snapshotSemantics(calendarNodeWithTag("calendar_agenda_list"))
         val agendaOffsetBeforeDetailValue = checkNotNull(agendaBeforeDetail.scrollValue)

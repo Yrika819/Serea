@@ -1,4 +1,4 @@
-//! Feature-gated native synchronization point for synthetic diagnostics only.
+//! Feature-gated native synchronization points for synthetic diagnostics only.
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -11,11 +11,14 @@ enum Phase {
     Entered,
     Released,
 }
-static GATE: (Mutex<Phase>, Condvar) = (Mutex::new(Phase::Idle), Condvar::new());
-const LIMIT: Duration = Duration::from_secs(15);
 
-pub(crate) fn arm() -> Result<(), BridgeError> {
-    let mut phase = GATE.0.lock().map_err(|_| BridgeError::Internal)?;
+type Gate = (Mutex<Phase>, Condvar);
+static OPEN_GATE: Gate = (Mutex::new(Phase::Idle), Condvar::new());
+static PUBLISH_GATE: Gate = (Mutex::new(Phase::Idle), Condvar::new());
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn arm_gate(gate: &Gate) -> Result<(), BridgeError> {
+    let mut phase = gate.0.lock().map_err(|_| BridgeError::Internal)?;
     if *phase != Phase::Idle {
         return Err(BridgeError::Internal);
     }
@@ -23,35 +26,35 @@ pub(crate) fn arm() -> Result<(), BridgeError> {
     Ok(())
 }
 
-pub(crate) fn wait_entered() -> Result<(), BridgeError> {
-    let phase = GATE.0.lock().map_err(|_| BridgeError::Internal)?;
-    let (mut phase, timeout) = GATE
+fn wait_entered_gate(gate: &Gate) -> Result<(), BridgeError> {
+    let phase = gate.0.lock().map_err(|_| BridgeError::Internal)?;
+    let (mut phase, timeout) = gate
         .1
-        .wait_timeout_while(phase, LIMIT, |p| *p == Phase::Armed)
+        .wait_timeout_while(phase, LIMIT, |current| *current == Phase::Armed)
         .map_err(|_| BridgeError::Internal)?;
     if *phase == Phase::Entered {
         Ok(())
     } else {
         if timeout.timed_out() && *phase == Phase::Armed {
             *phase = Phase::Idle;
-            GATE.1.notify_all();
+            gate.1.notify_all();
         }
         Err(BridgeError::Internal)
     }
 }
 
-pub(crate) fn release() -> Result<(), BridgeError> {
-    let mut phase = GATE.0.lock().map_err(|_| BridgeError::Internal)?;
+fn release_gate(gate: &Gate) -> Result<(), BridgeError> {
+    let mut phase = gate.0.lock().map_err(|_| BridgeError::Internal)?;
     if *phase != Phase::Entered {
         return Err(BridgeError::Internal);
     }
     *phase = Phase::Released;
-    GATE.1.notify_all();
+    gate.1.notify_all();
     Ok(())
 }
 
-pub(crate) fn checkpoint() -> Result<(), BridgeError> {
-    let mut phase = GATE.0.lock().map_err(|_| BridgeError::Internal)?;
+fn checkpoint_gate(gate: &Gate) -> Result<(), BridgeError> {
+    let mut phase = gate.0.lock().map_err(|_| BridgeError::Internal)?;
     if *phase == Phase::Idle {
         return Ok(());
     }
@@ -59,8 +62,8 @@ pub(crate) fn checkpoint() -> Result<(), BridgeError> {
         return Err(BridgeError::Internal);
     }
     *phase = Phase::Entered;
-    GATE.1.notify_all();
-    let (mut phase, timeout) = GATE
+    gate.1.notify_all();
+    let (mut phase, timeout) = gate
         .1
         .wait_timeout_while(phase, LIMIT, |current| *current == Phase::Entered)
         .map_err(|_| BridgeError::Internal)?;
@@ -70,7 +73,39 @@ pub(crate) fn checkpoint() -> Result<(), BridgeError> {
     }
     if timeout.timed_out() && *phase == Phase::Entered {
         *phase = Phase::Idle;
-        GATE.1.notify_all();
+        gate.1.notify_all();
     }
     Err(BridgeError::Internal)
+}
+
+pub(crate) fn arm() -> Result<(), BridgeError> {
+    arm_gate(&OPEN_GATE)
+}
+
+pub(crate) fn wait_entered() -> Result<(), BridgeError> {
+    wait_entered_gate(&OPEN_GATE)
+}
+
+pub(crate) fn release() -> Result<(), BridgeError> {
+    release_gate(&OPEN_GATE)
+}
+
+pub(crate) fn checkpoint() -> Result<(), BridgeError> {
+    checkpoint_gate(&OPEN_GATE)
+}
+
+pub(crate) fn arm_before_publish() -> Result<(), BridgeError> {
+    arm_gate(&PUBLISH_GATE)
+}
+
+pub(crate) fn wait_before_publish_entered() -> Result<(), BridgeError> {
+    wait_entered_gate(&PUBLISH_GATE)
+}
+
+pub(crate) fn release_before_publish() -> Result<(), BridgeError> {
+    release_gate(&PUBLISH_GATE)
+}
+
+pub(crate) fn checkpoint_before_publish() -> Result<(), BridgeError> {
+    checkpoint_gate(&PUBLISH_GATE)
 }

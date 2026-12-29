@@ -169,6 +169,9 @@ class SereaIsolatedAndroidJUnitRunner : AndroidJUnitRunner() {
         const val S1B_CAMPAIGN_ARGUMENT = "sereaS1bCampaign"
         val S1B_ALLOWED_TEST_METHODS = setOf(
             "app.serea.android.core.EmbeddedCoreAdapterTest#processOwnerSurvivesAdapterReplacement",
+            "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle",
+            "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces",
+            "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification",
             "app.serea.android.EmbeddedCoreDiagnosticChatUiTest#diagnosticChatUsesCoreMockAcrossRecreationAndCleansUp",
             "app.serea.android.EmbeddedCoreCloudChatIntegrationTest#fixedCloudProbeCrossesRealCoreBeforeLoopbackRequestAndSettlesUsage",
             "app.serea.android.EmbeddedCoreChatHistoryIntegrationTest#completedChatPersistsHistoryAndUsageAfterCoreGatedLoopbackReply",

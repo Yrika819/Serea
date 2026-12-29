@@ -13,8 +13,8 @@ EVENT = re.compile(
     r"^.*(?:I/SereaTestLifecycle\([^)]*\):|I SereaTestLifecycle:)\s+"
     r"(START|FINISH|FAIL|RUN_FINISH)\|([0-9]+)\|(.+)$"
 )
-EXPECTED_REQUIRED_TESTS = 104
-EXPECTED_ADDITIONAL_TESTS = 33
+EXPECTED_REQUIRED_TESTS = 105
+EXPECTED_ADDITIONAL_TESTS = 40
 EXPECTED_TESTS = EXPECTED_REQUIRED_TESTS + EXPECTED_ADDITIONAL_TESTS
 CALENDAR_STAGE = re.compile(
     r"^.*(?:I/SereaCalendarStage\([^)]*\):|I SereaCalendarStage:)\s+"

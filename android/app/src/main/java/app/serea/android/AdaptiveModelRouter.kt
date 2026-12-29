@@ -353,7 +353,9 @@ internal class RoutedModelChatPort(
     private val contractFactory: ((ModelChatRequest, ModelDescriptor) -> EgressContract)? = null,
     private val policy: () -> ModelRoutingPolicy,
 ) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         if (request.selectedModelId != null) throw ModelChatFailure("Model ID is assigned only by the router.")
         val current = policy()
         val relevantContextCharacters = request.context.asSequence()
@@ -407,7 +409,7 @@ internal class RoutedModelChatPort(
             routedRequest.copy(egressContract = contractFactory.invoke(routedRequest, model))
         } else routedRequest
         return withContext(CloudProviderRequestContext(current.requestedOutputTokens)) {
-            delegate.send(preparedRequest)
+            delegate.send(preparedRequest, onDelta)
         }
     }
 }

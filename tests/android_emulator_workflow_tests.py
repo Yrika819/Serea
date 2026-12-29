@@ -742,7 +742,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         self.assertIn('sentinel_seed_result" -eq 0 && -z "$(adb shell pm path "$isolated_package"', campaign)
         self.assertIn('[[ "$sdk_ok" == true && "$data_isolation_result" == PASS && "$process_death_target_ready" == true ]]', campaign)
         self.assertIn('"$data_isolation_result" == PASS', campaign)
-        self.assertIn('--minimum 137', campaign)
+        self.assertIn('--minimum 145', campaign)
         self.assertIn('timeout --signal=INT --kill-after=120s 40m ./gradlew', campaign)
 
     def test_api_instrumentation_evidence_has_distinct_artifact_names(self) -> None:
@@ -1610,7 +1610,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
     def test_sentinel_rejects_stale_pass_and_current_failure_wins(self) -> None:
         script = (ROOT / "tools/run_android_data_sentinel.sh").read_text(encoding="utf-8")
         receiver = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text(encoding="utf-8")
-        self.assertIn('request_id="sentinel-${BASHPID}-$(date +%s%N)-${RANDOM}"', script)
+        self.assertIn('request_id="sentinel-$$-$(date +%s)-${RANDOM}"', script)
         self.assertIn('--es requestId "$request_id"', script)
         self.assertIn('am broadcast -f 0x20 -n "$receiver"', script)
         self.assertIn('adb logcat -d -s SereaProcessDeath:V', script)
@@ -1673,7 +1673,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
     def test_process_death_phases_require_a_fresh_request_result(self) -> None:
         script = (ROOT / "tools/run_android_process_death_harness.sh").read_text(encoding="utf-8")
         helper = (ROOT / "tools/prepare_isolated_instrumentation_target.sh").read_text(encoding="utf-8")
-        self.assertIn('request_id="process-${BASHPID}-$(date +%s%N)-${RANDOM}"', script)
+        self.assertIn('request_id="process-$$-$(date +%s)-${RANDOM}"', script)
         self.assertIn('--es requestId "$request_id"', script)
         self.assertIn('am broadcast -f 0x20 -n "$receiver"', script)
         self.assertIn('adb logcat -d -s SereaProcessDeath:V', script)
@@ -1762,7 +1762,7 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         verification = next(step for step in aggregate["steps"] if step.get("id") == "instrumentation")["run"]
         self.assertIn("verify_android_formal_aggregate.py", verification)
         module = (ROOT / "tools/verify_android_formal_aggregate.py").read_text(encoding="utf-8")
-        for required in ("api26_result", "api35_result", "137", "33", "skipped", "process-death-status.txt", "data-isolation-status.txt", "source_sha", "run_id"):
+        for required in ("api26_result", "api35_result", "145", "40", "skipped", "process-death-status.txt", "data-isolation-status.txt", "source_sha", "run_id"):
             self.assertIn(required, module)
         self.assertIn("result=PASS", module)
         self.assertIn("result=FAIL", module)
@@ -2128,8 +2128,16 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
     def test_synthetic_outbox_recovery_runs_across_isolated_process_death(self) -> None:
         receiver = (ROOT / "android/app/src/debug/java/app/serea/android/ProcessDeathHarnessReceiver.kt").read_text(encoding="utf-8")
         harness = (ROOT / "tools/run_android_process_death_harness.sh").read_text(encoding="utf-8")
-        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) prepareSyntheticOutbox', receiver)
-        self.assertRegex(receiver, r'if \(context\.packageName == ISOLATED_PACKAGE\)\s*\{\s*stage\("verify synthetic outbox recovery"\)\s*verifySyntheticOutbox\(context, token\)\s*\}')
+        prepare_seed = receiver.split('private suspend fun prepare(', 1)[1].split('private suspend fun verify(', 1)[0]
+        self.assertIn('if (context.packageName == ISOLATED_PACKAGE) {', prepare_seed)
+        self.assertIn('prepareSyntheticLongHistories(context, repository, token, base)', prepare_seed)
+        self.assertIn('prepareSyntheticOutbox(context, token, base)', prepare_seed)
+        verify_seed = receiver.split('private suspend fun verify(', 1)[1].split('private fun syntheticLongHistoryIds(', 1)[0]
+        isolated_verify = verify_seed.split('if (context.packageName == ISOLATED_PACKAGE) {', 1)[1].split('}', 1)[0]
+        self.assertIn('stage("verify synthetic outbox recovery")', isolated_verify)
+        self.assertIn('verifySyntheticOutbox(context, token)', isolated_verify)
+        self.assertLess(isolated_verify.index('verifySyntheticLongHistories'), isolated_verify.index('verifySyntheticLongHistoryViewModel'))
+        self.assertLess(isolated_verify.index('verifySyntheticLongHistoryViewModel'), isolated_verify.index('verifySyntheticOutbox'))
         prepare = receiver.split('private suspend fun prepareSyntheticOutbox(', 1)[1].split('private suspend fun verifySyntheticOutbox(', 1)[0]
         verify = receiver.split('private suspend fun verifySyntheticOutbox(', 1)[1].split('private suspend fun prepareTasks(', 1)[0]
         self.assertIn('recordSyntheticCompletions = true', prepare)
@@ -2161,12 +2169,12 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
             self.assertIn("last_test_started=a.Second#blocked", contents)
             self.assertIn("last_test_finished=a.First#done", contents)
             self.assertIn("unfinished_test=a.Second#blocked", contents)
-            self.assertIn("expected_test_cases=137", contents)
-            self.assertIn("original_required_test_cases=104", contents)
-            self.assertIn("additional_test_cases=33", contents)
-            self.assertIn("original_required_started=0/104", contents)
-            self.assertIn("additional_started=0/33", contents)
-            self.assertIn("tests_not_started=135", contents)
+            self.assertIn("expected_test_cases=145", contents)
+            self.assertIn("original_required_test_cases=105", contents)
+            self.assertIn("additional_test_cases=40", contents)
+            self.assertIn("original_required_started=0/105", contents)
+            self.assertIn("additional_started=0/40", contents)
+            self.assertIn("tests_not_started=143", contents)
             self.assertIn("tests_started_without_finish=1", contents)
             self.assertIn("runner_test_count=2", contents)
             self.assertIn("runner_failure_count=0", contents)

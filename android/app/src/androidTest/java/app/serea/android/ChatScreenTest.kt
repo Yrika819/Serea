@@ -226,7 +226,9 @@ class ChatScreenTest {
             logForegroundOwnership("INITIAL_FOCUSED", stage)
             loggedFocusedOwnershipBaseline = true
         }
-        if (!hasWindowFocus) {
+        var systemWindowOwner = !hasWindowFocus && initialActivity?.let(::windowManagerOwnsChatActivity) == true
+        Log.i(FOCUS_OWNERSHIP_LOG_TAG, "SYSTEM_WINDOW_OWNER|stage=$stage|ownsChatActivity=$systemWindowOwner")
+        if (!hasWindowFocus && !systemWindowOwner) {
             logForegroundOwnership("BEFORE_SCENARIO_RECREATE", stage)
             val oldActivity = initialActivity
             compose.activityRule.scenario.recreate()
@@ -236,8 +238,20 @@ class ChatScreenTest {
                 "ActivityScenario.recreate() did not replace the Chat Activity after focus loss",
                 oldActivity != null && recoveryActivity !== oldActivity,
             )
+            systemWindowOwner = recoveryActivity?.let(::windowManagerOwnsChatActivity) == true
         }
-        val focused = runCatching {
+        val focused = if (systemWindowOwner) {
+            var lifecycleResumed = false
+            compose.activityRule.scenario.onActivity { activity ->
+                hasWindowFocus = activity.window.decorView.hasWindowFocus()
+                lifecycleResumed = activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
+                activitySnapshot = "activity=${activity.javaClass.simpleName}@${System.identityHashCode(activity)} " +
+                    "lifecycle=${activity.lifecycle.currentState} windowFocus=$hasWindowFocus " +
+                    "windowManagerOwner=$systemWindowOwner attached=${activity.window.decorView.isAttachedToWindow} " +
+                    "visible=${activity.window.decorView.isShown}"
+            }
+            lifecycleResumed
+        } else runCatching {
             compose.waitUntil(20_000) {
                 var lifecycleResumed = false
                 compose.activityRule.scenario.onActivity { activity ->
@@ -275,6 +289,24 @@ class ChatScreenTest {
                 restoreFinished,
             )
         }
+    }
+
+    /**
+     * Android 15 emulator logs can report a focused/resumed MainActivity to WindowManager while
+     * the recreated DecorView never receives its focus callback. Use the system owner only when
+     * both current-window and top-resumed ownership match; subsequent real input assertions still
+     * verify that the UI actually receives touches and text.
+     */
+    private fun windowManagerOwnsChatActivity(activity: MainActivity): Boolean {
+        val component = "${activity.packageName}/${activity.javaClass.name}"
+        val windowDump = runCatching { shell("dumpsys window") }.getOrDefault("")
+        val activityDump = runCatching { shell("dumpsys activity activities") }.getOrDefault("")
+        val currentWindow = windowDump.lineSequence().any { it.contains("mCurrentFocus") && it.contains(component) }
+        val focusedApp = windowDump.lineSequence().any { it.contains("mFocusedApp") && it.contains(component) }
+        val resumedActivity = activityDump.lineSequence().any {
+            (it.contains("topResumedActivity") || it.contains("ResumedActivity")) && it.contains(component)
+        }
+        return currentWindow && focusedApp && resumedActivity
     }
 
     /** Emit bounded, content-free ownership details only while diagnosing a missing window focus. */

@@ -3,12 +3,60 @@ package app.serea.android.tasks
 import java.io.File
 import java.time.Instant
 
+/** Whether the alert for one recorded deadline has been shown. */
+enum class TaskDeadlineAlert {
+    /** Not shown yet. System reconciliation re-arms it, even after the deadline. */
+    PENDING,
+
+    DELIVERED,
+
+    /** A record saved before alerts were recorded: once overdue, it may or may not have been shown. */
+    UNRECORDED,
+}
+
 /** Stable projection of a timed, open task onto a one-shot Android deadline alert. */
 data class TaskDeadlineReminderPlan(
     val taskId: String,
     val taskRevision: Long,
     val triggerAtEpochMillis: Long,
-)
+    val alert: TaskDeadlineAlert = TaskDeadlineAlert.PENDING,
+) {
+    fun isFor(other: TaskDeadlineReminderPlan): Boolean = taskId == other.taskId &&
+        taskRevision == other.taskRevision && triggerAtEpochMillis == other.triggerAtEpochMillis
+}
+
+/** Index line format. Records without the fourth field predate alert recording. */
+internal object TaskDeadlineReminderRecord {
+    fun encode(plan: TaskDeadlineReminderPlan): String {
+        val fields = "${plan.taskId}|${plan.taskRevision}|${plan.triggerAtEpochMillis}"
+        return when (plan.alert) {
+            TaskDeadlineAlert.PENDING -> "$fields|pending"
+            TaskDeadlineAlert.DELIVERED -> "$fields|delivered"
+            TaskDeadlineAlert.UNRECORDED -> fields
+        }
+    }
+
+    fun decode(value: String): TaskDeadlineReminderPlan {
+        val parts = value.split('|')
+        if (parts.size != 3 && parts.size != 4) {
+            throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
+        }
+        try { TaskValidation.validateId(parts[0]) } catch (_: InvalidTaskException) {
+            throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
+        }
+        val revision = parts[1].toLongOrNull()?.takeIf { it > 0 }
+            ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid revision.")
+        val triggerAt = parts[2].toLongOrNull()?.takeIf { it > 0 }
+            ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid deadline.")
+        val alert = when (parts.getOrNull(3)) {
+            null -> TaskDeadlineAlert.UNRECORDED
+            "pending" -> TaskDeadlineAlert.PENDING
+            "delivered" -> TaskDeadlineAlert.DELIVERED
+            else -> throw TaskStorageUnavailableException("Saved task reminders contain an invalid alert state.")
+        }
+        return TaskDeadlineReminderPlan(parts[0], revision, triggerAt, alert)
+    }
+}
 
 /**
  * Plans only future timed deadlines. All-day tasks have no time-of-day contract and therefore
@@ -116,10 +164,19 @@ class TaskDeadlineReminderCoordinator(
                     retained[taskId] = nextPlan
                 }
             } else {
-                if (nextPlan != null && (forceReschedule || nextPlan != oldPlan)) backend.schedule(nextPlan)
-                // Keep the last plan when its deadline has elapsed. This prevents a regular refresh
+                // A record from before alert recording is safe to re-arm only while its deadline
+                // is still ahead: once overdue it may already have been shown.
+                val plan = if (oldPlan.alert == TaskDeadlineAlert.UNRECORDED && nextPlan != null) {
+                    nextPlan
+                } else {
+                    oldPlan
+                }
+                // A reboot drops alarms. System reconciliation restores every alert not shown yet,
+                // including one whose deadline passed meanwhile: a past alarm fires at once.
+                if (forceReschedule && plan.alert == TaskDeadlineAlert.PENDING) backend.schedule(plan)
+                // Keep the plan when its deadline has elapsed. This prevents a regular refresh
                 // from dismissing the one notification already delivered for an overdue task.
-                retained[taskId] = oldPlan
+                retained[taskId] = plan
             }
         }
 
@@ -130,6 +187,26 @@ class TaskDeadlineReminderCoordinator(
             }
         }
         index.replace(retained.values.toSet())
+    }
+
+    /**
+     * Runs [notify] unless this deadline's alert was already shown, and records a successful one.
+     * Sharing the reconciliation lock keeps a re-armed alarm from showing the same alert twice.
+     */
+    fun notifyOnce(alarm: TaskDeadlineReminderPlan, notify: () -> Boolean): Boolean = synchronized(LOCK) {
+        val records = try {
+            index.read()
+        } catch (_: TaskStorageUnavailableException) {
+            // Losing the record must not lose the alert; reconciliation rebuilds the index.
+            return@synchronized notify()
+        }
+        val record = records.firstOrNull { it.isFor(alarm) }
+        if (record?.alert == TaskDeadlineAlert.DELIVERED) return@synchronized true
+        val shown = notify()
+        if (shown && record != null) {
+            index.replace(records - record + record.copy(alert = TaskDeadlineAlert.DELIVERED))
+        }
+        shown
     }
 
     private companion object {

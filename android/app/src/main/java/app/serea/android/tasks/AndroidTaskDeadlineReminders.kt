@@ -35,6 +35,9 @@ internal class AndroidTaskDeadlineReminderService(context: Context) : TaskDeadli
 
     override fun reconcile(tasks: List<Task>, now: Instant, forceReschedule: Boolean) =
         coordinator.reconcile(tasks, now, forceReschedule)
+
+    fun notifyOnce(alarm: TaskDeadlineReminderPlan, notify: () -> Boolean): Boolean =
+        coordinator.notifyOnce(alarm, notify)
 }
 
 internal class AndroidTaskDeadlineReminderIndex(context: Context, private val cipher: TaskCipher) : TaskDeadlineReminderIndex {
@@ -61,7 +64,7 @@ internal class AndroidTaskDeadlineReminderIndex(context: Context, private val ci
         }
         if (serialized.isEmpty()) throw invalidIndex()
         val records = try {
-            serialized.lineSequence().map(::decode).toList()
+            serialized.lineSequence().map(TaskDeadlineReminderRecord::decode).toList()
         } catch (error: TaskStorageUnavailableException) {
             throw invalidIndex(error)
         }
@@ -77,23 +80,10 @@ internal class AndroidTaskDeadlineReminderIndex(context: Context, private val ci
             check(editor.remove(KEY_PLANS).commit()) { "Task reminder index could not be persisted." }
             return
         }
-        val plaintext = plans.joinToString("\n") { "${it.taskId}|${it.taskRevision}|${it.triggerAtEpochMillis}" }
+        val plaintext = plans.joinToString("\n", transform = TaskDeadlineReminderRecord::encode)
             .toByteArray(Charsets.UTF_8)
         val encrypted = cipher.encrypt(CIPHER_RECORD_ID, plaintext)
         check(editor.putString(KEY_PLANS, encrypted).commit()) { "Task reminder index could not be persisted." }
-    }
-
-    private fun decode(value: String): TaskDeadlineReminderPlan {
-        val parts = value.split('|')
-        if (parts.size != 3) throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
-        try { TaskValidation.validateId(parts[0]) } catch (_: InvalidTaskException) {
-            throw TaskStorageUnavailableException("Saved task reminders contain an invalid record.")
-        }
-        val revision = parts[1].toLongOrNull()?.takeIf { it > 0 }
-            ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid revision.")
-        val triggerAt = parts[2].toLongOrNull()?.takeIf { it > 0 }
-            ?: throw TaskStorageUnavailableException("Saved task reminders contain an invalid deadline.")
-        return TaskDeadlineReminderPlan(parts[0], revision, triggerAt)
     }
 
     private fun invalidIndex(cause: Exception? = null) =
@@ -282,10 +272,11 @@ class TaskDeadlineReminderReceiver : BroadcastReceiver() {
             try {
                 val repository = encryptedTaskRepository(context)
                 val plan = TaskDeadlineReminderPlan(taskId, revision, triggerAt)
-                val deliveryResult = TaskDeadlineReminderDelivery(
-                    repository,
-                    AndroidTaskDeadlineNotificationSink(context),
-                ).deliver(plan, Instant.now())
+                val reminders = AndroidTaskDeadlineReminderService(context)
+                val sink = AndroidTaskDeadlineNotificationSink(context)
+                val deliveryResult = TaskDeadlineReminderDelivery(repository) { task ->
+                    reminders.notifyOnce(plan) { sink.notify(task) }
+                }.deliver(plan, Instant.now())
                 if (BuildConfig.DEBUG && deliveryResult == TaskDeadlineDeliveryResult.PERMISSION_BLOCKED) {
                     Log.i(TAG, "Local task deadline alarm received; notification delivery is currently unavailable.")
                 }

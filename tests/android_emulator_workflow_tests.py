@@ -768,6 +768,8 @@ class AndroidEmulatorWorkflowTests(unittest.TestCase):
         self.assertEqual(
             [
                 "bash ../tools/run_android_cloud_core_probe_ci.sh",
+                # The one pre-test retry of a 16 KB probe.
+                "bash ../tools/run_android_cloud_core_probe_ci.sh",
                 "bash ../tools/run_android_instrumentation_campaign.sh 26",
                 "bash ../tools/run_android_api35_campaign.sh",
                 "bash tools/test_personal_beta_identity.sh",

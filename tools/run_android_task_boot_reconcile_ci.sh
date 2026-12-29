@@ -143,6 +143,32 @@ wait_for_stable_boot() {
   return 1
 }
 
+# PackageManager saves the stopped state some seconds after it changes, and `adb reboot`
+# does not flush a pending save. A package that the next boot reads as stopped gets no
+# BOOT_COMPLETED, so wait until the file on disk says it is not stopped.
+wait_for_saved_unstopped_state() {
+  local restrictions='/data/system/users/0/package-restrictions.xml'
+  local record="$evidence/package-restrictions-before-reboot.txt"
+  local errors="$evidence/package-restrictions-errors.txt"
+  local started=$SECONDS deadline=$((SECONDS + 60)) state previous=''
+  : > "$record"
+  while (( SECONDS < deadline )); do
+    state="$(timeout 10s adb -s "$serial" shell abx2xml "$restrictions" - 2>"$errors" \
+      | python3 "$GITHUB_WORKSPACE/tools/android_package_stopped_state.py" "$target_package" 2>>"$errors")" \
+      || state=unreadable
+    if [[ "$state" != "$previous" ]]; then
+      printf 'saved_stopped=%s after_seconds=%s\n' "$state" "$((SECONDS - started))" | tee -a "$record"
+      previous="$state"
+    fi
+    [[ "$state" == false ]] && return 0
+    sleep 1
+  done
+  cat "$errors" >&2 || true
+  echo "PackageManager did not save stopped=false for $target_package before the reboot (last: $state)." >&2
+  return 1
+}
+wait_for_saved_unstopped_state
+
 set +e
 timeout 15s adb -s "$serial" reboot > "$evidence/adb-reboot-command.txt" 2>&1
 reboot_status=$?
@@ -179,6 +205,11 @@ for firewall in iptables ip6tables; do
   esac
 done
 wait_for_stable_boot after-root-firewall
+
+# Recorded for diagnosis only; the alarm proof below decides the result.
+adb -s "$serial" shell dumpsys package "$target_package" 2>&1 | tr -d '\r' \
+  > "$evidence/package-state-after-reboot.txt" || true
+echo "package state after reboot: $(grep -Eo 'stopped=(true|false)' "$evidence/package-state-after-reboot.txt" | head -n 1 || true)"
 
 post_uptime="$(adb -s "$serial" shell cat /proc/uptime | awk 'NR==1 {print $1}')"
 [[ "$post_uptime" =~ ^[0-9]+(\.[0-9]+)?$ ]]

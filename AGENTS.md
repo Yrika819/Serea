@@ -13,13 +13,16 @@ This file is the repository entry point for coding assistants and review agents.
 
 At session start, **fetch main and target PR status from GitHub**. SHA values and dated check results in documents are snapshots, not evergreen facts.
 
-## Current handoff snapshot (2026-11-13 UTC)
+## Current handoff snapshot (2026-12-29 UTC)
 
-- Canonical main `8c137c538135d66fb2dab16bd74c10cc56146da4`; Tree `792287a6b359c547f7a2026e7c3d2054be541176`. This includes merged PR #237 (Cargo 1.100 release artifact support and rustfmt-only formatting in `types.rs`).
-- H4-A is complete through merged PR #234 (`eaa8f7cefb608d846c336a972f33b0812f269f57` was the prior main HEAD). PR #232 remains **OPEN, not merged, and ready for review (not Draft)**; its Primary-only implementation is on main through #234. Do not change PR #232.
-- PR #231 already merged. Synthetic in-flight Consent Process Death E2E passed on Android API 26 and 35; this does **not** establish success of real Google OAuth.
-- H4-B implementation is in PR #236, still Draft and now synchronized with main. Its current validation is running on HEAD `43698d47caa134b2b0fc0ffef43daffed2d669f3` (a dated snapshot); Private Google HTTP remains disabled and no real Google connection is authorized.
-- PR #233 is the documentation-only roadmap handoff. Its recorded pre-sync HEAD is a historical snapshot; current branch state and checks must be fetched from GitHub.
+- Canonical main `9e4da862e2c9b93731ad04def7ed83888fc6f689`; Tree `7107843920288d92e256336614dda6610570fda7` (through PR #260, 2026-11-23).
+- **Current development is on `integration/phase-p-foundation-quality-commit-20261211`, not on main** (Owner statement, 2026-12-29). At `eb335aaa9c474ac21cee714801c62d405867747b` (Tree `decbaf40c76cd6eb85687f2e2d99ed0ac68a51f4`) it contains main and is 370 commits ahead. None of that is on main.
+- The path to main is a stack of open Draft PRs: #277 ← #278 ← #279 ← #280 ← #281 (Phase N) ← #284 (Phase P, whose head is the integration branch). The older Serea v1.3 Draft PRs (#261–#276) are also still open.
+- Merged into the integration branch on 2026-12-29: #287 (README status), #288 (clippy on Rust 1.101), #289 (current-state Calendar docs), #290 (user-unlock probe in the boot reconcile CI job).
+- Open CI problem: `task-reminder-boot-reconcile-os` passed on #290's head and then failed on `eb335aa`, which has the same tree: no alarm had been restored after the reboot. This is a test-body failure and its cause is not yet established.
+- Draft PR #291 retries a 16 KB Embedded Core job once when system_server dies before the test. Its current state must be fetched from GitHub.
+- Real Google Calendar read exists only behind Private Beta build-time gates that are off by default (HTTP gate approved in PR #259). The Owner reports one real read on 2026-11-23 with Private Beta v44; this was not independently verified, and it is not a standing authorization. Real Gmail access has not been performed, and general Cloud AI chat sending is off.
+- H4-A is complete through merged PR #234. PR #232 remains **open and not merged** (not Draft); do not change it. PR #231, #233 and #236 (H4-B) are merged.
 - This is a dated handoff snapshot. Fetch GitHub before acting and distinguish current state from historical snapshots in the roadmap.
 
 ## Hard boundaries
@@ -37,5 +40,20 @@ At session start, **fetch main and target PR status from GitHub**. SHA values an
 ## Testing and reporting
 
 For changes affecting Android / OAuth or release gates: retain API 26/35 Formal, Required 4 checks, Private/Public variant isolation, Unit/Integration/Security, RustSec, Native Platform, SQLite portability and Git identity (as applicable). Keep test counts and failure assertions intact; distinguish `NOT_RUN`, `NOT_DELIVERED`, `DELIVERED_REJECTED`, `HOST_INFRA`, `TEST_FAILURE`.
+
+### What blocks a merge, and what to do when CI fails (Owner rules, 2026-12-29)
+
+The Required checks are `Linux fast checks`, `Linux stable full validation`, `Linux MSRV 1.89.0` and `Android Emulator Required Gate`. The gate does not include the `Android Embedded Core Runtime` jobs, so read their results separately.
+
+1. Only two things block a merge: a failure of one of the 4 Required checks, and a failure of a Serea test body.
+2. An environmental failure before the test body starts (for example a macOS runner that was never acquired, or a system_server crash) may be re-run **once**. If it fails again, record it as `HOST_INFRA` / `NOT_RUN` and move on. Never report it as success. A failure that cannot be judged is **not** treated as environmental.
+3. After two failures at the same place, do not re-run; investigate the cause from the evidence.
+4. Repairing CI itself gets at most **2 additional pushes per PR**. If it is still not fixed, record it in an Issue, park it and return to the product work.
+5. While CI runs, carry on with the next work that does not depend on it.
+6. Never get a pass by deleting tests, loosening expected values or removing a check from the Required list.
+
+Merging, leaving Draft and changing main still require the Owner's approval, as under Hard boundaries.
+
+### Reporting
 
 Before claiming DONE, report exact PR, HEAD, Tree, same-SHA check runs, independent review (separate from GitHub APPROVED), any non-Required failures, and outstanding Owner decisions. End with `DONE`, `READY_FOR_OWNER_REVIEW`, `PARTIAL`, or `BLOCKED` based on actual evidence.

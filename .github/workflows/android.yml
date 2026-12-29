@@ -403,10 +403,18 @@ jobs:
           emulator-options: >-
             -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
             ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}
+            ${{ matrix.expected_page_size == 16384 && format('-logcat Zygote:v,*:s -logcat-output {0}/serea-emulator-logcat-attempt-1.txt', runner.temp) || '' }}
           force-avd-creation: true
           disable-linux-hw-accel: false
           working-directory: android
           script: bash ../tools/run_android_cloud_core_probe_ci.sh
+      - name: Keep the Zygote lines of attempt 1
+        if: always() && matrix.expected_page_size == 16384
+        run: >-
+          bash tools/android_save_zygote_log.sh
+          "$RUNNER_TEMP/serea-emulator-logcat-attempt-1.txt"
+          android/app/build/outputs/c09c-cloud-core/emulator-zygote-attempt-1.txt
+
       - name: Decide whether the 16 KB probe may be retried
         id: pre-test-retry
         if: steps.cloud-core-runtime.outcome == 'failure'
@@ -433,10 +441,18 @@ jobs:
           emulator-options: >-
             -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
             ${{ matrix.emulator_memory_mb && format('-memory {0}', matrix.emulator_memory_mb) || '' }}
+            ${{ matrix.expected_page_size == 16384 && format('-logcat Zygote:v,*:s -logcat-output {0}/serea-emulator-logcat-attempt-2.txt', runner.temp) || '' }}
           force-avd-creation: true
           disable-linux-hw-accel: false
           working-directory: android
           script: bash ../tools/run_android_cloud_core_probe_ci.sh
+      - name: Keep the Zygote lines of attempt 2
+        if: always() && steps.pre-test-retry.outcome == 'success'
+        run: >-
+          bash tools/android_save_zygote_log.sh
+          "$RUNNER_TEMP/serea-emulator-logcat-attempt-2.txt"
+          android/app/build/outputs/c09c-cloud-core/emulator-zygote-attempt-2.txt
+
       - name: Upload Owner candidate, runtime pair, and isolation evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

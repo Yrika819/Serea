@@ -3,6 +3,32 @@
 # system_server died before any test work started. Sourced by the probe script;
 # tools/android_pre_test_retry_gate.sh acts on the recorded decision.
 
+# A logcat line written by the Zygote tag, in threadtime or brief format.
+SEREA_ZYGOTE_LINE='^([0-9]{2}-[0-9]{2} [0-9:.]+ +[0-9]+ +[0-9]+ [VDIWEF] Zygote *: |[VDIWEF]/Zygote *\( *[0-9]+\): )'
+
+# Used only when the probe script never started, so no PID was recorded. Prints
+# the PID when the log shows Zygote creating a system_server and that same PID
+# terminating. Anything less fails.
+serea_zygote_recorded_system_server_death() {
+  local log="$1" line message
+  local created=' '
+  local born='^System server process ([0-9]+) has been created$'
+  local died='^Exit zygote because system server \(pid ([0-9]+)\) has terminated$'
+  [[ -f "$log" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ $SEREA_ZYGOTE_LINE ]] || continue
+    message="${line#"${BASH_REMATCH[0]}"}"
+    if [[ "$message" =~ $born ]]; then
+      created+="${BASH_REMATCH[1]} "
+    elif [[ "$message" =~ $died && "$created" == *" ${BASH_REMATCH[1]} "* ]]; then
+      echo "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done < "$log"
+  return 1
+}
+
 # Prints the system_server PID, or "none" when the device answers and no such
 # process exists. Fails when the device does not answer.
 serea_system_server_pid() {

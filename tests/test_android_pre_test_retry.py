@@ -15,6 +15,7 @@ from tools.verify_cloud_core_probe_apks import METHODS
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "tools/android_pre_test_retry.sh"
 GATE = ROOT / "tools/android_pre_test_retry_gate.sh"
+SAVE = ROOT / "tools/android_save_zygote_log.sh"
 PROBE = ROOT / "tools/run_android_cloud_core_probe_ci.sh"
 LOOPBACK = (
     "app.serea.android.EmbeddedCoreCloudChatIntegrationTest"
@@ -161,46 +162,161 @@ class ProbeScriptRetryDecisionTests(unittest.TestCase):
         self.assertIn("retry=false\nreason=no_baseline_pid\n", result.stderr)
 
 
+def zygote(message: str, tag: str = "Zygote  ", level: str = "I") -> str:
+    """One threadtime logcat line."""
+    return f"12-29 10:14:01.123   412   412 {level} {tag}: {message}\n"
+
+
+def born(pid: int) -> str:
+    return zygote(f"System server process {pid} has been created")
+
+
+def died(pid: int) -> str:
+    return zygote(f"Exit zygote because system server (pid {pid}) has terminated", level="E")
+
+
 class RetryGateTests(unittest.TestCase):
-    def _gate(self, decision: str | None, test_started: bool = False, used: bool = False):
+    def _gate(
+        self,
+        decision: str | None = None,
+        script_started: bool = False,
+        test_started: bool = False,
+        used: bool = False,
+        log: str | None = None,
+    ):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         output = Path(temporary.name)
         evidence = output / "runtime-evidence"
-        evidence.mkdir()
+        if script_started or test_started or decision is not None:
+            evidence.mkdir()
+        if script_started:
+            (evidence / "system-server-baseline.txt").write_text("1000\n", encoding="utf-8")
         if decision is not None:
             (evidence / "pre-test-retry-decision.txt").write_text(decision, encoding="utf-8")
         if test_started:
             (evidence / "test-started").write_text("", encoding="utf-8")
         if used:
             (output / "runtime-evidence-first-attempt").mkdir()
+        if log is not None:
+            (output / "emulator-zygote-attempt-1.txt").write_text(log, encoding="utf-8")
         result = subprocess.run(
             ["bash", str(GATE), str(output)], capture_output=True, text=True, check=False
         )
         return result, output
 
-    def test_qualifying_failure_keeps_first_attempt_evidence_and_says_so_in_the_log(self) -> None:
-        result, output = self._gate("retry=true\nreason=system_server_died\n")
-        self.assertEqual(0, result.returncode, result.stderr)
+    def _assert_retried(self, result, output: Path, log: str | None) -> str:
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("::warning title=16 KB probe retried::", result.stdout)
-        self.assertIn("reason=system_server_died", result.stdout)
-        kept = output / "runtime-evidence-first-attempt/pre-test-retry-decision.txt"
-        self.assertTrue(kept.is_file())
         self.assertFalse((output / "runtime-evidence").exists())
+        if log is not None:
+            kept_log = output / "emulator-zygote-attempt-1.txt"
+            self.assertEqual(log, kept_log.read_text(encoding="utf-8"))
+        return (output / "runtime-evidence-first-attempt/pre-test-retry-decision.txt").read_text(
+            encoding="utf-8"
+        )
 
-    def test_every_other_failure_fails_the_job_and_leaves_evidence_in_place(self) -> None:
-        for name, arguments in {
-            "no decision": {"decision": None},
-            "not retryable": {"decision": "retry=false\nreason=system_server_unchanged\n"},
-            "near match": {"decision": "retry=true-ish\n"},
-            "test started": {"decision": "retry=true\n", "test_started": True},
-            "retry already used": {"decision": "retry=true\n", "used": True},
+    def test_script_decision_keeps_first_attempt_evidence_and_says_so_in_the_log(self) -> None:
+        result, output = self._gate("retry=true\nreason=system_server_died\n", script_started=True)
+        self.assertIn("reason=system_server_died", result.stdout)
+        self._assert_retried(result, output, None)
+
+    def test_matching_zygote_lines_allow_a_retry_when_the_script_never_started(self) -> None:
+        brief = (
+            "I/Zygote  (  412): System server process 512 has been created\r\n"
+            "E/Zygote  (  412): Exit zygote because system server (pid 512) has terminated\r\n"
+        )
+        for name, log in {
+            "threadtime": born(512) + died(512),
+            "other zygote lines around": zygote("begin preload") + born(512) + born(900) + died(900),
+            "brief format": brief,
         }.items():
             with self.subTest(name):
-                result, output = self._gate(**arguments)
+                result, output = self._gate(log=log)
+                kept = output / "emulator-zygote-attempt-1.txt"
+                decision = self._assert_retried(result, output, None)
+                self.assertIn("reason=system_server_died_before_probe_script\n", decision)
+                self.assertTrue(kept.is_file())
+
+    def test_anything_less_than_a_matching_pair_is_refused_without_the_script(self) -> None:
+        for name, log in {
+            "no log": None,
+            "empty log": "",
+            "broken pipe only": "cmd: Failure calling service input: Broken pipe (32)\n",
+            "boot failure after creation": born(512),
+            "boot failure before creation": zygote("begin preload"),
+            "termination only": died(512),
+            "pid mismatch": born(512) + died(513),
+            "pid prefix": born(5120) + died(512),
+            "terminated before created": died(512) + born(512),
+            "other tag": zygote("System server process 512 has been created", "Other")
+            + zygote("Exit zygote because system server (pid 512) has terminated", "Other"),
+            "tag only in the message": zygote(
+                "Zygote: System server process 512 has been created", "Other"
+            )
+            + died(512),
+            "extra text": born(512).rstrip("\n") + " again\n" + died(512),
+        }.items():
+            with self.subTest(name):
+                result, output = self._gate(log=log)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn("not retried", result.stdout)
+                self.assertFalse((output / "runtime-evidence-first-attempt").exists())
+
+    def test_zygote_lines_never_override_a_script_that_started(self) -> None:
+        log = born(512) + died(512)
+        for name, arguments in {
+            "no decision": {"script_started": True},
+            "not retryable": {
+                "script_started": True,
+                "decision": "retry=false\nreason=system_server_unchanged\n",
+            },
+            "near match": {"script_started": True, "decision": "retry=true-ish\n"},
+            "test started": {"test_started": True, "script_started": True, "decision": "retry=true\n"},
+            "test marker alone": {"test_started": True},
+        }.items():
+            with self.subTest(name):
+                result, output = self._gate(log=log, **arguments)
                 self.assertEqual(1, result.returncode, result.stdout)
                 self.assertTrue((output / "runtime-evidence").is_dir())
                 self.assertIn("not retried", result.stdout)
+
+    def test_only_one_retry_is_ever_used(self) -> None:
+        for name, arguments in {
+            "script": {"script_started": True, "decision": "retry=true\n"},
+            "logcat": {"log": born(512) + died(512)},
+        }.items():
+            with self.subTest(name):
+                result, _ = self._gate(used=True, **arguments)
+                self.assertEqual(1, result.returncode, result.stdout)
+
+
+class SaveZygoteLogTests(unittest.TestCase):
+    def _save(self, raw_text: str | None):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        raw = Path(temporary.name) / "raw.txt"
+        saved = Path(temporary.name) / "out/emulator-zygote-attempt-1.txt"
+        if raw_text is not None:
+            raw.write_text(raw_text, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", str(SAVE), str(raw), str(saved)], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result, raw, saved
+
+    def test_only_zygote_lines_are_kept_and_the_raw_file_is_removed(self) -> None:
+        secret = zygote("sereaCampaignToken c09c-1-1-abcdef mentions Zygote: here", "TestRunner")
+        result, raw, saved = self._save(born(512) + secret + "plain c09c-1-1-abcdef\n" + died(512))
+        self.assertEqual(born(512) + died(512), saved.read_text(encoding="utf-8"))
+        self.assertFalse(raw.exists())
+        self.assertNotIn("c09c-1-1-abcdef", result.stdout)
+        self.assertIn("System server process 512 has been created", result.stdout)
+
+    def test_missing_capture_saves_nothing(self) -> None:
+        result, _, saved = self._save(None)
+        self.assertFalse(saved.exists())
+        self.assertIn("No emulator logcat was captured.", result.stdout)
 
 
 class RetryWorkflowTests(unittest.TestCase):
@@ -221,13 +337,31 @@ class RetryWorkflowTests(unittest.TestCase):
             [first], [step for step in steps if "continue-on-error" in step],
             "only the first attempt may continue after a failure",
         )
-        self.assertEqual(steps.index(first) + 1, steps.index(gate))
+        keep_first, keep_second = steps[steps.index(first) + 1], steps[steps.index(retry) + 1]
+        self.assertEqual(steps.index(first) + 2, steps.index(gate))
         self.assertEqual(steps.index(gate) + 1, steps.index(retry))
         self.assertIn("android_pre_test_retry_gate.sh", gate["run"])
-        for key in ("uses", "env", "with", "timeout-minutes"):
+        for key in ("uses", "env", "timeout-minutes"):
             self.assertEqual(first[key], retry[key], key)
+        first_with, retry_with = dict(first["with"]), dict(retry["with"])
+        first_options = first_with.pop("emulator-options")
+        self.assertEqual(
+            first_options.replace("attempt-1.txt", "attempt-2.txt"), retry_with.pop("emulator-options")
+        )
+        self.assertEqual(first_with, retry_with)
         self.assertIs(True, retry["with"]["force-avd-creation"])
-        upload = steps[steps.index(retry) + 1]
+        self.assertIn(
+            "matrix.expected_page_size == 16384 && format('-logcat Zygote:v,*:s -logcat-output "
+            "{0}/serea-emulator-logcat-attempt-1.txt', runner.temp)",
+            first_options,
+        )
+        self.assertEqual("always() && matrix.expected_page_size == 16384", keep_first["if"])
+        self.assertEqual("always() && steps.pre-test-retry.outcome == 'success'", keep_second["if"])
+        for attempt, keep in ((1, keep_first), (2, keep_second)):
+            self.assertIn("tools/android_save_zygote_log.sh", keep["run"])
+            self.assertIn(f"$RUNNER_TEMP/serea-emulator-logcat-attempt-{attempt}.txt", keep["run"])
+            self.assertIn(f"c09c-cloud-core/emulator-zygote-attempt-{attempt}.txt", keep["run"])
+        upload = steps[steps.index(keep_second) + 1]
         self.assertEqual("always()", upload["if"])
         self.assertEqual("android/app/build/outputs/c09c-cloud-core/", upload["with"]["path"])
 

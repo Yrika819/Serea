@@ -86,6 +86,20 @@ class TaskDeadlineReminderCoordinatorTest {
         assertEquals(setOf(plan), index.plans)
     }
 
+    @Test fun systemReconciliationReArmsADeadlineMissedWhilePoweredOff() {
+        val plan = TaskDeadlineReminderPlanner.plan(task, now)!!
+        val index = FakeIndex(setOf(plan))
+        val backend = FakeBackend()
+
+        TaskDeadlineReminderCoordinator(index, backend).reconcile(
+            listOf(task), Instant.ofEpochMilli(plan.triggerAtEpochMillis).plusSeconds(60), forceReschedule = true,
+        )
+
+        assertEquals("A past-due, undelivered alarm must be re-armed so it fires once.", listOf(plan), backend.scheduled)
+        assertTrue(backend.cancelled.isEmpty())
+        assertTrue(backend.dismissed.isEmpty())
+    }
+
     @Test fun failedScheduleLeavesOldIndexForRetry() {
         val oldPlan = TaskDeadlineReminderPlanner.plan(task, now)!!
         val revised = task.copy(dueDate = LocalDate.parse("2026-10-26"), revision = task.revision + 1)

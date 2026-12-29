@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -179,6 +180,94 @@ adb() {
         result, _ = self._wait_for_stable_boot("", "cmd: Can't find service: activity")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn("cmd: Can't find service: activity", result.stderr)
+
+    def _wait_for_saved_state(
+        self, *reads: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the script's real wait; each read returns the next file content, then repeats."""
+        script = (ROOT / "tools/run_android_task_boot_reconcile_ci.sh").read_text(encoding="utf-8")
+        start = script.index("wait_for_saved_unstopped_state() {")
+        function = script[start : script.index("\n}\n", start) + 3]
+        harness = r"""
+set -euo pipefail
+serial=emulator-5554
+target_package=app.serea.android.isolated
+evidence="$1"
+timeout() { shift; "$@"; }
+sleep() { SECONDS=$((SECONDS + 10)); }
+adb() {
+  [[ "${*:3}" == 'shell abx2xml /data/system/users/0/package-restrictions.xml -' ]] || return 97
+  local count=0
+  [[ -f "$evidence/reads" ]] && count="$(< "$evidence/reads")"
+  echo "$((count + 1))" > "$evidence/reads"
+  [[ -f "$evidence/read-$count" ]] || count="$((last_read))"
+  cat "$evidence/read-$count"
+}
+"""
+        with tempfile.TemporaryDirectory() as evidence:
+            for index, content in enumerate(reads):
+                (Path(evidence) / f"read-{index}").write_text(content, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"last_read={len(reads) - 1}\n{harness}\n{function}\nwait_for_saved_unstopped_state\n",
+                    "saved-state",
+                    evidence,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+                env={**os.environ, "GITHUB_WORKSPACE": str(ROOT)},
+            )
+            recorded = (
+                (Path(evidence) / "package-restrictions-before-reboot.txt")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            )
+        return result, recorded
+
+    @staticmethod
+    def _restrictions(attributes: str, package: str = "app.serea.android.isolated") -> str:
+        return (
+            "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n"
+            f'<package-restrictions><pkg name="{package}"{attributes} /></package-restrictions>\n'
+        )
+
+    def test_reboot_waits_until_the_saved_state_is_not_stopped(self) -> None:
+        result, recorded = self._wait_for_saved_state(
+            self._restrictions(' stopped="true" nl="true"'),
+            self._restrictions(' stopped="true" nl="true"'),
+            self._restrictions(""),
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            ["saved_stopped=true after_seconds=0", "saved_stopped=false after_seconds=20"],
+            [line for line in recorded],
+        )
+        self.assertIn("saved_stopped=true", result.stdout)
+
+    def test_a_state_that_is_never_saved_as_unstopped_fails_before_the_reboot(self) -> None:
+        for content, state in (
+            (self._restrictions(' stopped="true"'), "true"),
+            (self._restrictions("", package="app.serea.android.isolated.test"), "absent"),
+            ("abx2xml: not found\n", "unreadable"),
+            ("", "unreadable"),
+        ):
+            with self.subTest(content=content):
+                result, recorded = self._wait_for_saved_state(content)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"saved_stopped={state} ", recorded[-1])
+                self.assertIn("did not save stopped=false", result.stderr)
+
+    def test_the_saved_state_wait_runs_between_the_seed_and_the_reboot(self) -> None:
+        script = (ROOT / "tools/run_android_task_boot_reconcile_ci.sh").read_text(encoding="utf-8")
+        call = script.index("\nwait_for_saved_unstopped_state\n")
+        self.assertLess(script.index('adb -s "$serial" shell am instrument -w'), call)
+        self.assertLess(call, script.index('adb -s "$serial" reboot'))
+        self.assertNotIn("monkey", script)
+        self.assertNotIn("am start", script)
 
     def test_task_fixture_methods_use_only_the_isolated_synthetic_namespace(self) -> None:
         source = (

@@ -101,7 +101,8 @@ wait_for_adb_reconnected() {
 }
 
 wait_for_stable_boot() {
-  local phase="$1" deadline=$((SECONDS + 180)) stable=0 state sdk qemu completed user_unlocked page
+  local phase="$1" deadline=$((SECONDS + 180)) stable=0 state sdk qemu completed user_state page
+  local user_state_errors="$evidence/user-state-stderr-${phase}.txt"
   while (( SECONDS < deadline )); do
     timeout 8s adb -s "$serial" wait-for-device >/dev/null 2>&1 || true
     state="$(timeout 5s adb -s "$serial" get-state 2>/dev/null | tr -d '\r' || true)"
@@ -109,12 +110,22 @@ wait_for_stable_boot() {
     qemu="$(timeout 5s adb -s "$serial" shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r' || true)"
     completed="$(timeout 5s adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
     page="$(timeout 5s adb -s "$serial" shell getconf PAGE_SIZE 2>/dev/null | tr -d '\r' || true)"
-    user_unlocked="$(timeout 5s adb -s "$serial" shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' || true)"
-    if [[ "$state" == device && "$sdk" == 35 && "$qemu" == 1 && "$completed" == 1 && "$page" == 4096 && "$user_unlocked" == true ]]; then
+    user_state="$(timeout 5s adb -s "$serial" shell am get-started-user-state 0 2>"$user_state_errors" | tr -d '\r' || true)"
+    # Only RUNNING_UNLOCKED passes. The other listed values are normal boot states
+    # worth waiting through; anything else means the probe itself is wrong.
+    case "$user_state" in
+      RUNNING_UNLOCKED|RUNNING_UNLOCKING|RUNNING_LOCKED|BOOTING|'User is not started: 0'|'') ;;
+      *)
+        printf 'phase=%s\nuser_0_state=%s\n' "$phase" "$user_state" | tee "$evidence/boot-state-${phase}.txt" >&2
+        echo "Unexpected output from 'am get-started-user-state 0' during $phase." >&2
+        return 1
+        ;;
+    esac
+    if [[ "$state" == device && "$sdk" == 35 && "$qemu" == 1 && "$completed" == 1 && "$page" == 4096 && "$user_state" == RUNNING_UNLOCKED ]]; then
       stable=$((stable + 1))
       if (( stable >= 3 )); then
-        printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_unlocked=%s\npage_size_bytes=%s\nstable_samples=%s\n' \
-          "$phase" "$state" "$sdk" "$qemu" "$completed" "$user_unlocked" "$page" "$stable" \
+        printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_state=%s\npage_size_bytes=%s\nstable_samples=%s\n' \
+          "$phase" "$state" "$sdk" "$qemu" "$completed" "$user_state" "$page" "$stable" \
           > "$evidence/boot-state-${phase}.txt"
         return 0
       fi
@@ -123,10 +134,11 @@ wait_for_stable_boot() {
     fi
     sleep 2
   done
-  printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_unlocked=%s\npage_size_bytes=%s\n' \
+  printf 'phase=%s\nstate=%s\napi=%s\nqemu=%s\nsys_boot_completed=%s\nuser_0_state=%s\npage_size_bytes=%s\n' \
     "$phase" "${state:-unknown}" "${sdk:-unknown}" "${qemu:-unknown}" \
-    "${completed:-unknown}" "${user_unlocked:-unknown}" "${page:-unknown}" \
-    > "$evidence/boot-state-${phase}.txt"
+    "${completed:-unknown}" "${user_state:-unknown}" "${page:-unknown}" \
+    | tee "$evidence/boot-state-${phase}.txt" >&2
+  cat "$user_state_errors" >&2 || true
   echo "The emulator did not reach three stable, unlocked API 35/4KB boot samples during $phase." >&2
   return 1
 }

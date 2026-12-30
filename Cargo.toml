@@ -41,7 +41,7 @@ ctrlc = { version = "3.4.7", features = ["termination"] }
 # Protocol Index §5 freezes JSON as the wire format, so a serializer is
 # required rather than optional.
 serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 # P2A SCJ-1 content digests and domain-separated IDK-1 derivation (ADR-0019).
 # No optional alloc/oid features, database, clock, or async runtime.

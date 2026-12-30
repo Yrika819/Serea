@@ -55,7 +55,7 @@ impl Error {
         match self.err.code {
             ErrorCode::Message(_) => Category::Data,
             #[cfg(feature = "raw_value")]
-            ErrorCode::NestedRawValue | ErrorCode::RawValueWhitespace => Category::Data,
+            ErrorCode::RawValueWhitespace => Category::Data,
             ErrorCode::Io(_) => Category::Io,
             ErrorCode::EofWhileParsingList
             | ErrorCode::EofWhileParsingObject
@@ -311,10 +311,6 @@ pub(crate) enum ErrorCode {
     /// Encountered nesting of JSON maps and arrays more than 128 layers deep.
     RecursionLimitExceeded,
 
-    /// Unsupported nesting of RawValue.
-    #[cfg(feature = "raw_value")]
-    NestedRawValue,
-
     /// RawValue has leading or trailing whitespace.
     #[cfg(feature = "raw_value")]
     RawValueWhitespace,
@@ -392,8 +388,6 @@ impl Display for ErrorCode {
             ErrorCode::TrailingCharacters => f.write_str("trailing characters"),
             ErrorCode::UnexpectedEndOfHexEscape => f.write_str("unexpected end of hex escape"),
             ErrorCode::RecursionLimitExceeded => f.write_str("recursion limit exceeded"),
-            #[cfg(feature = "raw_value")]
-            ErrorCode::NestedRawValue => f.write_str("unsupported nesting of RawValue"),
             #[cfg(feature = "raw_value")]
             ErrorCode::RawValueWhitespace => {
                 f.write_str("RawValue has leading or trailing whitespace")

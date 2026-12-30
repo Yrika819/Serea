@@ -1393,9 +1393,6 @@ impl<'de> Deserializer<StrRead<'de>> {
                     None => return Err(self.peek_error(ErrorCode::EofWhileParsingObject)),
                 }
                 if frame == b'{' {
-                    if self.read.starts_with_ascii_token(crate::raw::TOKEN) {
-                        return Err(self.error(ErrorCode::NestedRawValue));
-                    }
                     frame = b':';
                 }
                 tri!(self.read.ignore_str());

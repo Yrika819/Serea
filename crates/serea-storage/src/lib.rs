@@ -69,9 +69,10 @@ mod tx;
 pub mod fault;
 
 pub use approval::{
-    ApprovalAutomationContext, ApprovalRequestActionDraft, ApprovalRequestStorageDraft,
-    ApprovalResponseDecisionStorage, ApprovalResponseStorageDraft, ApprovalResponseStorageOutcome,
-    ApprovalRevocationOutcome, ApprovalRevocationStorageDraft, GrantConsumptionOutcome,
+    ApprovalAutomationContext, ApprovalRequestActionDraft, ApprovalRequestState,
+    ApprovalRequestStatus, ApprovalRequestStorageDraft, ApprovalResponseDecisionStorage,
+    ApprovalResponseStorageDraft, ApprovalResponseStorageOutcome, ApprovalRevocationOutcome,
+    ApprovalRevocationStorageDraft, GrantConsumptionOutcome,
     action_set_digest as approval_action_set_digest,
 };
 pub use audit::{

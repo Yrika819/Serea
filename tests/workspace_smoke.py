@@ -419,7 +419,7 @@ def main() -> int:
                             f"{MODEL_ROUTER} has internal non-dev dependency {name}; P4 routing may depend only on protocol, storage, and event-bus"
                         )
                 if owner == CORE and internal and not is_dev and name not in (
-                    PROTOCOL, STORAGE, EVENT_BUS, ENGINE, SCHEDULER, CAPABILITY
+                    PROTOCOL, STORAGE, EVENT_BUS, ENGINE, SCHEDULER, CAPABILITY, POLICY
                 ):
                     failures.append(
                         f"{CORE} has internal non-dev dependency {name}; composition may only wire existing runtime crates"

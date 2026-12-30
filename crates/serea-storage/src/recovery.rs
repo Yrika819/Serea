@@ -860,7 +860,12 @@ fn inspect_authority(
         [step.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
     ).optional()?;
     let Some((lease_owner, lease_generation, acquired, expires, released)) = row else {
-        return if generation == 0 && status == "PLANNED" {
+        let never_leased = generation == 0 && status == "PLANNED";
+        let raised_gate = generation == 1
+            && owner.is_none()
+            && copy_expires.is_none()
+            && is_raised_approval_gate(conn, step)?;
+        return if never_leased || raised_gate {
             Ok(None)
         } else {
             Err(StoreError::CorruptRow)
@@ -890,6 +895,22 @@ fn inspect_authority(
         expires_at: epoch(expires)?,
         released_at: released.map(epoch).transpose()?,
     }))
+}
+
+/// A gate that waits on a person holds no lease: raising the request moves it
+/// to WAITING with attempt and generation 1, and applying a grant completes it
+/// the same way. That shape is valid only while the matching request exists.
+fn is_raised_approval_gate(conn: &Connection, step: &StepId) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_steps s
+               JOIN approval_requests r
+                 ON r.task_id=s.task_id AND r.plan_revision=s.plan_revision
+              WHERE s.step_id=?1 AND s.kind='WAIT_APPROVAL'
+                AND (s.status='WAITING' OR (s.status='SUCCEEDED' AND r.status='APPROVED')))",
+        [step.as_str()],
+        |row| row.get(0),
+    )?)
 }
 
 fn stale_destination(model: &TaskSnapshot) -> Option<TaskState> {
@@ -1213,3 +1234,48 @@ fn hash_rows(hash: &mut Sha256, rows: &[Vec<Value>]) {
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+
+#[cfg(test)]
+mod approval_gate_tests {
+    use super::*;
+
+    /// Only the two shapes the approval request and wake writers produce may
+    /// lack a lease row.
+    #[test]
+    fn only_a_requested_approval_gate_may_lack_a_lease() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE task_steps(step_id TEXT, task_id TEXT, plan_revision INTEGER,
+                 kind TEXT, status TEXT);
+             CREATE TABLE approval_requests(task_id TEXT, plan_revision INTEGER, status TEXT);",
+        )
+        .unwrap();
+        let step = StepId::new("stp_00000000000000000000000001").unwrap();
+        let check = |kind: &str, status: &str, request: Option<(i64, &str)>| {
+            conn.execute_batch("DELETE FROM task_steps; DELETE FROM approval_requests;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO task_steps VALUES (?1,'task',1,?2,?3)",
+                [step.as_str(), kind, status],
+            )
+            .unwrap();
+            if let Some((revision, state)) = request {
+                conn.execute(
+                    "INSERT INTO approval_requests VALUES ('task',?1,?2)",
+                    rusqlite::params![revision, state],
+                )
+                .unwrap();
+            }
+            is_raised_approval_gate(&conn, &step).unwrap()
+        };
+
+        assert!(check("WAIT_APPROVAL", "WAITING", Some((1, "PENDING"))));
+        assert!(check("WAIT_APPROVAL", "SUCCEEDED", Some((1, "APPROVED"))));
+        assert!(!check("WAIT_APPROVAL", "SUCCEEDED", Some((1, "PENDING"))));
+        assert!(!check("WAIT_APPROVAL", "WAITING", None));
+        assert!(!check("WAIT_APPROVAL", "WAITING", Some((2, "PENDING"))));
+        assert!(!check("WAIT_APPROVAL", "FAILED", Some((1, "APPROVED"))));
+        assert!(!check("CAPABILITY", "SUCCEEDED", Some((1, "APPROVED"))));
+        assert!(!check("WAIT_USER", "WAITING", Some((1, "PENDING"))));
+    }
+}

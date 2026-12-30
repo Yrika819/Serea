@@ -287,6 +287,36 @@ impl ApprovalAutomationContext {
     }
 }
 
+/// Closed durable status of one approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalRequestStatus {
+    /// Raised and not yet decided.
+    Pending,
+    /// A response granted at least one enumerated action.
+    Approved,
+    /// A response denied the request.
+    Denied,
+    /// The request reached its expiry without a grant.
+    Expired,
+}
+
+/// Content-free facts a host needs to report and answer one durable request.
+/// Reading them grants nothing: every response is revalidated by its own
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequestState {
+    /// Owning Task.
+    pub task_id: TaskId,
+    /// Plan revision the request is bound to.
+    pub plan_revision: i64,
+    /// Durable request status.
+    pub status: ApprovalRequestStatus,
+    /// Request creation instant.
+    pub raised_at: EpochMillis,
+    /// Inclusive expiry boundary.
+    pub expires_at: EpochMillis,
+}
+
 impl Store {
     /// Persists a complete PENDING request, normalized actions and routing event atomically.
     pub fn create_approval_request(
@@ -295,6 +325,14 @@ impl Store {
         event: EventDraft,
     ) -> Result<(), StoreError> {
         self.transact(|tx| tx.create_approval_request(draft, event))
+    }
+
+    /// Reads one request's lifecycle facts without changing them.
+    pub fn approval_request_state(
+        &self,
+        approval_id: &ApprovalId,
+    ) -> Result<Option<ApprovalRequestState>, StoreError> {
+        self.transact(|tx| tx.approval_request_state(approval_id))
     }
 
     /// Applies one previously authenticated response to durable request state.
@@ -348,6 +386,48 @@ impl Store {
 }
 
 impl Tx<'_> {
+    /// Transaction-joinable form of [`Store::approval_request_state`].
+    pub fn approval_request_state(
+        &mut self,
+        approval_id: &ApprovalId,
+    ) -> Result<Option<ApprovalRequestState>, StoreError> {
+        self.ensure_active()?;
+        let row: Option<(String, i64, String, i64, i64)> = self
+            .inner
+            .query_row(
+                "SELECT task_id,plan_revision,status,raised_at_ms,expires_at_ms
+                   FROM approval_requests WHERE approval_id=?1",
+                [approval_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((task_id, plan_revision, status, raised_at, expires_at)) = row else {
+            return Ok(None);
+        };
+        let status = match status.as_str() {
+            "PENDING" => ApprovalRequestStatus::Pending,
+            "APPROVED" => ApprovalRequestStatus::Approved,
+            "DENIED" => ApprovalRequestStatus::Denied,
+            "EXPIRED" => ApprovalRequestStatus::Expired,
+            _ => return Err(StoreError::CorruptRow),
+        };
+        Ok(Some(ApprovalRequestState {
+            task_id: TaskId::new(task_id).map_err(|_| StoreError::CorruptRow)?,
+            plan_revision,
+            status,
+            raised_at: EpochMillis::new(raised_at).map_err(|_| StoreError::CorruptRow)?,
+            expires_at: EpochMillis::new(expires_at).map_err(|_| StoreError::CorruptRow)?,
+        }))
+    }
+
     /// Completes a planned approval gate as NOT_REQUIRED only while its exact
     /// enumerated action group, active Policy revision, Task and gate remain
     /// current. The normal lease/attempt/result lifecycle supplies the required

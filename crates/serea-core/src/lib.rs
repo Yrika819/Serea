@@ -29,6 +29,8 @@ pub mod synthetic_memory_api_dev;
 /// Test-only protected Memory runtime support for the disabled-gate Android integration lane.
 #[cfg(all(feature = "chat-memory-synthetic-integration-dev", debug_assertions))]
 pub mod synthetic_memory_runtime;
+/// Task-book proposals: propose, ask a person, record the answer.
+pub mod task_proposal;
 
 #[cfg(all(feature = "p7-memory-integration-dev", not(debug_assertions)))]
 compile_error!("p7-memory-integration-dev is development-only and cannot be built optimized");

@@ -22,6 +22,8 @@ abstract class LocalDemoGoogleHandoffAuthorization internal constructor() {
     abstract suspend fun consume(request: ModelChatRequest): Boolean
 }
 
+enum class CloudDispatchPurpose { NORMAL_CHAT, FIXED_SYNTHETIC_PROBE }
+
 /** Exact provider payload preview and its lineage. A user-authored string is not PUBLIC by default. */
 data class EgressContract(
     val conversationId: String,
@@ -38,6 +40,8 @@ data class EgressContract(
     val selectedModelId: String? = null,
     /** Defaults to the existing external-cloud contract; local demo must be explicit. */
     val target: EgressTarget = EgressTarget.CLOUD,
+    /** Fixed-probe intent is validated against exact content and provenance at every dispatch boundary. */
+    val cloudDispatchPurpose: CloudDispatchPurpose = CloudDispatchPurpose.NORMAL_CHAT,
     /** Inherited provenance for plannedBody. Empty or untrusted ancestry denies Cloud egress. */
     val plannedBodySourceLineage: Set<DataOrigin> = emptySet(),
     /** Local real-model use requires a fresh, content-bound local consent proof. */
@@ -86,14 +90,25 @@ object ChatEgressGate {
             }
             val locallyAllowed = setOf(DataClassification.PUBLIC, DataClassification.PERSONAL, DataClassification.UNKNOWN)
             if (contract.classification !in locallyAllowed) return denied(EgressContractDecision.CLASSIFICATION_DENIED)
-            if (contract.context.any { it.origin !in setOf(DataOrigin.USER_AUTHORED, DataOrigin.MODEL_OUTPUT) }) {
+            if (contract.context.any { item ->
+                    if (item.carriesMemoryMetadata()) {
+                        item.origin != DataOrigin.MEMORY || !item.isVerifiedMemoryFor(contract.conversationId, nowMillis)
+                    } else {
+                        item.origin !in setOf(DataOrigin.USER_AUTHORED, DataOrigin.MODEL_OUTPUT)
+                    }
+                }) {
                 return denied(EgressContractDecision.ORIGIN_DENIED)
             }
             if (contract.context.any { it.classification !in locallyAllowed }) {
                 return denied(EgressContractDecision.CLASSIFICATION_DENIED)
             }
-            if (contract.plannedBody.isBlank() || contract.context.any {
-                    it.status != "COMPLETED" || it.sourceMessageId.isBlank() || it.conversationId != contract.conversationId
+            if (contract.plannedBody.isBlank() || contract.context.any { item ->
+                    item.status != "COMPLETED" || item.sourceMessageId.isBlank() ||
+                        if (item.carriesMemoryMetadata()) {
+                            !item.isVerifiedMemoryFor(contract.conversationId, nowMillis)
+                        } else {
+                            item.conversationId != contract.conversationId
+                        }
                 }) {
                 return denied(EgressContractDecision.CONTENT_MISMATCH)
             }
@@ -139,6 +154,9 @@ object ChatEgressGate {
                     consent.providerHandoff.approvedChatBodySha256 != sha256Utf8(contract.plannedBody))) {
                 return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
             }
+            if (contract.context.any { it.carriesMemoryMetadata() }) {
+                return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
+            }
             if (contract.preparation != PayloadPreparation.RAW || contract.plannedBody.isBlank() ||
                 contract.context.any { it.status != "COMPLETED" || it.sourceMessageId.isBlank() ||
                     it.conversationId != contract.conversationId ||
@@ -159,6 +177,10 @@ object ChatEgressGate {
                 EgressApprovedPayload.fromApprovedContract(contract, messages))
         }
         if (contract.destination != "https://ollama.com/api/chat") return denied(EgressContractDecision.DESTINATION_DENIED)
+        if (contract.cloudDispatchPurpose == CloudDispatchPurpose.FIXED_SYNTHETIC_PROBE &&
+            !CloudLiveDispatchPolicy.isFixedSyntheticProbeContract(contract)) {
+            return denied(EgressContractDecision.CONTENT_MISMATCH)
+        }
         val intent = contract.explicitSendIntentAtMillis ?: return denied(EgressContractDecision.MISSING_INTENT)
         val expiry = contract.expiresAtMillis ?: return denied(EgressContractDecision.MISSING_INTENT)
         if (intent > nowMillis || nowMillis > expiry || expiry < intent || expiry - intent > 60_000) return denied(EgressContractDecision.EXPIRED_INTENT)
@@ -170,6 +192,9 @@ object ChatEgressGate {
             contract.origin !in plannedBodyLineage ||
             DataOrigin.USER_AUTHORED !in plannedBodyLineage ||
             plannedBodyLineage.any { it !in cloudLineageSources }) {
+            return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
+        }
+        if (contract.context.any { it.carriesMemoryMetadata() }) {
             return denied(EgressContractDecision.SOURCE_LINEAGE_DENIED)
         }
         if (contract.context.any { item ->
@@ -210,7 +235,9 @@ internal class EgressCheckedModelChatPort(
     private val localModelAuthorizations: LocalModelAuthorizationPort? = null,
     private val localMonotonicClock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) : ModelChatPort {
-    override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+    override suspend fun send(request: ModelChatRequest): ModelChatResponse = send(request, {})
+
+    override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
         if (request.message.length > ChatContextBuilder.MAX_INPUT_CHARS ||
             request.context.sumOf { it.text.length.toLong() } > ChatContextBuilder.MAX_CONTEXT_CHARS ||
             request.timeoutMillis !in 1..60_000) {
@@ -274,6 +301,17 @@ internal class EgressCheckedModelChatPort(
                 throw PreDispatchModelChatFailure("Google handoff is stale, mismatched, or already used.")
             }
         }
-        return delegate.send(request)
+        val memoryContexts = request.context.filter { it.carriesMemoryMetadata() }
+        val memoryAuthorization = request.memoryDispatchAuthorization
+        if (memoryContexts.isEmpty()) {
+            if (memoryAuthorization != null) {
+                memoryAuthorization.cancel()
+                throw PreDispatchModelChatFailure("Unused Memory dispatch authorization is not allowed.")
+            }
+        } else if (boundContract.target != EgressTarget.LOCAL_DEMO || memoryContexts.size != 1 || memoryAuthorization == null) {
+            memoryAuthorization?.cancel()
+            throw PreDispatchModelChatFailure("Memory context requires an authorized local Demo dispatch.")
+        }
+        return delegate.send(request, onDelta)
     }
 }

@@ -226,7 +226,9 @@ class ChatScreenTest {
             logForegroundOwnership("INITIAL_FOCUSED", stage)
             loggedFocusedOwnershipBaseline = true
         }
-        if (!hasWindowFocus) {
+        var systemWindowOwner = !hasWindowFocus && initialActivity?.let(::windowManagerOwnsChatActivity) == true
+        Log.i(FOCUS_OWNERSHIP_LOG_TAG, "SYSTEM_WINDOW_OWNER|stage=$stage|ownsChatActivity=$systemWindowOwner")
+        if (!hasWindowFocus && !systemWindowOwner) {
             logForegroundOwnership("BEFORE_SCENARIO_RECREATE", stage)
             val oldActivity = initialActivity
             compose.activityRule.scenario.recreate()
@@ -236,8 +238,20 @@ class ChatScreenTest {
                 "ActivityScenario.recreate() did not replace the Chat Activity after focus loss",
                 oldActivity != null && recoveryActivity !== oldActivity,
             )
+            systemWindowOwner = recoveryActivity?.let(::windowManagerOwnsChatActivity) == true
         }
-        val focused = runCatching {
+        val focused = if (systemWindowOwner) {
+            var lifecycleResumed = false
+            compose.activityRule.scenario.onActivity { activity ->
+                hasWindowFocus = activity.window.decorView.hasWindowFocus()
+                lifecycleResumed = activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
+                activitySnapshot = "activity=${activity.javaClass.simpleName}@${System.identityHashCode(activity)} " +
+                    "lifecycle=${activity.lifecycle.currentState} windowFocus=$hasWindowFocus " +
+                    "windowManagerOwner=$systemWindowOwner attached=${activity.window.decorView.isAttachedToWindow} " +
+                    "visible=${activity.window.decorView.isShown}"
+            }
+            lifecycleResumed
+        } else runCatching {
             compose.waitUntil(20_000) {
                 var lifecycleResumed = false
                 compose.activityRule.scenario.onActivity { activity ->
@@ -275,6 +289,24 @@ class ChatScreenTest {
                 restoreFinished,
             )
         }
+    }
+
+    /**
+     * Android 15 emulator logs can report a focused/resumed MainActivity to WindowManager while
+     * the recreated DecorView never receives its focus callback. Use the system owner only when
+     * both current-window and top-resumed ownership match; subsequent real input assertions still
+     * verify that the UI actually receives touches and text.
+     */
+    private fun windowManagerOwnsChatActivity(activity: MainActivity): Boolean {
+        val component = "${activity.packageName}/${activity.javaClass.name}"
+        val windowDump = runCatching { shell("dumpsys window") }.getOrDefault("")
+        val activityDump = runCatching { shell("dumpsys activity activities") }.getOrDefault("")
+        val currentWindow = windowDump.lineSequence().any { it.contains("mCurrentFocus") && it.contains(component) }
+        val focusedApp = windowDump.lineSequence().any { it.contains("mFocusedApp") && it.contains(component) }
+        val resumedActivity = activityDump.lineSequence().any {
+            (it.contains("topResumedActivity") || it.contains("ResumedActivity")) && it.contains(component)
+        }
+        return currentWindow && focusedApp && resumedActivity
     }
 
     /** Emit bounded, content-free ownership details only while diagnosing a missing window focus. */
@@ -481,6 +513,17 @@ class ChatScreenTest {
         }
     }
 
+    @Test fun memoryManagementSettingsRemainExplicitlyDisabled() {
+        compose.onNodeWithTag("open_settings").performClick()
+        compose.onNodeWithTag("memory-management-status")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains("Memoryは無効です", substring = true)
+        compose.onNodeWithTag("memory-forget-all")
+            .performScrollTo()
+            .assertIsNotEnabled()
+    }
+
     @Test fun settingsPreventScreenshotsWhileCredentialFieldIsAvailable() {
         awaitComposerEnabled()
         compose.onNodeWithTag("open_settings").performClick()
@@ -508,15 +551,20 @@ class ChatScreenTest {
         }
     }
 
-    @Test fun previewShowsUnclassifiedUserTextWhileCloudSendRemainsDisabled() {
+    @Test fun fixedCloudProbePlanIsSeparateFromUnclassifiedChatPreview() {
         awaitComposerEnabled()
         composer().performTextInput("draft stays local")
         compose.onNodeWithTag("open_settings").performClick()
-        compose.onNodeWithText("Cloud接続テスト（未承認）").assertIsNotEnabled()
+        compose.onNodeWithText("固定probe予定本文: Reply with exactly: Serea cloud contract probe passed. · Chat入力/履歴/Google由来データは含めません。")
+            .performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("固定Cloud probeを確認").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("送信予定内容をプレビュー").performScrollTo().performClick()
         compose.onAllNodes(hasText("送信先候補", substring = true)).assertCountEquals(1)
         compose.onAllNodes(hasText("分類: UNKNOWN", substring = true)).assertCountEquals(1)
         compose.onAllNodes(hasText("予定本文: draft stays local")).assertCountEquals(1)
+        compose.onNodeWithText(
+            "ローカル表示のみ · Cloud送信は無効 · 秘密情報が含まれないことを証明するものではありません。",
+        ).performScrollTo().assertIsDisplayed()
     }
 
     @Test fun modelModeAndPolicyPersistWhenSettingsAreReopened() {
@@ -794,15 +842,15 @@ class ChatScreenTest {
         val dailyRequests = compose.onNodeWithText("日次requests")
         dailyRequests.performScrollTo()
         dailyRequests.performTextClearance()
-        dailyRequests.performTextInput("21")
+        dailyRequests.performTextInput("19")
         compose.waitUntil(5_000) {
-            runCatching { dailyRequests.assertTextContains("21") }.isSuccess
+            runCatching { dailyRequests.assertTextContains("19") }.isSuccess
         }
         compose.onNodeWithText("ソフト上限を保存").performScrollTo().assertIsEnabled().performClick()
         compose.waitUntil(10_000) { compose.onAllNodes(hasText("Soft Limit設定を保存しました", substring = true)).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("destination_back").performClick()
         compose.onNodeWithTag("open_settings").performClick()
-        compose.onNodeWithText("日次requests").performScrollTo().assertTextContains("21")
+        compose.onNodeWithText("日次requests").performScrollTo().assertTextContains("19")
     }
 
     @Test fun softLimitRejectsZeroNegativeNonNumericOverflowAndDailyMonthlyMismatch() {
@@ -820,7 +868,7 @@ class ChatScreenTest {
         verifyInvalid("-1", "日次requests は1以上で入力してください。")
         verifyInvalid("abc", "日次requests はLong範囲内の整数で入力してください。")
         verifyInvalid("9223372036854775808", "日次requests はLong範囲内の整数で入力してください。")
-        verifyInvalid("101", "日次requestsは月次requests以下にしてください。")
+        verifyInvalid("201", "日次requestsは月次requests以下にしてください。")
         val dailyRequests = compose.onNodeWithText("日次requests")
         dailyRequests.performScrollTo()
         dailyRequests.performTextClearance()
@@ -828,7 +876,7 @@ class ChatScreenTest {
         val dailyTokens = compose.onNodeWithText("日次tokens")
         dailyTokens.performScrollTo()
         dailyTokens.performTextClearance()
-        dailyTokens.performTextInput("50001")
+        dailyTokens.performTextInput("1024001")
         compose.onNodeWithText("日次tokensは月次tokens以下にしてください。").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("ソフト上限を保存").performScrollTo().assertIsNotEnabled()
     }

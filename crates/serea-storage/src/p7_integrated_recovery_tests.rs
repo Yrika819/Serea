@@ -1,15 +1,20 @@
 //! File-backed end-to-end synthetic Gate C coordinator tests. The persistent
 //! checkpoint is stored in a separate temporary fixture directory, with a
 //! synthetic key. It is neither production custody nor rollback-independent.
+use crate::experimental_memory::p7_conversation_extraction::{
+    CompletedConversation, ConversationState, ConversationTurn, DataClass, DataOrigin,
+    ExtractionError, ExtractionRequestId, MockMemoryExtractor, SourceLineage, TurnRole, TurnState,
+};
 use crate::experimental_memory::{
-    MemoryClass, MemoryDraft, MemoryKind, MemoryProvenance, P7ExperimentalMemory,
+    MemoryClass, MemoryDraft, MemoryKind, MemoryProvenance, MemoryRetrievalPage,
+    P7ExperimentalMemory, p7_conversation_extraction,
 };
 use crate::p7_gate_c::{
     AuthEvidence, AuthPurpose, EvidenceReplayGuard, FrameKind, LedgerError, LedgerFileGuard,
     LedgerFrame, OwnerId, PersistentCheckpointStore, SyntheticKeyring, TrustedLedgerCheckpoint,
     verify_stream_at_checkpoint,
 };
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, Tx};
 use rusqlite::{OptionalExtension, params};
 use serea_protocol::{Clock, EpochMillis, ProtocolError};
 use sha2::{Digest, Sha256};
@@ -25,6 +30,498 @@ use std::sync::{Arc, Barrier};
 const OWNER: &str = "own_00000000000000000000000000000071";
 const OWNER_EPOCH: u64 = 71;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+type MemorySourceReceipt = (String, u64, u32, [u8; 32], [u8; 32]);
+type MemorySourceReceiptRow = (String, i64, i64, Vec<u8>, Vec<u8>);
+
+fn ensure_deletion_journal_schema(tx: &mut Tx<'_>) -> Result<(), StoreError> {
+    tx.inner.execute_batch(
+        "CREATE TABLE IF NOT EXISTS p7_dev_conversation_deletions (
+            owner_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            source_generation INTEGER NOT NULL DEFAULT 0,
+            tombstone_generation INTEGER NOT NULL DEFAULT 0,
+            operation_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')),
+            PRIMARY KEY(owner_id, conversation_id)
+        )",
+    )?;
+    let columns = {
+        let mut statement = tx
+            .inner
+            .prepare("PRAGMA table_info(p7_dev_conversation_deletions)")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<std::collections::HashSet<_>, _>>()?
+    };
+    if !columns.contains("source_generation") {
+        tx.inner.execute(
+            "ALTER TABLE p7_dev_conversation_deletions ADD COLUMN source_generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.contains("tombstone_generation") {
+        tx.inner.execute(
+            "ALTER TABLE p7_dev_conversation_deletions ADD COLUMN tombstone_generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.contains("operation_id") {
+        tx.inner.execute(
+            "ALTER TABLE p7_dev_conversation_deletions ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    tx.inner.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS p7_dev_conversation_deletions_operation_idx ON p7_dev_conversation_deletions(owner_id,operation_id) WHERE operation_id<>''",
+        [],
+    )?;
+    Ok(())
+}
+
+fn valid_core_operation_id(value: &str) -> bool {
+    value.strip_prefix("core-p7-dev-").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
+fn valid_core_memory_id(value: &str) -> bool {
+    value.strip_prefix("mem-").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
+fn valid_deletion_operation_id(value: &str) -> bool {
+    value
+        .strip_prefix("core-p7-dev-delete-")
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+}
+
+/// Synthetic turn class accepted by the development connection. PRIVATE,
+/// SECRET, CREDENTIAL, and unknown classes cannot be represented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P7DevTurnClass {
+    Public,
+    Personal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P7DevTurnRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P7DevTurn {
+    pub turn_id: String,
+    pub role: P7DevTurnRole,
+    pub class: P7DevTurnClass,
+    pub text: String,
+}
+
+/// Completed, synthetic conversation input. The Owner is fixed by this
+/// fixture and cannot be supplied by request/model input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P7DevCompletedConversation {
+    pub conversation_id: String,
+    /// Positive monotonic source snapshot generation assigned by the durable host.
+    pub source_generation: u64,
+    /// Non-zero extraction contract version assigned by the durable host.
+    pub contract_version: u32,
+    pub turns: Vec<P7DevTurn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P7DevForgetStatus {
+    Pending,
+    Completed,
+    AlreadyCompleted,
+}
+
+/// Future Embedded Core connection contract for synthetic development only.
+/// It owns the existing file-backed fixture/coordinator and never calls a
+/// model. Paths must name fresh temporary fixture files on `open`; reopening
+/// always uses the existing ledger/checkpoint authority and recovery barrier.
+pub struct P7DevConnection {
+    coordinator: SyntheticCoordinator,
+}
+
+impl P7DevConnection {
+    pub fn open(db: &Path, ledger: &Path, checkpoint: &Path) -> Result<Self, StoreError> {
+        let coordinator = SyntheticCoordinator::open(db, ledger, checkpoint)?;
+        coordinator.store.transact(|tx| {
+            ensure_deletion_journal_schema(tx)?;
+            Ok(())
+        })?;
+        Ok(Self { coordinator })
+    }
+
+    pub fn reopen(db: &Path, ledger: &Path, checkpoint: &Path) -> Result<Self, StoreError> {
+        let coordinator = SyntheticCoordinator::reopen(db, ledger, checkpoint)?;
+        coordinator.store.transact(|tx| {
+            ensure_deletion_journal_schema(tx)?;
+            // An absent barrier table is not evidence that no deletion was requested.
+            tx.inner.query_row(
+                "SELECT count(*) FROM p7_dev_conversation_deletions",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(())
+        })?;
+        Ok(Self { coordinator })
+    }
+
+    /// Synthetic-only deletion journal. PENDING blocks all fixture retrieval until resumed.
+    pub fn begin_conversation_deletion(
+        &self,
+        conversation_id: &str,
+        source_generation: u64,
+        tombstone_generation: u64,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        let source_generation =
+            i64::try_from(source_generation).map_err(|_| StoreError::ConstraintViolation)?;
+        let tombstone_generation =
+            i64::try_from(tombstone_generation).map_err(|_| StoreError::ConstraintViolation)?;
+        if conversation_id.is_empty()
+            || conversation_id.len() > 128
+            || tombstone_generation <= source_generation
+            || !valid_deletion_operation_id(operation_id)
+        {
+            return Err(StoreError::ConstraintViolation);
+        }
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let prior: Option<(i64, i64, String)> = tx.inner.query_row(
+                "SELECT source_generation,tombstone_generation,operation_id FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2",
+                params![OWNER, conversation_id],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional()?;
+            match prior {
+                None => {
+                    tx.inner.execute(
+                        "INSERT INTO p7_dev_conversation_deletions(owner_id,conversation_id,source_generation,tombstone_generation,operation_id,state) VALUES(?1,?2,?3,?4,?5,'PENDING')",
+                        params![OWNER,conversation_id,source_generation,tombstone_generation,operation_id],
+                    )?;
+                }
+                Some((_, _, prior_operation)) if prior_operation.is_empty() => {
+                    tx.inner.execute(
+                        "UPDATE p7_dev_conversation_deletions SET source_generation=?3,tombstone_generation=?4,operation_id=?5,state='PENDING' WHERE owner_id=?1 AND conversation_id=?2 AND operation_id=''",
+                        params![OWNER,conversation_id,source_generation,tombstone_generation,operation_id],
+                    )?;
+                }
+                Some((prior_source, prior_tombstone, prior_operation))
+                    if prior_source == source_generation
+                        && prior_tombstone == tombstone_generation
+                        && prior_operation == operation_id =>
+                {
+                    tx.inner.execute(
+                        "UPDATE p7_dev_conversation_deletions SET state='PENDING' WHERE owner_id=?1 AND conversation_id=?2 AND operation_id=?3",
+                        params![OWNER,conversation_id,operation_id],
+                    )?;
+                }
+                Some(_) => return Err(StoreError::ConstraintViolation),
+            }
+            Ok(())
+        })
+    }
+
+    pub fn conversation_deleted(&self, conversation_id: &str) -> Result<bool, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            Ok(tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2)", params![OWNER, conversation_id], |row| row.get(0))?)
+        })
+    }
+
+    pub fn pending_conversation_deletion(&self) -> Result<bool, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            Ok(tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')", [OWNER], |row| row.get(0))?)
+        })
+    }
+
+    pub fn conversation_memory_ids(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let prefix = format!(
+            "p7-conversation-v1|{}:{}",
+            conversation_id.len(),
+            conversation_id
+        );
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let mut stmt = tx.inner.prepare("SELECT m.memory_id FROM p7_memory_items m JOIN p7_memory_provenance p ON p.owner_id=m.owner_id AND p.memory_id=m.memory_id WHERE m.owner_id=?1 AND substr(p.source_id,1,length(?2))=?2 AND (length(p.source_id)=length(?2) OR substr(p.source_id,length(?2)+1,1)='|') LIMIT 1001")?;
+            let rows = stmt.query_map(params![OWNER, prefix], |row| row.get(0))?;
+            let values = rows.collect::<Result<Vec<String>, _>>()?;
+            if values.len() > 1000 { return Err(StoreError::ConstraintViolation); }
+            Ok(values)
+        })
+    }
+
+    pub fn complete_conversation_deletion(
+        &self,
+        conversation_id: &str,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let changed = tx.inner.execute(
+                "UPDATE p7_dev_conversation_deletions SET state='COMPLETE' WHERE owner_id=?1 AND conversation_id=?2 AND operation_id=?3 AND state='PENDING'",
+                params![OWNER,conversation_id,operation_id],
+            )?;
+            if changed > 1 { return Err(StoreError::ConstraintViolation); }
+            let completed: bool = tx.inner.query_row(
+                "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2 AND operation_id=?3 AND state='COMPLETE')",
+                params![OWNER,conversation_id,operation_id],
+                |row| row.get(0),
+            )?;
+            if !completed { return Err(StoreError::ConstraintViolation); }
+            Ok(())
+        })
+    }
+
+    /// Compatibility path for storage unit fixtures without Core lineage digests.
+    pub fn extract_and_save_completed(
+        &self,
+        input: &P7DevCompletedConversation,
+        request_id: &str,
+        clock: &dyn Clock,
+    ) -> Result<usize, ExtractionError> {
+        self.extract_and_save_completed_with_receipt(input, request_id, &[0; 32], &[0; 32], clock)
+    }
+
+    /// Accept one completed synthetic conversation, run the fixed mock
+    /// extractor, and persist its Core identity/lineage receipt atomically.
+    pub fn extract_and_save_completed_with_receipt(
+        &self,
+        input: &P7DevCompletedConversation,
+        request_id: &str,
+        identity_digest: &[u8; 32],
+        lineage_digest: &[u8; 32],
+        clock: &dyn Clock,
+    ) -> Result<usize, ExtractionError> {
+        let source_generation = input.source_generation;
+        let contract_version = input.contract_version;
+        if source_generation == 0 || contract_version == 0 {
+            return Err(ExtractionError::InvalidRequestId);
+        }
+        let input = CompletedConversation {
+            owner_id: OWNER.to_owned(),
+            conversation_id: Some(input.conversation_id.clone()),
+            state: ConversationState::Complete,
+            turns: input
+                .turns
+                .iter()
+                .map(|turn| ConversationTurn {
+                    turn_id: turn.turn_id.clone(),
+                    conversation_id: Some(input.conversation_id.clone()),
+                    role: match turn.role {
+                        P7DevTurnRole::User => TurnRole::User,
+                        P7DevTurnRole::Assistant => TurnRole::Assistant,
+                    },
+                    state: TurnState::Complete,
+                    text: turn.text.clone(),
+                    classification: match turn.class {
+                        P7DevTurnClass::Public => DataClass::Public,
+                        P7DevTurnClass::Personal => DataClass::Personal,
+                    },
+                    origin: match turn.role {
+                        P7DevTurnRole::User => DataOrigin::UserAuthored,
+                        P7DevTurnRole::Assistant => DataOrigin::ModelOutput,
+                    },
+                    source_lineage: vec![SourceLineage {
+                        source_id: format!("synthetic-source-{}", turn.turn_id),
+                        origin: match turn.role {
+                            P7DevTurnRole::User => DataOrigin::UserAuthored,
+                            P7DevTurnRole::Assistant => DataOrigin::ModelOutput,
+                        },
+                        classification: match turn.class {
+                            P7DevTurnClass::Public => DataClass::Public,
+                            P7DevTurnClass::Personal => DataClass::Personal,
+                        },
+                    }],
+                })
+                .collect(),
+        };
+        let request_id = ExtractionRequestId::new(request_id)?;
+        p7_conversation_extraction::extract_and_save_for_completed_turn(
+            &self.coordinator.memory,
+            &self.coordinator.store,
+            &input,
+            &request_id,
+            source_generation,
+            contract_version,
+            *identity_digest,
+            *lineage_digest,
+            &MockMemoryExtractor,
+            clock,
+        )
+        .map(|summary| summary.inserted)
+    }
+
+    /// Retrieve owner-local lexical results, including stored provenance.
+    pub fn retrieve(
+        &self,
+        class: P7DevTurnClass,
+        query: &str,
+        now: EpochMillis,
+        context_budget_bytes: usize,
+    ) -> Result<MemoryRetrievalPage, StoreError> {
+        if self.pending_conversation_deletion()? {
+            return Err(StoreError::LeaseFenced);
+        }
+        self.coordinator.memory.retrieve_context(
+            &self.coordinator.store,
+            match class {
+                P7DevTurnClass::Public => MemoryClass::Public,
+                P7DevTurnClass::Personal => MemoryClass::Personal,
+            },
+            query,
+            now,
+            100,
+            20,
+            context_budget_bytes,
+        )
+    }
+
+    /// Look up an active synthetic extraction result using exact request provenance.
+    pub fn find_extraction_result(
+        &self,
+        request_id: &str,
+        now: EpochMillis,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let pending: bool = tx.inner.query_row("SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')", [OWNER], |row| row.get(0))?;
+            if pending { return Err(StoreError::LeaseFenced); }
+            let mut stmt = tx.inner.prepare(
+                "SELECT m.memory_id,m.body FROM p7_memory_items m JOIN p7_memory_provenance p ON p.owner_id=m.owner_id AND p.memory_id=m.memory_id WHERE m.owner_id=?1 AND m.active=1 AND m.expires_at_ms>?2 AND m.class_rank<=?3 AND p.source_class_rank<=?3 AND p.source_task_id=?4 || ':' || m.memory_id LIMIT 2",
+            )?;
+            let mut rows = stmt.query(params![OWNER, now.get(), MemoryClass::Personal.rank(), request_id])?;
+            let Some(row) = rows.next()? else { return Ok(None); };
+            let found = (row.get(0)?, row.get(1)?);
+            if rows.next()?.is_some() { return Err(StoreError::ConstraintViolation); }
+            Ok(Some(found))
+        })
+    }
+
+    /// Exercise the existing synthetic authenticated Forget state machine.
+    /// Return the durable source receipt only while this Memory is active and unforgotten.
+    pub fn source_operation_receipt(
+        &self,
+        operation_id: &str,
+        memory_id: &str,
+        now: EpochMillis,
+    ) -> Result<Option<MemorySourceReceipt>, StoreError> {
+        if !valid_core_operation_id(operation_id) || !valid_core_memory_id(memory_id) {
+            return Ok(None);
+        }
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let pending: bool = tx.inner.query_row(
+                "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')",
+                [OWNER], |row| row.get(0),
+            )?;
+            if pending { return Err(StoreError::LeaseFenced); }
+            let source_task = format!("{operation_id}:{memory_id}");
+            let row: Option<MemorySourceReceiptRow> = tx.inner.query_row(
+                "SELECT a.source_conversation_id,a.source_generation,a.contract_version,a.identity_digest,a.lineage_digest FROM p7_extraction_admissions a JOIN p7_memory_provenance p ON p.owner_id=a.owner_id AND p.source_task_id=?4 JOIN p7_memory_items m ON m.owner_id=p.owner_id AND m.memory_id=p.memory_id WHERE a.owner_id=?1 AND a.request_id=?2 AND a.state='COMMITTED' AND a.source_conversation_id<>'' AND a.source_generation>0 AND a.contract_version>0 AND a.identity_digest<>?5 AND a.lineage_digest<>?5 AND m.memory_id=?3 AND m.active=1 AND m.expires_at_ms>?6",
+                params![OWNER, operation_id, memory_id, source_task, [0u8; 32].as_slice(), now.get()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).optional()?;
+            let Some((conversation_id, generation, version, identity, lineage)) = row else { return Ok(None); };
+            let deleted: bool = tx.inner.query_row(
+                "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND conversation_id=?2 AND state IN ('PENDING','COMPLETE'))",
+                params![OWNER, conversation_id], |row| row.get(0),
+            )?;
+            if deleted { return Ok(None); }
+            let identity: [u8; 32] = identity.try_into().map_err(|_| StoreError::ConstraintViolation)?;
+            let lineage: [u8; 32] = lineage.try_into().map_err(|_| StoreError::ConstraintViolation)?;
+            let generation = u64::try_from(generation).map_err(|_| StoreError::ConstraintViolation)?;
+            let version = u32::try_from(version).map_err(|_| StoreError::ConstraintViolation)?;
+            Ok(Some((conversation_id, generation, version, identity, lineage)))
+        })
+    }
+
+    /// Recheck the active Memory receipt at the last synthetic Chat dispatch boundary.
+    // Keep independent provenance fields explicit at this test-only dispatch fence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn memory_context_is_current(
+        &self,
+        operation_id: &str,
+        memory_id: &str,
+        conversation_id: &str,
+        source_generation: u64,
+        contract_version: u32,
+        identity_digest: &[u8; 32],
+        lineage_digest: &[u8; 32],
+        now: EpochMillis,
+    ) -> Result<bool, StoreError> {
+        if !valid_core_operation_id(operation_id)
+            || !valid_core_memory_id(memory_id)
+            || conversation_id.is_empty()
+            || conversation_id.len() > 128
+            || source_generation == 0
+            || contract_version == 0
+        {
+            return Ok(false);
+        }
+        let source_generation = match i64::try_from(source_generation) {
+            Ok(generation) => generation,
+            Err(_) => return Ok(false),
+        };
+        self.coordinator.store.transact(|tx| {
+            super::ensure_ready(tx, OWNER)?;
+            let pending: bool = tx.inner.query_row(
+                "SELECT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions WHERE owner_id=?1 AND state='PENDING')",
+                [OWNER], |row| row.get(0),
+            )?;
+            if pending { return Ok(false); }
+            let source_task = format!("{operation_id}:{memory_id}");
+            let current: bool = tx.inner.query_row(
+                "SELECT EXISTS(SELECT 1 FROM p7_extraction_admissions a JOIN p7_memory_provenance p ON p.owner_id=a.owner_id AND p.source_task_id=?4 JOIN p7_memory_items m ON m.owner_id=p.owner_id AND m.memory_id=p.memory_id WHERE a.owner_id=?1 AND a.request_id=?2 AND a.state='COMMITTED' AND a.source_conversation_id=?3 AND a.source_generation=?5 AND a.contract_version=?6 AND a.identity_digest=?7 AND a.lineage_digest=?8 AND p.memory_id=?9 AND m.active=1 AND m.expires_at_ms>?10 AND NOT EXISTS(SELECT 1 FROM p7_dev_conversation_deletions d WHERE d.owner_id=a.owner_id AND d.conversation_id=a.source_conversation_id AND d.state IN ('PENDING','COMPLETE')))",
+                params![OWNER, operation_id, conversation_id, source_task, source_generation, i64::from(contract_version), identity_digest.as_slice(), lineage_digest.as_slice(), memory_id, now.get()],
+                |row| row.get(0),
+            )?;
+            Ok(current)
+        })
+    }
+
+    pub fn forget(
+        &self,
+        operation_id: &str,
+        memory_id: &str,
+    ) -> Result<P7DevForgetStatus, LedgerError> {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+        let mut evidence_nonce = [0_u8; 32];
+        evidence_nonce[..nonce.len()].copy_from_slice(&nonce);
+        let evidence = AuthEvidence::from_verified_adapter(
+            AuthPurpose::Forget,
+            10_000,
+            11_000,
+            evidence_nonce,
+            "synthetic-embedded-core-v1".into(),
+        )?;
+        self.coordinator
+            .forget(&evidence, operation_id, &[memory_id])
+            .map(|status| match status {
+                ForgetStatus::Completed => P7DevForgetStatus::Completed,
+                ForgetStatus::AlreadyCompleted => P7DevForgetStatus::AlreadyCompleted,
+                ForgetStatus::Pending => P7DevForgetStatus::Pending,
+            })
+    }
+}
 
 fn crash_at(point: &str) {
     if std::env::var("SEREA_P7_CRASH_AT").is_ok_and(|requested| requested == point) {
@@ -209,7 +706,7 @@ impl SyntheticCoordinator {
         if db.exists() || ledger.exists() || checkpoint_path.exists() {
             return Err(StoreError::Open);
         }
-        let store = Store::open(db, &TestClock)?;
+        let store = Store::open_p7_integration_fixture(db, &TestClock)?;
         let owner = OwnerId::parse(OWNER).unwrap();
         let keys = SyntheticKeyring::synthetic(1, b"synthetic-integrated-owner-71").unwrap();
         let mut replay = EvidenceReplayGuard::default();
@@ -262,7 +759,7 @@ impl SyntheticCoordinator {
         let checkpoint = PersistentCheckpointStore::open_existing(checkpoint_path, &keys)
             .map_err(|_| StoreError::Open)?;
         let coordinator = Self {
-            store: Store::open(db, &TestClock)?,
+            store: Store::open_p7_integration_fixture(db, &TestClock)?,
             memory: P7ExperimentalMemory::fake(OWNER.into(), OWNER_EPOCH),
             ledger_path: ledger.to_path_buf(),
             owner: OwnerId::parse(OWNER).unwrap(),
@@ -1195,6 +1692,263 @@ fn auth_for(purpose: AuthPurpose, nonce: u8) -> AuthEvidence {
     .unwrap()
 }
 
+#[cfg(test)]
+#[test]
+fn p7_dev_connection_rejects_extraction_after_conversation_deletion_intent() {
+    let scratch = Scratch::new();
+    let conversation = P7DevCompletedConversation {
+        conversation_id: "synthetic-delete-fenced-conversation".into(),
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![P7DevTurn {
+            turn_id: "synthetic-delete-fenced-turn".into(),
+            role: P7DevTurnRole::User,
+            class: P7DevTurnClass::Personal,
+            text: "Synthetic post-delete regeneration must be denied".into(),
+        }],
+    };
+    let connection =
+        P7DevConnection::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    let operation_id = format!("core-p7-dev-delete-{}", "0".repeat(64));
+    connection
+        .begin_conversation_deletion(&conversation.conversation_id, 1, 2, &operation_id)
+        .unwrap();
+
+    assert_eq!(
+        connection.extract_and_save_completed(&conversation, "delete-fenced-request", &TestClock),
+        Err(ExtractionError::StaleGeneration),
+        "a pending or completed deletion barrier must reject extraction before native admission"
+    );
+    assert!(
+        connection
+            .conversation_memory_ids(&conversation.conversation_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    connection
+        .complete_conversation_deletion(&conversation.conversation_id, &operation_id)
+        .unwrap();
+    assert_eq!(
+        connection.extract_and_save_completed(&conversation, "delete-fenced-request-2", &TestClock),
+        Err(ExtractionError::StaleGeneration),
+        "completed deletion must remain a replay barrier"
+    );
+    assert!(
+        connection
+            .conversation_memory_ids(&conversation.conversation_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn p7_dev_deletion_journal_migration_preserves_and_binds_legacy_pending_row() {
+    let scratch = Scratch::new();
+    {
+        let coordinator =
+            SyntheticCoordinator::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
+                .unwrap();
+        coordinator.store.transact(|tx| {
+            tx.inner.execute_batch("CREATE TABLE p7_dev_conversation_deletions (owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','COMPLETE')), PRIMARY KEY(owner_id,conversation_id)) STRICT")?;
+            tx.inner.execute(
+                "INSERT INTO p7_dev_conversation_deletions(owner_id,conversation_id,state) VALUES(?1,?2,'PENDING')",
+                params![OWNER, "synthetic-legacy-deletion"],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+
+    let operation_id = format!("core-p7-dev-delete-{}", "f".repeat(64));
+    let connection =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    assert!(
+        connection
+            .conversation_deleted("synthetic-legacy-deletion")
+            .unwrap()
+    );
+    assert!(connection.pending_conversation_deletion().unwrap());
+    connection
+        .begin_conversation_deletion("synthetic-legacy-deletion", 1, 2, &operation_id)
+        .unwrap();
+    drop(connection);
+
+    let recovered =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    recovered
+        .begin_conversation_deletion("synthetic-legacy-deletion", 1, 2, &operation_id)
+        .unwrap();
+    assert!(
+        recovered
+            .begin_conversation_deletion(
+                "synthetic-legacy-deletion",
+                2,
+                3,
+                &format!("core-p7-dev-delete-{}", "e".repeat(64)),
+            )
+            .is_err()
+    );
+    recovered
+        .complete_conversation_deletion("synthetic-legacy-deletion", &operation_id)
+        .unwrap();
+    assert!(!recovered.pending_conversation_deletion().unwrap());
+    assert!(
+        recovered
+            .conversation_deleted("synthetic-legacy-deletion")
+            .unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn p7_dev_extraction_receipt_binds_source_generation_and_contract_version() {
+    let scratch = Scratch::new();
+    let connection =
+        P7DevConnection::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    let conversation = P7DevCompletedConversation {
+        conversation_id: "synthetic-receipt-generation-conversation".into(),
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![
+            P7DevTurn {
+                turn_id: "synthetic-receipt-generation-user".into(),
+                role: P7DevTurnRole::User,
+                class: P7DevTurnClass::Personal,
+                text: "Synthetic receipt source".into(),
+            },
+            P7DevTurn {
+                turn_id: "synthetic-receipt-generation-assistant".into(),
+                role: P7DevTurnRole::Assistant,
+                class: P7DevTurnClass::Public,
+                text: "Synthetic receipt acknowledgement".into(),
+            },
+        ],
+    };
+    assert_eq!(
+        connection.extract_and_save_completed(
+            &conversation,
+            "stable-receipt-operation",
+            &TestClock
+        ),
+        Ok(1),
+    );
+    let mut changed_generation = conversation.clone();
+    changed_generation.source_generation = 2;
+    assert_eq!(
+        connection.extract_and_save_completed(
+            &changed_generation,
+            "stable-receipt-operation",
+            &TestClock
+        ),
+        Err(ExtractionError::RequestConflict),
+    );
+    let mut changed_contract = conversation;
+    changed_contract.contract_version = 2;
+    assert_eq!(
+        connection.extract_and_save_completed(
+            &changed_contract,
+            "stable-receipt-operation",
+            &TestClock
+        ),
+        Err(ExtractionError::RequestConflict),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn p7_dev_connection_composes_completion_extraction_reopen_retrieval_and_forget_fence() {
+    let scratch = Scratch::new();
+    let conversation = P7DevCompletedConversation {
+        conversation_id: "synthetic-c08-conversation".into(),
+        source_generation: 1,
+        contract_version: 1,
+        turns: vec![P7DevTurn {
+            turn_id: "synthetic-c08-turn".into(),
+            role: P7DevTurnRole::User,
+            class: P7DevTurnClass::Public,
+            text: "C08 synthetic retrieval marker in Tokyo".into(),
+        }],
+    };
+    let connection =
+        P7DevConnection::open(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    assert_eq!(
+        connection
+            .extract_and_save_completed(&conversation, "c08-request-1", &TestClock)
+            .unwrap(),
+        1
+    );
+    let first = connection
+        .retrieve(
+            P7DevTurnClass::Public,
+            "Tokyo",
+            EpochMillis::new(10_001).unwrap(),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(first.entries.len(), 1);
+    let memory_id = first.entries[0].record.memory_id.clone();
+    assert!(
+        first.entries[0]
+            .provenance
+            .source_id
+            .contains("synthetic-c08-turn")
+    );
+    drop(connection);
+
+    let reopened =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    assert_eq!(
+        reopened
+            .retrieve(
+                P7DevTurnClass::Public,
+                "Tokyo",
+                EpochMillis::new(10_001).unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened.forget("c08-forget-1", &memory_id).unwrap(),
+        P7DevForgetStatus::Completed
+    );
+    assert!(
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
+            .unwrap()
+            .retrieve(
+                P7DevTurnClass::Public,
+                "Tokyo",
+                EpochMillis::new(10_001).unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let after_forget =
+        P7DevConnection::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint()).unwrap();
+    assert!(
+        after_forget
+            .extract_and_save_completed(&conversation, "c08-request-after-forget", &TestClock)
+            .is_err()
+    );
+    assert!(
+        after_forget
+            .retrieve(
+                P7DevTurnClass::Public,
+                "Tokyo",
+                EpochMillis::new(10_001).unwrap(),
+                4096,
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
 struct SyntheticTaskActor {
     owner: OwnerId,
     epoch: u64,
@@ -1948,7 +2702,7 @@ fn p7_ir03_crash_during_memory_blob_gc_replays_cleanup_after_reopen() {
         drop(gate);
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+            .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
             .arg("--nocapture")
             .env("SEREA_P7_CRASH_DB", scratch.db())
             .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -1956,7 +2710,8 @@ fn p7_ir03_crash_during_memory_blob_gc_replays_cleanup_after_reopen() {
             .env("SEREA_P7_CRASH_ROOT", "gc-crash-memory")
             .env("SEREA_P7_CRASH_OP", "gc-crash-op")
             .env("SEREA_P7_CRASH_AT", point)
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert_eq!(status.code(), Some(73), "child did not crash at {point}");
         let reopened =
             SyntheticCoordinator::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
@@ -2052,7 +2807,7 @@ fn ir04_last_chunk_before_pending_recovers_after_red_reproduction() {
     drop(gate);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2060,7 +2815,8 @@ fn ir04_last_chunk_before_pending_recovers_after_red_reproduction() {
         .env("SEREA_P7_CRASH_ROOT", "ir04-root")
         .env("SEREA_P7_CRASH_OP", "ir04-op")
         .env("SEREA_P7_CRASH_AT", "after-last-chunk-before-pending")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(
         status.code(),
         Some(73),
@@ -2138,7 +2894,7 @@ fn child_termination_after_durable_intent_keeps_reopened_memory_denied() {
         drop(gate);
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+            .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
             .arg("--nocapture")
             .env("SEREA_P7_CRASH_DB", scratch.db())
             .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2184,7 +2940,7 @@ fn ir04_pending_adoption_sqlite_crash_has_atomic_outcomes() {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .arg("--exact")
-                .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+                .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
                 .arg("--nocapture")
                 .env("SEREA_P7_CRASH_DB", scratch.db())
                 .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2237,7 +2993,7 @@ fn ir04_multichunk_closure_recovers_after_last_chunk_before_pending() {
     drop(gate);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2245,7 +3001,8 @@ fn ir04_multichunk_closure_recovers_after_last_chunk_before_pending() {
         .env("SEREA_P7_CRASH_ROOTS", ids.join(","))
         .env("SEREA_P7_CRASH_OP", "ir04-multichunk-op")
         .env("SEREA_P7_CRASH_AT", "after-last-chunk-before-pending")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(status.code(), Some(73));
     let reopened =
         SyntheticCoordinator::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
@@ -2287,14 +3044,15 @@ fn crash_before_intent_leaves_ready_generation_and_memory_unchanged() {
     drop(gate);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
         .env("SEREA_P7_CRASH_CHECKPOINT", scratch.checkpoint())
         .env("SEREA_P7_CRASH_ROOT", "pre-intent-root")
         .env("SEREA_P7_CRASH_AT", "before-intent")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(status.code(), Some(73));
     let reopened =
         SyntheticCoordinator::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
@@ -2318,8 +3076,9 @@ fn recovery_itself_is_idempotent_across_process_termination() {
     drop(gate);
     let run_child = |point: &str| {
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.arg("--exact")
-            .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        command
+            .arg("--exact")
+            .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
             .arg("--nocapture")
             .env("SEREA_P7_CRASH_DB", scratch.db())
             .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2369,7 +3128,7 @@ fn ir04_recovered_forget_runs_blob_gc_after_last_chunk_crash() {
     drop(gate);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2377,7 +3136,8 @@ fn ir04_recovered_forget_runs_blob_gc_after_last_chunk_crash() {
         .env("SEREA_P7_CRASH_ROOT", "ir04-gc-root")
         .env("SEREA_P7_CRASH_OP", "ir04-gc-op")
         .env("SEREA_P7_CRASH_AT", "after-last-chunk-before-pending")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(status.code(), Some(73));
     let reopened =
         SyntheticCoordinator::reopen(&scratch.db(), &scratch.ledger(), &scratch.checkpoint())
@@ -2441,7 +3201,7 @@ fn ir04_near_capacity_last_chunk_crash_uses_reserved_recovery_space() {
     assert_eq!(before_frames, 1015);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2449,7 +3209,8 @@ fn ir04_near_capacity_last_chunk_crash_uses_reserved_recovery_space() {
         .env("SEREA_P7_CRASH_ROOT", "ir04-capacity-crash")
         .env("SEREA_P7_CRASH_OP", "ir04-capacity-crash-op")
         .env("SEREA_P7_CRASH_AT", "after-last-chunk-before-pending")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(
         status.code(),
         Some(73),
@@ -2479,7 +3240,7 @@ fn ir04_concurrent_startup_recovery_adopts_once_and_both_handles_are_safe() {
     drop(gate);
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("experimental_memory::p7_integrated_recovery_tests::integrated_forget_crash_child_entry")
+        .arg("experimental_memory::p7_integrated_recovery::integrated_forget_crash_child_entry")
         .arg("--nocapture")
         .env("SEREA_P7_CRASH_DB", scratch.db())
         .env("SEREA_P7_CRASH_LEDGER", scratch.ledger())
@@ -2487,7 +3248,8 @@ fn ir04_concurrent_startup_recovery_adopts_once_and_both_handles_are_safe() {
         .env("SEREA_P7_CRASH_ROOT", "ir04-concurrent-root")
         .env("SEREA_P7_CRASH_OP", "ir04-concurrent-op")
         .env("SEREA_P7_CRASH_AT", "after-last-chunk-before-pending")
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert_eq!(status.code(), Some(73));
     let paths = (scratch.db(), scratch.ledger(), scratch.checkpoint());
     let start = Arc::new(Barrier::new(3));

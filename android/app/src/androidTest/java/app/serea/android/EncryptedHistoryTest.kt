@@ -257,6 +257,9 @@ class EncryptedHistoryTest {
         val tampered = sealed.dropLast(2) + if (sealed.last() == 'A') "B=" else "A="
         assertThrows<HistoryUnavailableException> { cipher.decrypt(tampered, "message:id".toByteArray()) }
         assertThrows<HistoryUnavailableException> { cipher.decrypt(sealed, "message:other".toByteArray()) }
+        val chat = cipher.encrypt("synthetic chat".toByteArray(), "message:turn-1:body".toByteArray())
+        assertEquals("synthetic chat", cipher.decrypt(chat, historyMessageBodyAad("turn-1").toByteArray()).toString(Charsets.UTF_8))
+        assertThrows<HistoryUnavailableException> { cipher.decrypt(chat, "message:turn-1".toByteArray()) }
     }
 
     @Test fun aesKeyInfoUsesAndroidKeystoreSecretKeyFactoryAndFailsClosed() {

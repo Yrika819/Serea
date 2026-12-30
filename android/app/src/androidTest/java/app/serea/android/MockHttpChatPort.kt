@@ -11,31 +11,50 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.tls.HandshakeCertificates
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
-/** Test-only HTTP provider. It accepts loopback MockWebServer endpoints and has no credentials. */
-internal class MockHttpChatPort(endpoint: HttpUrl, certificates: HandshakeCertificates) : ModelChatPort {
+/** Test-only HTTP provider with an explicit local-Demo or synthetic-Cloud Egress contract. */
+internal class MockHttpChatPort(
+    endpoint: HttpUrl,
+    certificates: HandshakeCertificates,
+    private val expectedTarget: EgressTarget = EgressTarget.LOCAL_DEMO,
+) : ModelChatPort {
+    private val expectedDestination = when (expectedTarget) {
+        EgressTarget.LOCAL_DEMO -> ChatEgressGate.LOCAL_DEMO_DESTINATION
+        EgressTarget.CLOUD -> "https://ollama.com/api/chat"
+        else -> throw IllegalArgumentException("Mock loopback HTTP supports only Local Demo or Cloud Egress.")
+    }
     private val endpoint = endpoint.also {
         require(it.isHttps && it.host in setOf("127.0.0.1", "localhost"))
     }
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .sslSocketFactory(certificates.sslSocketFactory(), certificates.trustManager)
         .callTimeout(10, TimeUnit.SECONDS).build()
+    internal val acceptedContracts = CopyOnWriteArrayList<EgressContract>()
 
     override suspend fun send(request: ModelChatRequest): ModelChatResponse = withContext(Dispatchers.IO) {
+        val contract = request.egressContract
+            ?: throw PreDispatchModelChatFailure("Loopback HTTP requires a typed Egress contract.")
+        val evaluation = ChatEgressGate.evaluate(contract, System.currentTimeMillis())
+        val approved = evaluation.payload
+            ?: throw PreDispatchModelChatFailure("Loopback HTTP rejected the Egress contract: ${evaluation.decision}.")
+        if (approved.target != expectedTarget ||
+            approved.destination != expectedDestination ||
+            contract.destination != expectedDestination ||
+            approved.selectedModelId != request.selectedModelId ||
+            contract.conversationId != request.conversationId || contract.currentMessageId != request.sendId ||
+            contract.plannedBody != request.message || contract.context != request.context ||
+            contract.classification != request.classification ||
+            contract.plannedBodySourceLineage != request.bodySourceLineage.toSet()) {
+            throw PreDispatchModelChatFailure("Loopback HTTP accepts only the exact approved ${expectedTarget.name.lowercase()} payload.")
+        }
+        acceptedContracts += contract
         val messages = JsonArray().apply {
-            request.context.forEach { add(JsonObject().apply {
-                addProperty("role", it.role.name.lowercase())
-                addProperty("content", it.text)
-                addProperty("source_message_id", it.sourceMessageId)
-                addProperty("classification", it.classification.name)
+            approved.messages.forEach { (role, content) -> add(JsonObject().apply {
+                addProperty("role", role)
+                addProperty("content", content)
             }) }
-            add(JsonObject().apply {
-                addProperty("role", "user")
-                addProperty("content", request.message)
-                addProperty("source_message_id", request.sendId)
-                addProperty("classification", request.classification.name)
-            })
         }
         val body = JsonObject().apply {
             addProperty("model", request.selectedModelId ?: "mock-http")

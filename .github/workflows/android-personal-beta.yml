@@ -17,9 +17,63 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dependency_audit:
+    name: Read-only Firebase CLI dependency audit without release credentials
+    if: github.ref == 'refs/heads/main' && inputs.distribute == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      decision: ${{ steps.audit.outputs.decision }}
+      receipt: ${{ steps.audit.outputs.receipt }}
+      source_sha: ${{ steps.audit.outputs.source_sha }}
+      lock_sha256: ${{ steps.audit.outputs.lock_sha256 }}
+      run_id: ${{ steps.audit.outputs.run_id }}
+      run_attempt: ${{ steps.audit.outputs.run_attempt }}
+    steps:
+      - name: Check out exact workflow dispatch SHA without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up the release workflow's Node.js 22 runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Audit exact Firebase CLI lockfile without signing or OIDC credentials
+        id: audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py audit \
+              --package-dir tools/firebase-distribution \
+              --timeout-seconds 120
+
   build-verify-attest-distribute:
     name: Build, verify, attest, and optionally distribute exact protected-main Beta
-    if: github.ref == 'refs/heads/main'
+    needs: dependency_audit
+    if: >-
+      ${{
+        always() &&
+        github.ref == 'refs/heads/main' &&
+        (
+          inputs.distribute != true ||
+          (
+            needs.dependency_audit.result == 'success' &&
+            needs.dependency_audit.outputs.decision == 'PASS' &&
+            needs.dependency_audit.outputs.source_sha == github.sha &&
+            needs.dependency_audit.outputs.lock_sha256 != '' &&
+            needs.dependency_audit.outputs.run_id == format('{0}', github.run_id) &&
+            needs.dependency_audit.outputs.run_attempt == format('{0}', github.run_attempt) &&
+            needs.dependency_audit.outputs.receipt != ''
+          )
+        )
+      }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment:
@@ -36,13 +90,32 @@ jobs:
     steps:
       - name: Check out exact workflow dispatch SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Verify same-run dependency audit receipt before signing inputs or WIF
+        if: inputs.distribute
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          AUDIT_RECEIPT: ${{ needs.dependency_audit.outputs.receipt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py verify \
+              --package-dir tools/firebase-distribution \
+              --receipt "$AUDIT_RECEIPT"
+
       - name: Require protected Environment review and branch policy
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -54,6 +127,8 @@ jobs:
 
       - name: Require active protected-main rules
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           GH_TOKEN: ${{ github.token }}
           SEREA_REQUIRED_CHECKS_JSON: ${{ vars.SEREA_REQUIRED_CHECKS_JSON }}
         run: |
@@ -66,6 +141,8 @@ jobs:
       - name: Verify protected-main source and record provenance
         id: source
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SOURCE_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -87,6 +164,8 @@ jobs:
 
       - name: Record numeric workflow ID
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -97,6 +176,8 @@ jobs:
       - name: Assign monotonic Personal Beta versionCode
         id: version
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SEREA_PERSONAL_BETA_VERSION_CODE_BASELINE: ${{ vars.SEREA_PERSONAL_BETA_VERSION_CODE_BASELINE }}
         run: |
           set -euo pipefail
@@ -105,6 +186,8 @@ jobs:
 
       - name: Require all Owner-configured checks on the exact source SHA
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           GH_TOKEN: ${{ github.token }}
           SEREA_REQUIRED_CHECKS_JSON: ${{ vars.SEREA_REQUIRED_CHECKS_JSON }}
         run: |
@@ -117,6 +200,8 @@ jobs:
 
       - name: Require protected signing and optional distribution settings
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_BASE64: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_BASE64 }}
           SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD }}
           SEREA_ANDROID_PERSONAL_BETA_KEY_ALIAS: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEY_ALIAS }}
@@ -135,6 +220,8 @@ jobs:
       - name: Mask Firebase distribution identifiers
         if: inputs.distribute
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SEREA_FIREBASE_APPROVED_TESTER_GROUP: ${{ vars.SEREA_FIREBASE_APPROVED_TESTER_GROUP }}
           SEREA_GCP_SERVICE_ACCOUNT: ${{ vars.SEREA_GCP_SERVICE_ACCOUNT }}
           SEREA_GCP_WIF_PROVIDER: ${{ vars.SEREA_GCP_WIF_PROVIDER }}
@@ -146,54 +233,105 @@ jobs:
 
       - name: Set up Java 17
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Install Android SDK build tools
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         with:
           packages: platform-tools
 
       - name: Install Android platform and build tools
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
 
       - name: Set up Node for the pinned Firebase CLI
         if: inputs.distribute
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         with:
           node-version: '22'
 
       - name: Install Firebase CLI without package lifecycle scripts
+        id: firebase-cli
         if: inputs.distribute
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          AUDIT_RECEIPT: ${{ needs.dependency_audit.outputs.receipt }}
         shell: bash
         run: |
           set -euo pipefail
-          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           cli_dir="$RUNNER_TEMP/serea-firebase-cli"
-          install -d -m 700 "$cli_dir"
+          cli_home="$RUNNER_TEMP/serea-firebase-cli-home"
+          npm_config_file="$RUNNER_TEMP/serea-npm-empty.npmrc"
+          install -d -m 700 "$cli_dir" "$cli_home"
           cp tools/firebase-distribution/package.json tools/firebase-distribution/package-lock.json "$cli_dir/"
-          (cd "$cli_dir" && npm ci --ignore-scripts --no-audit --no-fund)
-          printf '%s\n' "$cli_dir/node_modules/.bin" >> "$GITHUB_PATH"
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py verify \
+              --package-dir "$cli_dir" \
+              --receipt "$AUDIT_RECEIPT"
+          npm_bin="$(command -v npm)"
+          node_bin="$(command -v node)"
+          [[ "$npm_bin" = /* && -x "$npm_bin" && "$node_bin" = /* && -x "$node_bin" ]]
+          [[ "$($node_bin --version)" == v22.* ]]
+          : > "$npm_config_file"
+          chmod 600 "$npm_config_file"
+          (
+            cd "$cli_dir"
+            env -i \
+              PATH="$(dirname "$node_bin"):/usr/bin:/bin" \
+              HOME="$cli_home" \
+              TMPDIR="$RUNNER_TEMP" \
+              CI=true \
+              npm_config_registry=https://registry.npmjs.org/ \
+              npm_config_userconfig=/dev/null \
+              npm_config_globalconfig="$npm_config_file" \
+              "$npm_bin" ci --ignore-scripts --no-audit --no-fund
+          )
+          CHECKOUT_SHA="$(git rev-parse HEAD)" \
+            python3 tools/firebase_distribution_audit.py verify \
+              --package-dir "$cli_dir" \
+              --receipt "$AUDIT_RECEIPT"
+          firebase_cli="$cli_dir/node_modules/.bin/firebase"
+          test -x "$firebase_cli"
+          printf 'node_binary=%s\n' "$node_bin" >> "$GITHUB_OUTPUT"
+          printf 'firebase_cli=%s\n' "$firebase_cli" >> "$GITHUB_OUTPUT"
+          printf 'home=%s\n' "$cli_home" >> "$GITHUB_OUTPUT"
 
       - name: Materialize Owner Beta keystore in runner temporary storage
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_BASE64: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_BASE64 }}
         shell: bash
         run: |
           set -euo pipefail
-          key_dir="$RUNNER_TEMP/serea-personal-beta-key"
-          install -d -m 700 "$key_dir"
-          key_file="$key_dir/personal-beta.p12"
           umask 077
+          key_dir="$RUNNER_TEMP/serea-personal-beta-key"
+          mkdir -m 700 -- "$key_dir"
+          key_file="$key_dir/personal-beta.p12"
           printf '%s' "$SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_BASE64" | base64 --decode 2>/dev/null > "$key_file"
           test -s "$key_file"
           chmod 600 "$key_file"
-          printf 'SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH=%s\n' "$key_file" >> "$GITHUB_ENV"
 
       - name: Build the Owner-signed Personal Beta variant
         working-directory: android
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PATH: ${{ runner.temp }}/serea-personal-beta-key/personal-beta.p12
           SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEYSTORE_PASSWORD }}
           SEREA_ANDROID_PERSONAL_BETA_KEY_ALIAS: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEY_ALIAS }}
           SEREA_ANDROID_PERSONAL_BETA_KEY_PASSWORD: ${{ secrets.SEREA_ANDROID_PERSONAL_BETA_KEY_PASSWORD }}
@@ -207,6 +345,8 @@ jobs:
       - name: Verify Beta APK identity, checksum, and Owner certificate
         id: apk
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           SEREA_ANDROID_PERSONAL_BETA_CERT_SHA256: ${{ vars.SEREA_ANDROID_PERSONAL_BETA_CERT_SHA256 }}
           BUILD_TOOLS_VERSION: '35.0.0'
         run: |
@@ -229,6 +369,32 @@ jobs:
             echo 'signed_apk_actions_artifact=none'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Remove signing key material immediately after APK verification
+        if: always()
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          KEYSTORE_PATH: ${{ runner.temp }}/serea-personal-beta-key/personal-beta.p12
+        shell: bash
+        run: |
+          set -euo pipefail
+          key_dir="$RUNNER_TEMP/serea-personal-beta-key"
+          key_file="$key_dir/personal-beta.p12"
+          if [[ "$KEYSTORE_PATH" != "$key_file" ]]; then
+            echo 'Signing key path did not match the private runner-temporary path; refusing cleanup.' >&2
+            exit 1
+          fi
+          if [[ -f "$key_file" || -L "$key_file" ]]; then
+            rm -f -- "$key_file"
+          fi
+          if [[ -e "$key_file" || -L "$key_file" ]]; then
+            echo 'Signing key file could not be removed after APK verification.' >&2
+            exit 1
+          fi
+          if [[ -d "$key_dir" ]]; then
+            rmdir "$key_dir"
+          fi
+
       - name: Publish build provenance attestation for the APK digest
         id: provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
@@ -245,40 +411,78 @@ jobs:
           service_account: ${{ vars.SEREA_GCP_SERVICE_ACCOUNT }}
           create_credentials_file: true
           export_environment_variables: true
+          cleanup_credentials: true
+
+      - name: Clear exported Google auth variables outside scoped CLI steps
+        if: steps.firebase-auth.outcome == 'success'
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=\nGOOGLE_APPLICATION_CREDENTIALS=\nCLOUDSDK_CORE_PROJECT=\nCLOUDSDK_PROJECT=\nGCP_PROJECT=\nGCLOUD_PROJECT=\nGOOGLE_CLOUD_PROJECT=\n' >> "$GITHUB_ENV"
 
       - name: Confirm Firebase app ID is registered for the Beta package
         id: firebase-app
         if: inputs.distribute && steps.firebase-auth.outcome == 'success'
         env:
-          FIREBASE_CLI: firebase
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          FIREBASE_CLI_BIN: ${{ steps.firebase-cli.outputs.firebase_cli }}
+          FIREBASE_NODE_BIN: ${{ steps.firebase-cli.outputs.node_binary }}
+          FIREBASE_CLI_HOME: ${{ steps.firebase-cli.outputs.home }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.firebase-auth.outputs.credentials_file_path }}
+          GOOGLE_GHA_CREDS_PATH: ''
           SEREA_FIREBASE_PROJECT_ID: ${{ vars.SEREA_FIREBASE_PROJECT_ID }}
           SEREA_FIREBASE_APP_ID: ${{ vars.SEREA_FIREBASE_APP_ID }}
         run: |
           set -euo pipefail
-          firebase apps:list android --project "$SEREA_FIREBASE_PROJECT_ID" --json \
+          node_dir="$(dirname "$FIREBASE_NODE_BIN")"
+          env -i \
+            PATH="$node_dir:/usr/bin:/bin" \
+            HOME="$FIREBASE_CLI_HOME" \
+            TMPDIR="$RUNNER_TEMP" \
+            CI=true \
+            GOOGLE_APPLICATION_CREDENTIALS="$GOOGLE_APPLICATION_CREDENTIALS" \
+            "$FIREBASE_CLI_BIN" apps:list android --project "$SEREA_FIREBASE_PROJECT_ID" --json \
             > "$RUNNER_TEMP/serea-firebase-android-apps.json"
+          unset GOOGLE_APPLICATION_CREDENTIALS
           python3 tools/android_firebase_distribution.py verify-firebase-app \
             --apps-file "$RUNNER_TEMP/serea-firebase-android-apps.json" \
             --app-id "$SEREA_FIREBASE_APP_ID" \
             --package-name app.serea.android.beta
 
       - name: Create generic Firebase release notes
+        id: firebase-release-notes
         if: inputs.distribute && steps.firebase-app.outcome == 'success' && steps.apk.outcome == 'success'
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          GOOGLE_APPLICATION_CREDENTIALS: ''
+          GOOGLE_GHA_CREDS_PATH: ''
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ''
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/serea-personal-beta-release-notes.txt"
           printf 'Serea Personal Beta build %s. Source %s.\n' \
             '${{ steps.version.outputs.version_code }}' "$SOURCE_SHA" > "$notes"
           chmod 600 "$notes"
-          printf 'SEREA_FIREBASE_RELEASE_NOTES_FILE=%s\n' "$notes" >> "$GITHUB_ENV"
+          printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
 
       - name: Distribute the verified APK directly to the approved Firebase group
         id: firebase
         if: inputs.distribute && steps.firebase-auth.outcome == 'success' && steps.firebase-app.outcome == 'success' && steps.apk.outcome == 'success'
         env:
-          FIREBASE_CLI: firebase
+          FIREBASE_CLI: ${{ steps.firebase-cli.outputs.firebase_cli }}
+          FIREBASE_NODE_BIN: ${{ steps.firebase-cli.outputs.node_binary }}
+          FIREBASE_CLI_HOME: ${{ steps.firebase-cli.outputs.home }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.firebase-auth.outputs.credentials_file_path }}
+          GOOGLE_GHA_CREDS_PATH: ''
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ''
           ACTIONS_ID_TOKEN_REQUEST_URL: ''
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          RELEASE_NOTES_FILE: ${{ steps.firebase-release-notes.outputs.path }}
           SEREA_FIREBASE_APP_ID: ${{ vars.SEREA_FIREBASE_APP_ID }}
           SEREA_FIREBASE_APPROVED_TESTER_GROUP: ${{ vars.SEREA_FIREBASE_APPROVED_TESTER_GROUP }}
           SEREA_FIREBASE_DISTRIBUTION_ENABLED: ${{ vars.SEREA_FIREBASE_DISTRIBUTION_ENABLED }}
@@ -287,12 +491,53 @@ jobs:
           python3 tools/android_firebase_distribution.py distribute \
             --apk android/app/build/outputs/apk/beta/app-beta.apk \
             --expected-sha256 '${{ steps.apk.outputs.apk_sha256 }}' \
-            --release-notes-file "$SEREA_FIREBASE_RELEASE_NOTES_FILE" \
+            --release-notes-file "$RELEASE_NOTES_FILE" \
+            --firebase-credentials-file "$GOOGLE_APPLICATION_CREDENTIALS" \
             --result-file "$RUNNER_TEMP/serea-personal-beta-distribution-result.txt"
+
+      - name: Remove WIF credentials immediately after Firebase attempt
+        if: always()
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          WIF_CREDENTIALS_FILE: ${{ steps.firebase-auth.outputs.credentials_file_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          credential_file="${WIF_CREDENTIALS_FILE:-}"
+          exported_path="${GOOGLE_GHA_CREDS_PATH:-}"
+          if [[ -n "$credential_file" && -n "$exported_path" && "$credential_file" != "$exported_path" ]]; then
+            echo 'WIF credential output and cleanup path did not match; refusing cleanup.' >&2
+            exit 1
+          fi
+          credential_file="${credential_file:-$exported_path}"
+          if [[ -n "$credential_file" ]]; then
+            case "$credential_file" in
+              "$GITHUB_WORKSPACE"/gha-creds-*.json) ;;
+              *) echo 'WIF credential path is outside the expected workspace file pattern.' >&2; exit 1 ;;
+            esac
+            if [[ "${credential_file%/*}" != "$GITHUB_WORKSPACE" || "${credential_file##*/}" != gha-creds-*.json ]]; then
+              echo 'WIF credential path is not a direct generated workspace file.' >&2
+              exit 1
+            fi
+            if [[ -f "$credential_file" || -L "$credential_file" ]]; then
+              rm -f -- "$credential_file"
+            fi
+            if [[ -e "$credential_file" || -L "$credential_file" ]]; then
+              echo 'WIF credential file could not be removed after the Firebase attempt.' >&2
+              exit 1
+            fi
+          fi
+          printf 'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=\nGOOGLE_APPLICATION_CREDENTIALS=\nGOOGLE_GHA_CREDS_PATH=\nCLOUDSDK_CORE_PROJECT=\nCLOUDSDK_PROJECT=\nGCP_PROJECT=\nGCLOUD_PROJECT=\nGOOGLE_CLOUD_PROJECT=\n' >> "$GITHUB_ENV"
 
       - name: Record provenance and Firebase result
         if: always()
         env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          GOOGLE_APPLICATION_CREDENTIALS: ''
+          GOOGLE_GHA_CREDS_PATH: ''
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ''
           VERIFIED_APPLICATION_ID: ${{ steps.apk.outputs.application_id }}
           VERIFIED_VERSION_CODE: ${{ steps.apk.outputs.version_code }}
           VERIFIED_APK_SHA256: ${{ steps.apk.outputs.apk_sha256 }}
@@ -311,11 +556,18 @@ jobs:
 
       - name: Remove signing key, private CLI output, and APK build outputs
         if: always()
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          GOOGLE_APPLICATION_CREDENTIALS: ''
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ''
         shell: bash
         run: |
           set +e
           rm -rf "$RUNNER_TEMP/serea-personal-beta-key" \
             "$RUNNER_TEMP/serea-firebase-cli" \
+            "$RUNNER_TEMP/serea-firebase-cli-home" \
+            "$RUNNER_TEMP/serea-npm-empty.npmrc" \
             "$RUNNER_TEMP/serea-personal-beta-release-notes.txt" \
             "$RUNNER_TEMP/serea-personal-beta-check-runs.json" \
             "$RUNNER_TEMP/serea-personal-beta-environment.json" \
@@ -323,4 +575,3 @@ jobs:
             "$RUNNER_TEMP/serea-firebase-android-apps.json" \
             "$RUNNER_TEMP/serea-personal-beta-distribution-result.txt" \
             android/app/build
-          rm -f "$RUNNER_TEMP"/gha-creds-*.json

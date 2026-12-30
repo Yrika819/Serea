@@ -49,6 +49,92 @@ before this workflow was introduced. New workflow runs advance it monotonically;
 a rerun attempt is rejected because GitHub reuses the run number. A retry
 requires a new manual dispatch, which advances the version code.
 
+## Conditional read-only dependency audit gate (SEC-2)
+
+The manual release workflow has a separate `dependency_audit` job, conditional on
+`workflow_dispatch`, protected `main`, and `distribute: true`. It runs on Node 22
+with `contents: read` only: no Environment, signing secrets, Firebase/Google
+credentials, OIDC permission, or package install/lifecycle execution. Checkout
+and Node setup may use the ephemeral read-only GitHub token; the audit helper
+scrubs it and all other credentials from the npm subprocess environment. The
+helper copies only the exact hash-bound manifest and lock into a private
+temporary project, excluding repository `.npmrc`
+and `node_modules`, and checks both copies and originals for mutation. It audits
+the exact `tools/firebase-distribution/package-lock.json` contents using
+`npm audit --json --package-lock-only` against the public npm registry and a
+bounded timeout. No explicit `--audit-level`, exception list, or ignored npm
+status is used.
+
+The helper validates the package/lock identity, rejects root overrides and
+manifest/lock mismatch, binds the result to workflow source and checkout SHA,
+lock and manifest hashes, run ID/attempt, Node 22, and a one-hour receipt age.
+It validates npm's default `low` exit threshold without overriding it: exit 0
+requires no Low-through-Critical findings (zero or Info-only), while exit 1
+requires at least one Low-through-Critical finding and a schema-valid report
+whose package-severity records and counts agree. High or
+Critical produces a distinct security rejection: the valid audit job completes
+with `REJECTED_HIGH_OR_CRITICAL`, while the downstream release job is skipped
+because it requires `PASS`. Registry failure, timeout, invalid/contradictory
+JSON, lock mutation, or missing output fails the audit job; stale/mismatched
+receipts fail verification. Those infrastructure/provenance failures also block
+the release job. This distinguishes an expected policy denial from broken CI.
+Sanitized summaries retain the decision, severity counts, hashes, and run
+provenance, not the raw npm report.
+
+For a requested distribution, the protected build/sign/distribute job requires
+a successful same-run PASS receipt and verifies it against its checkout before
+any signing input, WIF authentication, or Firebase CLI installation. A skipped,
+failed, stale, or non-PASS audit cannot start that job, so it cannot reach even
+the protected Environment approval gate. `distribute: false` continues to skip
+the audit so the existing build-only contract is preserved. No workflow dispatch
+was run while implementing this gate.
+
+The candidate lock now uses the official `firebase-tools@15.40.0` release,
+whose declared tar range remains `^7.5.21`; the latest tar in that range is
+`7.5.24`. A credential-free package-lock-only npm audit against the exact
+candidate lock reports **1 High and 14 Moderate**. Thus a distribution request
+will be intentionally rejected by this gate until the High finding is removed;
+this is not evidence of a completed or safe distribution.
+
+## Signing-key, OIDC, and Firebase CLI confinement (SEC-4)
+
+The existing single-job signed-APK contract is preserved: no signed APK Actions
+Artifact, cross-job transfer, or IAM/WIF configuration change was introduced. The
+key path is no longer written to `GITHUB_ENV`; only the Gradle build step receives
+the runner-temp key path and password variables. The base64 key is scoped to the
+materialization step. After APK verification, an `if: always()` step removes the
+exact key file and empty private directory before provenance attestation. This
+is runner-temp deletion, not a claim of secure overwrite or complete isolation.
+
+The job still has `id-token: write`, required by the existing provenance
+attestation and Google Auth steps. `ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN` are
+explicitly empty in the other release steps, including signing, package
+installation, and Firebase CLI wrapper steps. The Firebase CLI installation
+runs in a clean `env -i` environment with lifecycle scripts disabled; it no
+longer adds its `.bin` directory to `GITHUB_PATH`. The Firebase CLI child gets
+only a minimal runtime `PATH`, private `HOME`, `TMPDIR`, `CI`, and the explicit
+`GOOGLE_APPLICATION_CREDENTIALS` file path. The wrapper does not forward
+`GITHUB_TOKEN`, GitHub command-file paths, OIDC request variables, signing-key
+path/password, Firebase configuration variables, or other inherited runner
+environment.
+
+The pinned Google Auth action (`7c6bc770dae815cd3e89ee6cdf493a5fab2cc093`)
+creates a `gha-creds-*.json` file in the workspace; upstream source confirms the
+WIF credential configuration contains the GitHub OIDC request URL and bearer
+request token. The action's post-job cleanup remains enabled. After the Firebase
+attempt, a targeted cleanup validates the exact action output path, removes only
+that generated file, and clears the exported Google credential variables from
+`GITHUB_ENV`; if the explicit cleanup is not reached, the action post-cleanup
+still has its path. Credential-file paths are reintroduced only to the app-list
+and distribution steps. The app-list command uses `env -i`; the distribution
+Python wrapper builds and passes the tested allowlist. The credential file is
+necessary to the intended WIF use during those CLI steps, so this remains
+in-job confinement—not full job or container isolation.
+
+Only mock/unit and workflow-structure tests were run for these boundaries. No
+Owner signing key was accessed; no OIDC token was requested; no Firebase/Google
+API, distribution workflow dispatch, or signed build was performed.
+
 ## Owner configuration required
 
 Before any signed build, configure `serea-personal-beta` with required reviewers

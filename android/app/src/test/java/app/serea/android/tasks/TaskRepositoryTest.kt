@@ -60,6 +60,14 @@ class TaskRepositoryTest {
         }
     }
 
+    @Test fun completionUsesOneTimestampForCompletionAndUpdate() = runBlocking {
+        val created = repository.create(TaskDraft("complete with consistent timestamp"))
+
+        val completed = repository.complete(created.id, created.revision)
+
+        assertEquals(completed.completedAt, completed.updatedAt)
+    }
+
     @Test fun listsSortsFiltersAndLateUpdateCannotResurrectDeletedTask() = runBlocking {
         val nextId = AtomicLong(1)
         val repository = EncryptedTaskRepository(MemoryDao(), TestCipher(),

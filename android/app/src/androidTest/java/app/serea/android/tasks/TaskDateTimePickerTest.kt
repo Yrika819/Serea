@@ -9,15 +9,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.printToLog
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -308,16 +309,25 @@ class TaskDateTimePickerTest {
         val dueTimeNode = compose.onNodeWithTag("task_due_time").fetchSemanticsNode()
         assertEquals("", if (SemanticsProperties.EditableText in dueTimeNode.config) dueTimeNode.config[SemanticsProperties.EditableText].text else null)
         compose.onNodeWithTag("task_due_time").performTextInput("09:30")
+        val enteredDueTime = compose.onNodeWithTag("task_due_time").fetchSemanticsNode()
+        assertEquals(
+            "09:30",
+            if (SemanticsProperties.EditableText in enteredDueTime.config) enteredDueTime.config[SemanticsProperties.EditableText].text else null,
+        )
         compose.onNodeWithTag("task_save").performClick()
         val errorText = "時刻を設定するには期限日が必要です。"
         val errorAppeared = runCatching {
             compose.waitUntil(5_000) {
-                compose.onAllNodesWithText(errorText, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText(errorText).fetchSemanticsNodes().isNotEmpty()
             }
         }.isSuccess
-        if (!errorAppeared) compose.onRoot(useUnmergedTree = true).printToLog("task-time-requires-date-error-timeout")
+        if (!errorAppeared) {
+            compose.onNodeWithTag("task_due_date").printToLog("task-time-requires-date-date-field")
+            compose.onNodeWithTag("task_due_time").printToLog("task-time-requires-date-time-field")
+        }
         assertTrue("Task editor must expose the date-required validation error.", errorAppeared)
-        compose.onNodeWithText(errorText, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("task_editor_scroll").performScrollToNode(hasText(errorText))
+        compose.onAllNodesWithText(errorText).onFirst().assertIsDisplayed()
         assertTrue(repository.createDrafts.isEmpty())
     }
 }

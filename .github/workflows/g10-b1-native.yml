@@ -13,6 +13,9 @@ on:
       - 'tools/fetch_verified_smollm2_test_model.py'
       - 'tools/run_native_gguf_integration.sh'
       - 'tools/run_native_jni_contract.sh'
+      - 'tools/verify_android_16kb_apk_alignment.py'
+      - 'tools/tests/test_android_16kb_alignment.py'
+      - 'tools/tests/test_synthetic_native_process_death_wiring.py'
       - 'docs/agent-reports/g10-b1-native-supply-chain.md'
       - '.github/workflows/g10-b1-native.yml'
   workflow_dispatch:
@@ -22,12 +25,24 @@ permissions:
 
 jobs:
   isolated-native:
-    name: Isolated llama.cpp ${{ matrix.abi }}
+    name: Isolated llama.cpp ${{ matrix.abi }} (${{ matrix.label }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        abi: [x86_64, arm64-v8a]
+        include:
+          - abi: x86_64
+            label: 4kb
+            runtime_page_size: 4096
+            emulator_target: google_apis
+          - abi: x86_64
+            label: 16kb
+            runtime_page_size: 16384
+            emulator_target: google_apis_ps16k
+          - abi: arm64-v8a
+            label: build-only
+            runtime_page_size: 4096
+            emulator_target: google_apis
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,7 +54,7 @@ jobs:
       - name: Install pinned Android native toolchain
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' 'cmake;3.31.6'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' 'cmake;3.31.6' 'build-tools;35.0.0'
       - name: Fetch exact llama.cpp source revision
         run: |
           git init "$RUNNER_TEMP/llama.cpp"
@@ -52,6 +67,17 @@ jobs:
         run: ./android/gradlew -p android --no-daemon :app:verifyLocalNativeRuntimeVariantIsolation -PsereaIsolatedNativeRuntime=true
       - name: Build isolated APK for one ABI
         run: ./android/gradlew -p android --no-daemon :app:assembleIsolated -PsereaIsolatedNativeRuntime=true -PsereaLlamaCppSource="$RUNNER_TEMP/llama.cpp" -PsereaNativeRuntimeAbi='${{ matrix.abi }}'
+      - name: Verify isolated Native APK is loadable on 16 KB pages
+        env:
+          SEREA_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          apk=android/app/build/outputs/apk/isolated/app-isolated.apk
+          python3 tools/verify_android_16kb_apk_alignment.py \
+            --apk "$apk" --require-native "$apk" \
+            --zipalign "$ANDROID_HOME/build-tools/35.0.0/zipalign" \
+            --source-sha "$SEREA_PR_HEAD_SHA" \
+            --build-sha "$(git rev-parse HEAD)" \
+            --run-id "$GITHUB_RUN_ID" | tee "$RUNNER_TEMP/native-apk-16kb-alignment.txt"
       - name: Verify APK contains only requested Native ABI
         env:
           SEREA_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -93,23 +119,27 @@ jobs:
       - name: Install API 35 emulator image for the JNI ownership smoke test
         if: matrix.abi == 'x86_64'
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'system-images;android-35;google_apis;x86_64' 'build-tools;35.0.0' emulator
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'system-images;android-35;${{ matrix.emulator_target }};x86_64' 'build-tools;35.0.0' emulator
           test -e /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           test -r /dev/kvm && test -w /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
-      - name: Run no-model and real-GGUF JNI contracts on API 35 x86_64
+      - name: Run no-model and real-GGUF JNI contracts on API 35 x86_64 ${{ matrix.label }}
         if: matrix.abi == 'x86_64'
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
+          SEREA_NATIVE_EXPECTED_PAGE_SIZE: '${{ matrix.runtime_page_size }}'
         with:
           api-level: 35
-          target: google_apis
+          target: ${{ matrix.emulator_target }}
           arch: x86_64
           profile: pixel_7
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+            ${{ matrix.runtime_page_size == 16384 && '-memory 6144' || '' }}
           emulator-boot-timeout: 900
           disable-linux-hw-accel: false
           working-directory: android
@@ -131,6 +161,7 @@ jobs:
             printf 'CI_CHECKOUT_SHA=%s\n' "$(git rev-parse HEAD)"
             printf 'WORKFLOW_RUN_ID=%s\n' "$GITHUB_RUN_ID"
             printf 'WORKFLOW_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"
+            printf 'RUNTIME_PAGE_SIZE=%s\n' '${{ matrix.runtime_page_size }}'
             printf 'MODEL_REPOSITORY=ggml-org/SmolLM2-135M-GGUF\n'
             printf 'MODEL_REVISION=1076b85d135017971845b19b8d07df1479155988\n'
             printf 'MODEL_FILE=SmolLM2-135M-Q4_K_M.gguf\nMODEL_LICENSE=Apache-2.0\nMODEL_SIZE_BYTES=101016128\nMODEL_SHA256=e3131339bf4e8065265593d4fd8f7bb7ff2d3abff1edb5618aa1197b89cad9f5\n'
@@ -146,13 +177,14 @@ jobs:
         if: always() && hashFiles('android/app/build/outputs/apk/isolated/app-isolated.apk') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: g10-b1-isolated-native-${{ matrix.abi }}
+          name: g10-b1-isolated-native-${{ matrix.abi }}-${{ matrix.label }}
           path: |
             android/app/build/outputs/apk/isolated/app-isolated.apk
             ${{ runner.temp }}/apk.sha256
             ${{ runner.temp }}/apk-files.txt
             ${{ runner.temp }}/native-library-report.txt
             ${{ runner.temp }}/native-needed-libraries.txt
+            ${{ runner.temp }}/native-apk-16kb-alignment.txt
             ${{ runner.temp }}/native-library.sha256
             ${{ runner.temp }}/native-source-provenance.txt
           if-no-files-found: error
@@ -160,7 +192,7 @@ jobs:
         if: always() && matrix.abi == 'x86_64'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: g10-b1-jni-gguf-diagnostics
+          name: g10-b1-jni-gguf-diagnostics-${{ matrix.label }}
           path: |
             ${{ runner.temp }}/native-jni-diagnostics/**
             ${{ runner.temp }}/native-gguf-diagnostics/**

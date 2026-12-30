@@ -13,7 +13,7 @@ test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "${EXPECTED_API_
 package='app.serea.android.demo'
 receiver="$package/app.serea.android.ProcessDeathHarnessReceiver"
 action='app.serea.android.action.PROCESS_DEATH_HARNESS'
-request_id="sentinel-${BASHPID}-$(date +%s%N)-${RANDOM}"
+request_id="sentinel-$$-$(date +%s)-${RANDOM}"
 test -n "$(adb shell pm path "$package" | tr -d '\r')"
 
 # A freshly installed app is in Android's stopped state. Explicitly include it

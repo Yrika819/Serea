@@ -1,14 +1,14 @@
 # Private Google Calendar Live Activation Checklist
 
-**Status:** Preparation only. This change performs no Google Cloud configuration, real OAuth, Google Calendar API request, account operation, signing, or distribution. `PRIVATE_GOOGLE_CALENDAR_HTTP_ENABLED` remains a literal `false` for all product variants. `PRODUCTION_SIGNING_AUTHORIZED=false`.
+**Status:** The Private Beta Calendar HTTP gate exists and is **off by default**. The Owner approved that build-time gate in PR #259. `PRIVATE_GOOGLE_CALENDAR_HTTP_ENABLED` is `true` only in a `privateBeta` build made with `SEREA_PRIVATE_GOOGLE_CALENDAR_HTTP_ENABLED=true`; it is `false` in every other variant. The Owner reports confirming a real calendar read on 2026-11-23 with Private Beta v44; this has not been independently verified. Real Gmail access has not been performed. `PRODUCTION_SIGNING_AUTHORIZED=false`.
 
 This checklist is not an authorization. Each Owner decision below is separate; passing tests, a roadmap date, or a merged preparation PR does not grant permission to activate Live access.
 
 ## Current safety contract
 
-- Public, Debug/Demo, Beta, and Private Beta product construction remains Fake-first. OAuth consent alone never selects Google HTTP.
-- The future Private Live path must satisfy all of these together: the Owner-approved Private variant, an explicitly Owner-approved Live gate, the Play Services Google authorization gateway, the exact Primary-only scope contract, and a current authorization session bound to the selected account.
-- The future Live path is GET-only and is restricted to `calendarId=primary` and `calendar.events.readonly`. It does not call CalendarList and has no write operation.
+- Public, Debug/Demo, Beta, and Private Beta product construction is Fake by default. Private Beta selects Google HTTP only when its build-time gates are on and the route checks pass. OAuth consent alone never selects Google HTTP.
+- The Private Live path requires all of these together: the Owner-approved Private variant, an explicitly Owner-approved Live gate, the Play Services Google authorization gateway, the exact Primary-only scope contract, and a current authorization session bound to the selected account.
+- The Live path is GET-only and is restricted to `calendarId=primary` and `calendar.events.readonly`. It does not call CalendarList and has no write operation.
 - Access tokens remain short-lived and in memory. Do not log tokens, account names, event titles/descriptions/locations, or authorization codes; do not retain them in CI artifacts.
 - Google-origin Calendar data is never sent automatically to Cloud AI. Preserve the Egress-before-Usage-before-Dispatch boundary and require any future handoff to follow its separate, explicit local-consent flow.
 - The MockWebServer URL and synthetic Gateway are test dependencies only. Explicit Live test composition overrides are accepted only in the `isolated` test variant and rejected by every product variant. They must never be supplied by a product ViewModel factory or exposed as a user, build-property, environment-variable, or intent switch.
@@ -54,8 +54,8 @@ Do not begin these steps until the Owner separately approves the specific phase 
 
 ### 5. Require a separate code and access approval
 
-- [ ] Owner explicitly authorizes a new, scoped code change for the Private Live HTTP gate. This checklist and this preparation PR do not authorize that change.
-- [ ] Keep Public, Debug/Demo, and Beta gates permanently false. Do not add an environment/property/UI override. Any future Private gate must fail closed unless all approved variant, gateway, scope, and current-session conditions hold.
+- [x] Owner explicitly authorizes a new, scoped code change for the Private Live HTTP gate (PR #259).
+- [ ] Keep Public, Debug/Demo, Beta, and isolated gates permanently false. The only override is the `privateBeta` build-time environment variable added in PR #259; add no other environment, property, or UI override. The Private gate must fail closed unless all approved variant, gateway, scope, and current-session conditions hold.
 - [ ] Owner separately authorizes real OAuth consent with the selected test account.
 - [ ] Owner separately authorizes real external Google Calendar HTTP access and defines the exact account, time window, test purpose, and stop conditions.
 - [ ] Before access, verify same-SHA Required CI, API 26/35 Formal evidence, Public/Private variant isolation, secret/artifact audit, and an independent scoped review with zero unresolved Critical/High findings.
@@ -63,7 +63,7 @@ Do not begin these steps until the Owner separately approves the specific phase 
 
 ## Owner execution record (future use)
 
-Record decisions in a separately approved, access-controlled operational record. Do not fill this section with credentials or account/event data.
+Record decisions in a separately approved, access-controlled operational record. Do not fill this section with credentials or account/event data. Rows that say "here" describe the original preparation change only; their current state is not recorded in this repository.
 
 | Decision | Owner-approved value / reference | State |
 |---|---|---|
@@ -73,9 +73,9 @@ Record decisions in a separately approved, access-controlled operational record.
 | Android OAuth client creation | Not performed here | NOT_RUN |
 | Calendar API enablement | Not performed here | NOT_RUN |
 | Scope and privacy review | Future Owner review required | NOT_APPROVED |
-| Private Live gate code change | Not authorized here | NOT_APPROVED |
-| Real OAuth consent | Not authorized here | NOT_RUN |
-| Real Google Calendar HTTP access | Not authorized here | NOT_RUN |
+| Private Live gate code change | PR #259 | APPROVED |
+| Real OAuth consent | No separate record; the reported read requires it | NOT_RECORDED |
+| Real Google Calendar HTTP access | Owner report: read on 2026-11-23, Private Beta v44 | OWNER_REPORTED |
 | Production signing / APK distribution | Not authorized here | NOT_RUN |
 
 ## Official references to re-check at setup time
@@ -100,3 +100,9 @@ No Cloud project/client/API change, OAuth, real API request, signing, APK distri
 ## 2026-11-20 H4-E2 implementation status
 
 H4-E2 implementation is present in the dedicated implementation record, but remains non-active: `PRIVATE_GOOGLE_CALENDAR_HTTP_ENABLED=false` for every product variant. Product composition cannot receive a test URL/client or runtime gate override; MockWebServer and synthetic gateway injection are isolated-only. This does not authorize activation or real access. API 26/35 Formal, same-SHA CI, and independent review remain required before H4-F. See [H4-E2 implementation record](h4-e2-private-calendar-live-gate-implementation.md).
+
+## Current state after PR #259 and the Owner-reported read
+
+This section supersedes the statements in the dated 2026-11-20 addenda above that the gate is `false` for every variant or that Live Gate activation is unauthorized. Those addenda are kept as records of that date.
+
+The approval of the gate and the reported read are not a standing authorization for development work to access real Google data. The [development operating model decision](../decisions/OWNER-2026-11-28-DEVELOPMENT-OPERATING-MODEL.md) does not itself authorize Google/OAuth activation or real personal-data transmission; those still need a fresh Owner judgment.

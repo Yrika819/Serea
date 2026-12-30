@@ -1,0 +1,1048 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 15,
+    "identityHash": "14bc4b041c6841bcb16af893d03c0bce",
+    "entities": [
+      {
+        "tableName": "conversations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `encryptedTitle` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `modelId` TEXT NOT NULL, `deletedAt` INTEGER, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "encryptedTitle",
+            "columnName": "encryptedTitle",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAt",
+            "columnName": "updatedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "modelId",
+            "columnName": "modelId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deletedAt",
+            "columnName": "deletedAt",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "messages",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `role` TEXT NOT NULL, `encryptedBody` TEXT NOT NULL, `classification` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `status` TEXT NOT NULL, `inputTokens` INTEGER, `outputTokens` INTEGER, `origin` TEXT NOT NULL DEFAULT 'UNKNOWN', `encryptedSourceLineage` TEXT NOT NULL DEFAULT 'UNKNOWN', `syntheticMemoryAssistantId` TEXT, `syntheticMemoryState` TEXT, `syntheticMemoryAttempts` INTEGER, `syntheticMemoryNextAttemptAtMs` INTEGER, `syntheticMemorySourceGeneration` INTEGER, `syntheticMemoryContractVersion` INTEGER, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "role",
+            "columnName": "role",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "encryptedBody",
+            "columnName": "encryptedBody",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "classification",
+            "columnName": "classification",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputTokens",
+            "columnName": "inputTokens",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "outputTokens",
+            "columnName": "outputTokens",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "origin",
+            "columnName": "origin",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'UNKNOWN'"
+          },
+          {
+            "fieldPath": "encryptedSourceLineage",
+            "columnName": "encryptedSourceLineage",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'UNKNOWN'"
+          },
+          {
+            "fieldPath": "syntheticMemoryAssistantId",
+            "columnName": "syntheticMemoryAssistantId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "syntheticMemoryState",
+            "columnName": "syntheticMemoryState",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "syntheticMemoryAttempts",
+            "columnName": "syntheticMemoryAttempts",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "syntheticMemoryNextAttemptAtMs",
+            "columnName": "syntheticMemoryNextAttemptAtMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "syntheticMemorySourceGeneration",
+            "columnName": "syntheticMemorySourceGeneration",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "syntheticMemoryContractVersion",
+            "columnName": "syntheticMemoryContractVersion",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "completed_turn_outbox",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`userMessageId` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `assistantMessageId` TEXT NOT NULL, `sourceGeneration` INTEGER NOT NULL DEFAULT 0, `contractVersion` INTEGER NOT NULL DEFAULT 0, `state` TEXT NOT NULL, `attempts` INTEGER NOT NULL, `nextAttemptAtMs` INTEGER NOT NULL, `leaseToken` TEXT, `leaseUntilMs` INTEGER, PRIMARY KEY(`userMessageId`))",
+        "fields": [
+          {
+            "fieldPath": "userMessageId",
+            "columnName": "userMessageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assistantMessageId",
+            "columnName": "assistantMessageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "contractVersion",
+            "columnName": "contractVersion",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "attempts",
+            "columnName": "attempts",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nextAttemptAtMs",
+            "columnName": "nextAttemptAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "leaseToken",
+            "columnName": "leaseToken",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "leaseUntilMs",
+            "columnName": "leaseUntilMs",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "userMessageId"
+          ]
+        }
+      },
+      {
+        "tableName": "memory_runtime_outbox",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`operationId` TEXT NOT NULL, `ownerBinding` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `userMessageId` TEXT NOT NULL, `assistantMessageId` TEXT NOT NULL, `sourceGeneration` INTEGER NOT NULL, `coreOwnerGeneration` INTEGER NOT NULL DEFAULT 1, `contractVersion` INTEGER NOT NULL, `identityDigest` TEXT NOT NULL, `lineageDigest` TEXT NOT NULL, `state` TEXT NOT NULL, `attempts` INTEGER NOT NULL, `nextAttemptAtMs` INTEGER NOT NULL, `leaseToken` TEXT, `leaseUntilMs` INTEGER, `leaseBootIdentity` TEXT, `leaseStartedElapsedMs` INTEGER, `leaseUntilElapsedMs` INTEGER, PRIMARY KEY(`operationId`))",
+        "fields": [
+          {
+            "fieldPath": "operationId",
+            "columnName": "operationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ownerBinding",
+            "columnName": "ownerBinding",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "userMessageId",
+            "columnName": "userMessageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assistantMessageId",
+            "columnName": "assistantMessageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coreOwnerGeneration",
+            "columnName": "coreOwnerGeneration",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "1"
+          },
+          {
+            "fieldPath": "contractVersion",
+            "columnName": "contractVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "identityDigest",
+            "columnName": "identityDigest",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lineageDigest",
+            "columnName": "lineageDigest",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "attempts",
+            "columnName": "attempts",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nextAttemptAtMs",
+            "columnName": "nextAttemptAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "leaseToken",
+            "columnName": "leaseToken",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "leaseUntilMs",
+            "columnName": "leaseUntilMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "leaseBootIdentity",
+            "columnName": "leaseBootIdentity",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "leaseStartedElapsedMs",
+            "columnName": "leaseStartedElapsedMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "leaseUntilElapsedMs",
+            "columnName": "leaseUntilElapsedMs",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "operationId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_memory_runtime_outbox_state_nextAttemptAtMs",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "nextAttemptAtMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_memory_runtime_outbox_state_nextAttemptAtMs` ON `${TABLE_NAME}` (`state`, `nextAttemptAtMs`)"
+          },
+          {
+            "name": "index_memory_runtime_outbox_ownerBinding_sourceGeneration",
+            "unique": false,
+            "columnNames": [
+              "ownerBinding",
+              "sourceGeneration"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_memory_runtime_outbox_ownerBinding_sourceGeneration` ON `${TABLE_NAME}` (`ownerBinding`, `sourceGeneration`)"
+          },
+          {
+            "name": "index_memory_runtime_outbox_state_leaseBootIdentity_leaseUntilElapsedMs",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "leaseBootIdentity",
+              "leaseUntilElapsedMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_memory_runtime_outbox_state_leaseBootIdentity_leaseUntilElapsedMs` ON `${TABLE_NAME}` (`state`, `leaseBootIdentity`, `leaseUntilElapsedMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "memory_runtime_generations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`conversationId` TEXT NOT NULL, `sourceGeneration` INTEGER NOT NULL, `revokedBeforeGeneration` INTEGER NOT NULL, PRIMARY KEY(`conversationId`))",
+        "fields": [
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revokedBeforeGeneration",
+            "columnName": "revokedBeforeGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "conversationId"
+          ]
+        }
+      },
+      {
+        "tableName": "memory_runtime_deletions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`operationId` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `sourceGeneration` INTEGER NOT NULL, `tombstoneGeneration` INTEGER NOT NULL, `requestedAtMs` INTEGER NOT NULL, `state` TEXT NOT NULL DEFAULT 'PENDING', `nativeOwnerGeneration` INTEGER DEFAULT NULL, `completedAtMs` INTEGER DEFAULT NULL, PRIMARY KEY(`operationId`))",
+        "fields": [
+          {
+            "fieldPath": "operationId",
+            "columnName": "operationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tombstoneGeneration",
+            "columnName": "tombstoneGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requestedAtMs",
+            "columnName": "requestedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'PENDING'"
+          },
+          {
+            "fieldPath": "nativeOwnerGeneration",
+            "columnName": "nativeOwnerGeneration",
+            "affinity": "INTEGER",
+            "defaultValue": "NULL"
+          },
+          {
+            "fieldPath": "completedAtMs",
+            "columnName": "completedAtMs",
+            "affinity": "INTEGER",
+            "defaultValue": "NULL"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "operationId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_memory_runtime_deletions_conversationId_tombstoneGeneration",
+            "unique": true,
+            "columnNames": [
+              "conversationId",
+              "tombstoneGeneration"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_memory_runtime_deletions_conversationId_tombstoneGeneration` ON `${TABLE_NAME}` (`conversationId`, `tombstoneGeneration`)"
+          },
+          {
+            "name": "index_memory_runtime_deletions_state_requestedAtMs",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "requestedAtMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_memory_runtime_deletions_state_requestedAtMs` ON `${TABLE_NAME}` (`state`, `requestedAtMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "synthetic_memory_generations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`conversationId` TEXT NOT NULL, `generation` INTEGER NOT NULL, PRIMARY KEY(`conversationId`))",
+        "fields": [
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "generation",
+            "columnName": "generation",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "conversationId"
+          ]
+        }
+      },
+      {
+        "tableName": "synthetic_memory_deletions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`conversationId` TEXT NOT NULL, `requestedAt` INTEGER NOT NULL, `sourceGeneration` INTEGER NOT NULL DEFAULT 0, `tombstoneGeneration` INTEGER NOT NULL DEFAULT 0, `operationId` TEXT, `state` TEXT NOT NULL, PRIMARY KEY(`conversationId`))",
+        "fields": [
+          {
+            "fieldPath": "conversationId",
+            "columnName": "conversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requestedAt",
+            "columnName": "requestedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "tombstoneGeneration",
+            "columnName": "tombstoneGeneration",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "operationId",
+            "columnName": "operationId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "conversationId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_synthetic_memory_deletions_operationId",
+            "unique": true,
+            "columnNames": [
+              "operationId"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_synthetic_memory_deletions_operationId` ON `${TABLE_NAME}` (`operationId`)"
+          }
+        ]
+      },
+      {
+        "tableName": "memory_context_dispatch_authorizations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sendId` TEXT NOT NULL, `memoryId` TEXT NOT NULL, `operationId` TEXT NOT NULL, `sourceConversationId` TEXT NOT NULL, `targetConversationId` TEXT NOT NULL, `sourceGeneration` INTEGER NOT NULL, `contractVersion` INTEGER NOT NULL, `identityDigest` TEXT NOT NULL, `lineageDigest` TEXT NOT NULL, `processSessionId` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `state` TEXT NOT NULL, `dispatchedAtMs` INTEGER, PRIMARY KEY(`sendId`, `memoryId`))",
+        "fields": [
+          {
+            "fieldPath": "sendId",
+            "columnName": "sendId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "memoryId",
+            "columnName": "memoryId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "operationId",
+            "columnName": "operationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceConversationId",
+            "columnName": "sourceConversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetConversationId",
+            "columnName": "targetConversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceGeneration",
+            "columnName": "sourceGeneration",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contractVersion",
+            "columnName": "contractVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "identityDigest",
+            "columnName": "identityDigest",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lineageDigest",
+            "columnName": "lineageDigest",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "processSessionId",
+            "columnName": "processSessionId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtMs",
+            "columnName": "createdAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dispatchedAtMs",
+            "columnName": "dispatchedAtMs",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "sendId",
+            "memoryId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_memory_context_dispatch_authorizations_state_createdAtMs",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "createdAtMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_memory_context_dispatch_authorizations_state_createdAtMs` ON `${TABLE_NAME}` (`state`, `createdAtMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "synthetic_memory_item_deletions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`memoryId` TEXT NOT NULL, `sourceConversationId` TEXT NOT NULL, `operationId` TEXT NOT NULL, `requestedAtMs` INTEGER NOT NULL, `state` TEXT NOT NULL, `completedAtMs` INTEGER, PRIMARY KEY(`memoryId`))",
+        "fields": [
+          {
+            "fieldPath": "memoryId",
+            "columnName": "memoryId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceConversationId",
+            "columnName": "sourceConversationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "operationId",
+            "columnName": "operationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requestedAtMs",
+            "columnName": "requestedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedAtMs",
+            "columnName": "completedAtMs",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "memoryId"
+          ]
+        }
+      },
+      {
+        "tableName": "usage_windows",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`windowKey` TEXT NOT NULL, `requests` INTEGER NOT NULL, `inputTokens` INTEGER NOT NULL, `outputTokens` INTEGER NOT NULL, PRIMARY KEY(`windowKey`))",
+        "fields": [
+          {
+            "fieldPath": "windowKey",
+            "columnName": "windowKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "requests",
+            "columnName": "requests",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputTokens",
+            "columnName": "inputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputTokens",
+            "columnName": "outputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "windowKey"
+          ]
+        }
+      },
+      {
+        "tableName": "usage_reservations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`requestId` TEXT NOT NULL, `dayKey` TEXT NOT NULL, `monthKey` TEXT NOT NULL, `inputTokens` INTEGER NOT NULL, `outputTokens` INTEGER NOT NULL, `state` TEXT NOT NULL, PRIMARY KEY(`requestId`))",
+        "fields": [
+          {
+            "fieldPath": "requestId",
+            "columnName": "requestId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dayKey",
+            "columnName": "dayKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monthKey",
+            "columnName": "monthKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inputTokens",
+            "columnName": "inputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outputTokens",
+            "columnName": "outputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "requestId"
+          ]
+        }
+      },
+      {
+        "tableName": "usage_settings",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `dailyRequests` INTEGER NOT NULL, `dailyTokens` INTEGER NOT NULL, `monthlyRequests` INTEGER NOT NULL, `monthlyTokens` INTEGER NOT NULL, `lastObservedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dailyRequests",
+            "columnName": "dailyRequests",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dailyTokens",
+            "columnName": "dailyTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monthlyRequests",
+            "columnName": "monthlyRequests",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monthlyTokens",
+            "columnName": "monthlyTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastObservedAt",
+            "columnName": "lastObservedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "model_usage_ledger",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`requestId` TEXT NOT NULL, `modelId` TEXT NOT NULL, `providerId` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `dayKey` TEXT NOT NULL, `monthKey` TEXT NOT NULL, `estimatedInputTokens` INTEGER NOT NULL, `reservedOutputTokens` INTEGER NOT NULL, `providerInputTokens` INTEGER, `providerOutputTokens` INTEGER, `usageStatus` TEXT NOT NULL, `costStatus` TEXT NOT NULL, `estimatedCost` TEXT, `currency` TEXT, `pricingSource` TEXT, `pricingVerifiedAt` TEXT, `inputPricePerMillion` TEXT, `outputPricePerMillion` TEXT, `pricingEffectiveAt` TEXT, `pricingRevision` TEXT, `reservationState` TEXT NOT NULL, `settledAt` INTEGER, `uncertainOutcomeReason` TEXT, `modelAttributionStatus` TEXT NOT NULL, PRIMARY KEY(`requestId`), FOREIGN KEY(`requestId`) REFERENCES `usage_reservations`(`requestId`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "requestId",
+            "columnName": "requestId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "modelId",
+            "columnName": "modelId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "providerId",
+            "columnName": "providerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dayKey",
+            "columnName": "dayKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monthKey",
+            "columnName": "monthKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "estimatedInputTokens",
+            "columnName": "estimatedInputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "reservedOutputTokens",
+            "columnName": "reservedOutputTokens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "providerInputTokens",
+            "columnName": "providerInputTokens",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "providerOutputTokens",
+            "columnName": "providerOutputTokens",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "usageStatus",
+            "columnName": "usageStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "costStatus",
+            "columnName": "costStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "estimatedCost",
+            "columnName": "estimatedCost",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "currency",
+            "columnName": "currency",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "pricingSource",
+            "columnName": "pricingSource",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "pricingVerifiedAt",
+            "columnName": "pricingVerifiedAt",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "inputPricePerMillion",
+            "columnName": "inputPricePerMillion",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "outputPricePerMillion",
+            "columnName": "outputPricePerMillion",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "pricingEffectiveAt",
+            "columnName": "pricingEffectiveAt",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "pricingRevision",
+            "columnName": "pricingRevision",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reservationState",
+            "columnName": "reservationState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "settledAt",
+            "columnName": "settledAt",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "uncertainOutcomeReason",
+            "columnName": "uncertainOutcomeReason",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "modelAttributionStatus",
+            "columnName": "modelAttributionStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "requestId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_model_usage_ledger_dayKey_providerId_modelId",
+            "unique": false,
+            "columnNames": [
+              "dayKey",
+              "providerId",
+              "modelId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_model_usage_ledger_dayKey_providerId_modelId` ON `${TABLE_NAME}` (`dayKey`, `providerId`, `modelId`)"
+          },
+          {
+            "name": "index_model_usage_ledger_monthKey_providerId_modelId",
+            "unique": false,
+            "columnNames": [
+              "monthKey",
+              "providerId",
+              "modelId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_model_usage_ledger_monthKey_providerId_modelId` ON `${TABLE_NAME}` (`monthKey`, `providerId`, `modelId`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "usage_reservations",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "requestId"
+            ],
+            "referencedColumns": [
+              "requestId"
+            ]
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '14bc4b041c6841bcb16af893d03c0bce')"
+    ]
+  }
+}

@@ -6,6 +6,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import java.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -18,6 +20,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -28,14 +31,57 @@ class ChatViewModelTest {
     @get:Rule val instantTaskExecutorRule = InstantTaskExecutorRule()
     private val dispatcher = StandardTestDispatcher()
 
-    private class BlockingCompleteHistory : ConversationHistoryPort {
+    private fun trustedMemoryContext(
+        targetConversation: String,
+        sourceConversation: String = "source-conversation-a",
+        text: String = "Synthetic remembered preference",
+        classification: DataClassification = DataClassification.PERSONAL,
+        family: MemoryContextContractFamily = MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE,
+    ): ContextMessage {
+        val sourceMessageId = "memory-source-message"
+        return ContextMessage(
+            role = MessageRole.SYSTEM,
+            text = text,
+            classification = classification,
+            sourceMessageId = sourceMessageId,
+            origin = DataOrigin.MEMORY,
+            conversationId = sourceConversation,
+            sourceLineage = setOf(DataOrigin.MEMORY, DataOrigin.USER_AUTHORED),
+            memoryId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                "mem-${"d".repeat(64)}"
+            } else "memory-${"d".repeat(64)}-0",
+            sourceConversationId = sourceConversation,
+            memoryProvenance = MemoryContextProvenance(
+                ownerId = "own_${"0".repeat(31)}1",
+                operationId = if (family == MemoryContextContractFamily.P7_DEVELOPMENT_FIXTURE) {
+                    "core-p7-dev-${"a".repeat(64)}"
+                } else "memory-op-${"a".repeat(32)}",
+                identityDigest = "b".repeat(64),
+                lineageDigest = "c".repeat(64),
+                sourceConversationId = sourceConversation,
+                targetConversationId = targetConversation,
+                sourceMessageIds = listOf(sourceMessageId),
+                sourceGeneration = 1,
+                contractVersion = 1,
+                sourceClassification = classification,
+                sourceOrigin = DataOrigin.USER_AUTHORED,
+                expiresAtMillis = Long.MAX_VALUE,
+                contentSha256 = sha256Utf8(text),
+                contractFamily = family,
+            ),
+        )
+    }
+
+    private class BlockingCompleteHistory(private val failCompleteTurn: Boolean = false) : ConversationHistoryPort {
         val completeStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val releaseComplete = kotlinx.coroutines.CompletableDeferred<Unit>()
         var persistedUser: StoredMessage? = null
         var persistedAssistant: StoredMessage? = null
+        var persistedMemoryRuntimeOperation: MemoryRuntimeOutboxRow? = null
         var getCalls = 0
 
         override suspend fun list() = emptyList<StoredConversation>()
+        override suspend fun nextMemoryRuntimeSourceGeneration(conversationId: String) = 1L
         override suspend fun get(id: String): StoredConversation? {
             getCalls += 1
             return null
@@ -45,10 +91,24 @@ class ChatViewModelTest {
             persistedUser = message
         }
         override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) {
+            if (failCompleteTurn) error("simulated completion persistence failure")
             completeStarted.complete(Unit)
             releaseComplete.await()
             persistedUser = persistedUser?.copy(status = "COMPLETED")
             persistedAssistant = assistant
+        }
+        override suspend fun completeTurnWithMemoryRuntimeOperation(
+            userMessageId: String,
+            assistant: StoredMessage,
+            operation: MemoryRuntimeOutboxRow,
+        ): Boolean {
+            if (failCompleteTurn) error("simulated atomic completion failure")
+            completeStarted.complete(Unit)
+            releaseComplete.await()
+            persistedUser = persistedUser?.copy(status = "COMPLETED")
+            persistedAssistant = assistant
+            persistedMemoryRuntimeOperation = operation
+            return true
         }
         override suspend fun updateStatus(messageId: String, conversationId: String, status: String): Boolean {
             persistedUser = persistedUser?.copy(status = status)
@@ -112,6 +172,125 @@ class ChatViewModelTest {
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
 
+    @Test fun completedTurnObserverRunsOnlyAfterHistoryCommit() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            memoryRuntimeOutboxIdentityPort = MemoryRuntimeOutboxIdentityPort { turn, sourceGeneration ->
+                MemoryRuntimeOutboxRow(
+                    operationId = turn.assistantMessageId,
+                    ownerBinding = "a".repeat(64),
+                    conversationId = turn.conversationId,
+                    userMessageId = turn.userMessageId,
+                    assistantMessageId = turn.assistantMessageId,
+                    sourceGeneration = sourceGeneration,
+                    contractVersion = 1,
+                    identityDigest = "b".repeat(64),
+                    lineageDigest = "c".repeat(64),
+                    nextAttemptAtMs = 0,
+                    attempts = 0,
+                    state = "PENDING",
+                )
+            },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        runCurrent()
+        history.completeStarted.await()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(null, history.persistedAssistant)
+        assertEquals(null, history.persistedMemoryRuntimeOperation)
+
+        history.releaseComplete.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, observed.size)
+        assertEquals(observed.single().assistantMessageId, history.persistedMemoryRuntimeOperation?.assistantMessageId)
+        assertEquals(observed.single().conversationId, history.persistedMemoryRuntimeOperation?.conversationId)
+        assertEquals(
+            CompletedTurnIdentity(
+                conversationId = vm.state.value.conversation.id,
+                userMessageId = checkNotNull(history.persistedUser).id,
+                assistantMessageId = checkNotNull(history.persistedAssistant).id,
+            ),
+            observed.single(),
+        )
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+    }
+
+    @Test fun completedTurnObserverSkipsTurnWhenConversationIsNoLongerSelected() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        runCurrent()
+        history.completeStarted.await()
+
+        vm.newConversation()
+        val selectedConversationId = vm.state.value.conversation.id
+        history.releaseComplete.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(selectedConversationId, vm.state.value.conversation.id)
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+    }
+
+    @Test fun completedTurnObserverIsNotInvokedWithoutHistoryRepository() = runTest(dispatcher) {
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+    }
+
+    @Test fun completedTurnObserverFailureDoesNotDowngradeChatCompletion() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory().apply { releaseComplete.complete(Unit) }
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("completed reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { throw IllegalStateException("observer failure") },
+            initialConversation = Conversation(id = "observer-conversation"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals("COMPLETED", history.persistedUser?.status)
+        assertEquals("completed reply", history.persistedAssistant?.text)
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
+        assertEquals(null, vm.state.value.errorMessage)
+        assertFalse(vm.state.value.isLoading)
+    }
+
     @Test fun sendsUserMessageAndDemoReply() = runTest(dispatcher) {
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest) = ModelChatResponse("Demo: ${request.message}")
@@ -123,6 +302,154 @@ class ChatViewModelTest {
         assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), vm.state.value.conversation.messages.map { it.role })
         assertEquals("Demo: hello", vm.state.value.conversation.messages.last().text)
         assertFalse(vm.state.value.isLoading)
+    }
+
+    @Test fun suppliedMemoryContextIsSentOnlyThroughTheBoundedChatRequest() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val memory = trustedMemoryContext(
+            targetConversation = "memory-follow-up",
+            family = MemoryContextContractFamily.MEMORY_RUNTIME_V1,
+        )
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    assertTrue(checkNotNull(request.memoryDispatchAuthorization).consume(request))
+                    return ModelChatResponse("synthetic response uses remembered preference")
+                }
+            },
+            initialConversation = Conversation(id = "memory-follow-up"),
+            memoryContextPort = object : MemoryContextPort {
+                override suspend fun contextFor(conversationId: String, query: String): List<ContextMessage> {
+                    assertEquals("memory-follow-up", conversationId)
+                    assertEquals("where is my preference", query)
+                    return listOf(memory)
+                }
+
+                override suspend fun authorizeForDispatch(request: ModelChatRequest): MemoryContextDispatchAuthorization? =
+                    if (request.context == listOf(memory)) TestMemoryDispatchAuthorization() else null
+            },
+        )
+        vm.updateInput("where is my preference")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals(listOf(memory), requests.single().context)
+        assertEquals(listOf("where is my preference", "synthetic response uses remembered preference"),
+            vm.state.value.conversation.messages.map { it.text })
+        assertTrue(vm.state.value.conversation.messages.none { it.text == memory.text })
+    }
+
+    @Test fun memoryForgottenBetweenRetrievalAndDispatchIsDroppedButOrdinaryChatContinues() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val memory = trustedMemoryContext(targetConversation = "memory-revoked")
+        var authorizationChecks = 0
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("ordinary synthetic response")
+                }
+            },
+            initialConversation = Conversation(id = "memory-revoked"),
+            memoryContextPort = object : MemoryContextPort {
+                override suspend fun contextFor(conversationId: String, query: String) = listOf(memory)
+                override suspend fun authorizeForDispatch(request: ModelChatRequest): MemoryContextDispatchAuthorization? {
+                    authorizationChecks++
+                    return null
+                }
+            },
+        )
+        vm.updateInput("ordinary chat after Forget")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals(1, authorizationChecks)
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals("ordinary synthetic response", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun oversizedMemoryResultsFailClosedWithoutBlockingOrdinaryChat() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val oversizedMemory = List(ChatContextBuilder.MAX_MEMORY_CONTEXT_ITEMS + 1) { index ->
+            ContextMessage(
+                role = MessageRole.USER,
+                text = "Synthetic memory $index",
+                classification = DataClassification.PUBLIC,
+                sourceMessageId = "memory-source-$index",
+                origin = DataOrigin.USER_AUTHORED,
+                conversationId = "bounded-memory",
+                sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+                memoryId = "memory-record-$index",
+            )
+        }
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("synthetic response")
+                }
+            },
+            initialConversation = Conversation(id = "bounded-memory"),
+            memoryContextPort = MemoryContextPort { _, _ -> oversizedMemory },
+        )
+        vm.updateInput("ordinary synthetic chat")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals("synthetic response", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun oversizedMemoryItemFailsClosedWithoutBlockingOrdinaryChat() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val oversized = ContextMessage(
+            role = MessageRole.USER,
+            text = "x".repeat(ChatContextBuilder.MAX_CONTEXT_CHARS + 1),
+            classification = DataClassification.PUBLIC,
+            sourceMessageId = "memory-source",
+            origin = DataOrigin.USER_AUTHORED,
+            conversationId = "bounded-memory-item",
+            sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+            memoryId = "memory-record-1",
+            sourceConversationId = "source-conversation-a",
+        )
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                    requests += request
+                    return ModelChatResponse("synthetic response")
+                }
+            },
+            initialConversation = Conversation(id = "bounded-memory-item"),
+            memoryContextPort = MemoryContextPort { _, _ -> listOf(oversized) },
+        )
+        vm.updateInput("ordinary synthetic chat")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals("synthetic response", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun directlyTypedMessageHasUserAuthoredLineageButRemainsUnclassified() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                requests += request
+                return ModelChatResponse("synthetic reply")
+            }
+        })
+        vm.updateInput("synthetic typed input")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val user = vm.state.value.conversation.messages.first()
+        assertEquals(DataOrigin.USER_AUTHORED, user.origin)
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), user.sourceLineage)
+        assertEquals(DataClassification.UNKNOWN, user.classification)
+        assertTrue(requests.single().context.isEmpty())
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), requests.single().bodySourceLineage)
     }
 
     @Test fun providerPrefillWithoutTrustedHandoffCannotReachChatRoute() = runTest(dispatcher) {
@@ -219,6 +546,37 @@ class ChatViewModelTest {
         vm.updateEditorValue(TextFieldValue("stale imported callback"), blankImportedGeneration)
         assertEquals("", vm.state.value.input)
         assertTrue(vm.state.value.editorSourceLineage.isEmpty())
+    }
+
+    @Test fun restoreLatestUsesLatestHistoryEntryWithoutEnumeratingAllConversations() = runTest(dispatcher) {
+        val saved = StoredConversation("latest-conversation", "Latest", 1L, 2L, "demo-local", emptyList())
+        var listCalls = 0
+        var latestCalls = 0
+        val history = object : ConversationHistoryPort {
+            override suspend fun list(): List<StoredConversation> {
+                listCalls += 1
+                error("restoreLatest must not enumerate and decrypt every conversation")
+            }
+            override suspend fun latest(): StoredConversation? {
+                latestCalls += 1
+                return saved
+            }
+            override suspend fun get(id: String) = saved.takeIf { it.id == id }
+            override suspend fun addMessage(message: StoredMessage) = Unit
+            override suspend fun createWithFirstMessage(id: String, title: String, message: StoredMessage, modelId: String) = Unit
+            override suspend fun completeTurn(userMessageId: String, assistant: StoredMessage) = Unit
+            override suspend fun updateStatus(messageId: String, conversationId: String, status: String) = true
+            override suspend fun delete(id: String, now: Long) = Unit
+            override suspend fun deleteAll() = Unit
+        }
+
+        val vm = ChatViewModel(MockModelChatPort(0), historyRepository = history)
+        advanceUntilIdle()
+
+        assertEquals(saved.id, vm.state.value.conversation.id)
+        assertEquals(1, latestCalls)
+        assertEquals(0, listCalls)
+        assertFalse(vm.state.value.isRestoring)
     }
 
     @Test fun handoffDestinationGenerationChangesWhenConversationSelectionChanges() = runTest(dispatcher) {
@@ -421,18 +779,197 @@ class ChatViewModelTest {
         assertTrue(vm.state.value.conversation.messages.isEmpty())
     }
 
+    @Test fun chatStreamsTransientPreviewAndReplacesItWithTheCompletedResponse() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val response = CompletableDeferred<ModelChatResponse>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                return response.await()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("stream a response")
+        vm.sendMessage()
+        runCurrent()
+
+        val emitDelta = callback.await()
+        emitDelta("partial ")
+        runCurrent()
+        assertEquals("partial ", vm.state.value.streamingPreview?.text)
+        assertTrue(vm.state.value.conversation.messages.none { it.text == "partial " })
+
+        response.complete(ModelChatResponse("Complete response."))
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+        assertEquals("COMPLETED", vm.state.value.conversation.messages.last().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("Complete response.", vm.state.value.conversation.messages.last().text)
+    }
+
+    @Test fun chatCancellationClearsPartialStreamAndDropsLateProviderChunks() = runTest(dispatcher) {
+        val callback = CompletableDeferred<(String) -> Unit>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                error("Streaming send must use the delta overload.")
+
+            override suspend fun send(request: ModelChatRequest, onDelta: (String) -> Unit): ModelChatResponse {
+                callback.complete(onDelta)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("cancel a streamed response")
+        vm.sendMessage()
+        runCurrent()
+        val emitDelta = callback.await()
+        emitDelta("partial content")
+        runCurrent()
+        assertEquals("partial content", vm.state.value.streamingPreview?.text)
+
+        vm.cancelCurrent()
+        advanceUntilIdle()
+        assertNull(vm.state.value.streamingPreview)
+        assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.single().status)
+
+        emitDelta("late stale chunk")
+        assertNull(vm.state.value.streamingPreview)
+    }
+
+    @Test fun definiteUserFailureCanBeRetriedWithoutOverwritingComposerDraft() = runTest(dispatcher) {
+        val requests = mutableListOf<ModelChatRequest>()
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                requests += request
+                if (requests.size == 1) throw PreDispatchModelChatFailure("Synthetic definite failure before dispatch.")
+                return ModelChatResponse("Recovered response.")
+            }
+        }
+        val vm = ChatViewModel(port)
+        vm.updateInput("repeat this safe user-authored request")
+        vm.sendMessage()
+        advanceUntilIdle()
+        val failed = vm.state.value.conversation.messages.single()
+        assertEquals("FAILED", failed.status)
+
+        vm.updateInput("keep this separate draft")
+        assertTrue(vm.canRetryFailedMessage(failed.id))
+        vm.retryFailedMessage(failed.id)
+        advanceUntilIdle()
+
+        val messages = vm.state.value.conversation.messages
+        assertEquals(listOf("FAILED", "COMPLETED", "COMPLETED"), messages.map { it.status })
+        assertEquals("repeat this safe user-authored request", requests.last().message)
+        assertEquals(setOf(DataOrigin.USER_AUTHORED), requests.last().bodySourceLineage)
+        assertTrue(requests[0].sendId != requests[1].sendId)
+        assertEquals("keep this separate draft", vm.state.value.input)
+    }
+
+    @Test fun retryRejectsUnknownOutcomesAndProviderDerivedFailures() = runTest(dispatcher) {
+        var sends = 0
+        val port = object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse {
+                sends++
+                throw AssertionError("Unsafe retry must not dispatch.")
+            }
+        }
+        val conversationId = "retry-safety"
+        val uncertain = ChatMessage(
+            "uncertain", MessageRole.USER, "uncertain request", Instant.EPOCH,
+            status = "OUTCOME_UNKNOWN", origin = DataOrigin.USER_AUTHORED,
+            conversationId = conversationId, sourceLineage = setOf(DataOrigin.USER_AUTHORED),
+        )
+        val providerDerived = ChatMessage(
+            "provider", MessageRole.USER, "calendar-derived request", Instant.EPOCH,
+            status = "FAILED", origin = DataOrigin.USER_AUTHORED,
+            conversationId = conversationId, sourceLineage = setOf(DataOrigin.CALENDAR),
+        )
+        val vm = ChatViewModel(port, initialConversation = Conversation(conversationId, listOf(uncertain, providerDerived)))
+
+        assertFalse(vm.canRetryFailedMessage(uncertain.id))
+        assertFalse(vm.canRetryFailedMessage(providerDerived.id))
+        vm.retryFailedMessage(uncertain.id)
+        vm.retryFailedMessage(providerDerived.id)
+        advanceUntilIdle()
+        assertEquals(0, sends)
+        assertEquals(2, vm.state.value.conversation.messages.size)
+    }
+
+    @Test fun preDispatchCancellationIsDefiniteAndCanBeRetriedExplicitly() = runTest(dispatcher) {
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                throw PreDispatchModelChatCancellation("Synthetic cancellation before dispatch.")
+        })
+        vm.updateInput("request cancelled before dispatch")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val message = vm.state.value.conversation.messages.single()
+        assertEquals("FAILED", message.status)
+        assertTrue(vm.canRetryFailedMessage(message.id))
+    }
+
+    @Test fun possiblyDispatchedProviderFailureIsUnknownAndNeverRetryable() = runTest(dispatcher) {
+        val vm = ChatViewModel(object : ModelChatPort {
+            override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                throw ProviderModelChatFailure(ProviderFailureKind.SERVER, "Synthetic server failure after dispatch.", mayHaveDispatched = true)
+        })
+        vm.updateInput("do not duplicate a possible remote request")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val message = vm.state.value.conversation.messages.single()
+        assertEquals("OUTCOME_UNKNOWN", message.status)
+        assertFalse(vm.canRetryFailedMessage(message.id))
+    }
+
     @Test fun modelFailureIsShownAndLoadingEnds() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse = throw ModelChatFailure("offline")
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "model-failure"))
         vm.updateInput("hello")
         vm.sendMessage()
         advanceUntilIdle()
         assertFalse(vm.state.value.isLoading)
         assertTrue(vm.state.value.errorMessage!!.contains("offline"))
+        assertEquals("FAILED", vm.state.value.conversation.messages.last().status)
+        assertTrue(observed.isEmpty())
+    }
+
+    @Test fun usageLimitRefusalDoesNotNotifyObserver() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest): ModelChatResponse =
+                    throw UsageLimitExceededException()
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "usage-limit-refusal"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertFalse(vm.state.value.isLoading)
+        assertEquals("FAILED", vm.state.value.conversation.messages.single().status)
+        assertTrue(vm.state.value.errorMessage!!.contains("Soft Limit"))
     }
 
     @Test fun timeoutEndsLoadingWithoutAutomaticRetry() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         var calls = 0
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse {
@@ -440,18 +977,23 @@ class ChatViewModelTest {
                 kotlinx.coroutines.delay(Long.MAX_VALUE)
                 return ModelChatResponse("unreachable")
             }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "timeout"))
         vm.updateInput("hello")
         vm.sendMessage()
+        runCurrent()
         advanceTimeBy(15_001)
         advanceUntilIdle()
         assertEquals(1, calls)
         assertFalse(vm.state.value.isLoading)
         assertTrue(vm.state.value.errorMessage!!.contains("timed out"))
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.last().status)
+        assertTrue(observed.isEmpty())
     }
 
     @Test fun explicitCancelStopsWaitingAndNeverRetries() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory()
+        val observed = mutableListOf<CompletedTurnIdentity>()
         var calls = 0
         val vm = ChatViewModel(object : ModelChatPort {
             override suspend fun send(request: ModelChatRequest): ModelChatResponse {
@@ -459,7 +1001,8 @@ class ChatViewModelTest {
                 kotlinx.coroutines.delay(Long.MAX_VALUE)
                 return ModelChatResponse("late")
             }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "explicit-cancel"))
         vm.updateInput("hello")
         vm.sendMessage()
         runCurrent()
@@ -469,9 +1012,33 @@ class ChatViewModelTest {
         assertFalse(vm.state.value.isLoading)
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages.last().status)
         assertTrue(vm.state.value.errorMessage!!.contains("may still have completed remotely"))
+        assertTrue(observed.isEmpty())
+    }
+
+    @Test fun historyCompletionFailureDoesNotNotifyObserver() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory(failCompleteTurn = true)
+        val observed = mutableListOf<CompletedTurnIdentity>()
+        val vm = ChatViewModel(
+            modelChat = object : ModelChatPort {
+                override suspend fun send(request: ModelChatRequest) = ModelChatResponse("reply")
+            },
+            historyRepository = history,
+            completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "completion-failure"),
+        )
+        vm.updateInput("hello")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(observed.isEmpty())
+        assertFalse(vm.state.value.isLoading)
+        assertEquals("FAILED", vm.state.value.conversation.messages.single().status)
+        assertTrue(vm.state.value.errorMessage!!.contains("failed"))
     }
 
     @Test fun cancelledRequestCannotClearLoadingOrErrorForTheNextRequest() = runTest(dispatcher) {
+        val history = BlockingCompleteHistory().apply { releaseComplete.complete(Unit) }
+        val observed = mutableListOf<CompletedTurnIdentity>()
         val firstStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val secondStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val firstReply = kotlinx.coroutines.CompletableDeferred<ModelChatResponse>()
@@ -487,7 +1054,8 @@ class ChatViewModelTest {
                         secondReply.await()
                     }
                 }
-        })
+        }, historyRepository = history, completedTurnObserver = CompletedTurnObserver { observed += it },
+            initialConversation = Conversation(id = "late-result"))
         vm.updateInput("first request")
         vm.sendMessage()
         runCurrent()
@@ -510,6 +1078,7 @@ class ChatViewModelTest {
         assertEquals("OUTCOME_UNKNOWN", messages[0].status)
         assertEquals("PENDING", messages[1].status)
         assertTrue(messages.none { it.text == "late first reply" })
+        assertTrue(observed.isEmpty())
         assertTrue(vm.state.value.isLoading)
         assertEquals(null, vm.state.value.errorMessage)
 
@@ -521,6 +1090,14 @@ class ChatViewModelTest {
         assertEquals("OUTCOME_UNKNOWN", vm.state.value.conversation.messages[0].status)
         assertEquals("COMPLETED", vm.state.value.conversation.messages[1].status)
         assertEquals("second reply", vm.state.value.conversation.messages.last().text)
+        assertEquals(
+            listOf(CompletedTurnIdentity(
+                conversationId = vm.state.value.conversation.id,
+                userMessageId = vm.state.value.conversation.messages[1].id,
+                assistantMessageId = vm.state.value.conversation.messages.last().id,
+            )),
+            observed,
+        )
     }
 
     @Test fun lateDefiniteProviderFailureAfterCancellationKeepsOutcomeUnknown() = runTest(dispatcher) {
@@ -784,6 +1361,7 @@ class ChatViewModelTest {
         val messageId = vm.state.value.conversation.messages.single().id
         assertTrue(vm.state.value.errorMessage?.contains("provider rejected request") == true)
         assertTrue(vm.state.value.historyPersistenceWarnings[messageId]?.contains("could not be saved") == true)
+        assertFalse("Unpersisted failure status must not expose the retry action.", vm.canRetryFailedMessage(messageId))
     }
 
     @Test fun failedUnknownStatusWriteIsReportedWithoutChangingNextRequestOwnership() = runTest(dispatcher) {
@@ -1025,4 +1603,16 @@ class ChatViewModelTest {
         assertEquals(newId, vm.state.value.conversation.id)
         assertTrue(vm.state.value.conversation.messages.none { it.text == "late response" })
     }
+}
+
+private class TestMemoryDispatchAuthorization : MemoryContextDispatchAuthorization {
+    private var crossed = false
+
+    override suspend fun consume(request: ModelChatRequest): Boolean {
+        crossed = request.memoryDispatchAuthorization === this
+        return crossed
+    }
+
+    override suspend fun cancel() = Unit
+    override fun crossedBoundary(): Boolean = crossed
 }

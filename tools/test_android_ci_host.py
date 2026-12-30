@@ -61,9 +61,11 @@ class AndroidCiHostTests(unittest.TestCase):
             self.assertIn("all emulator QEMU dynamic libraries resolve", content)
 
     def test_apt_policy_is_bounded(self) -> None:
-        self.assertIn("Acquire::Retries=1", host.APT_OPTIONS)
+        self.assertIn("Acquire::Retries=3", host.APT_OPTIONS)
         self.assertIn("Acquire::http::Timeout=12", host.APT_OPTIONS)
         self.assertIn("Acquire::https::Timeout=12", host.APT_OPTIONS)
+        self.assertIn("Acquire::IndexTargets::deb::CNF::DefaultEnabled=false", host.APT_UPDATE_STRICT_OPTIONS)
+        self.assertIn("APT::Update::Error-Mode=any", host.APT_UPDATE_STRICT_OPTIONS)
         # Index download on a degraded GitHub-hosted runner exceeded the previous 45 s
         # budget while still progressing; the cap stays bounded and is asserted below.
         self.assertGreaterEqual(host.APT_TIMEOUT_SECONDS, 45)
@@ -84,7 +86,7 @@ class AndroidCiHostTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "ok")
 
         host.apt_invocation(("update",), runner=fake_runner)
-        self.assertIn("Acquire::Retries=1", seen["args"])
+        self.assertIn("Acquire::Retries=3", seen["args"])
         self.assertIn("Acquire::http::Timeout=12", seen["args"])
         self.assertIn("Acquire::https::Timeout=12", seen["args"])
         self.assertEqual(seen["kwargs"]["timeout"], host.APT_TIMEOUT_SECONDS)
@@ -1007,8 +1009,14 @@ class ProbeSafetyBoundTests(unittest.TestCase):
         host.apt_invocation((*host.APT_UPDATE_STRICT_OPTIONS, "update"), runner=fake_runner)
         self.assertIn("APT::Update::Error-Mode=any", seen[0], "the strict update option must reach the apt command line")
         self.assertEqual(seen[0][-1], "update")
-        self.assertEqual(host.APT_UPDATE_STRICT_OPTIONS, ("-o", "APT::Update::Error-Mode=any"))
-        self.assertLessEqual(len(host.APT_UPDATE_STRICT_OPTIONS), 2, "strict update mode must not add retries or unbounded options")
+        self.assertEqual(
+            host.APT_UPDATE_STRICT_OPTIONS,
+            (
+                "-o", "APT::Update::Error-Mode=any",
+                "-o", "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+            ),
+        )
+        self.assertEqual(len(host.APT_UPDATE_STRICT_OPTIONS), 4, "strict mode may disable only optional CNF metadata")
 
     def test_official_apt_update_uses_strict_error_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

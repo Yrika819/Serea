@@ -1,12 +1,16 @@
 package app.serea.android
 
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
@@ -19,13 +23,15 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import app.serea.android.calendar.CalendarDateRange
 import app.serea.android.calendar.CalendarProviderKind
 import app.serea.android.calendar.CalendarProviderSession
 import app.serea.android.calendar.CalendarProviderSessions
-import app.serea.android.calendar.ui.CalendarAgendaScreen
 import app.serea.android.calendar.ui.CalendarAgendaLoadedEventCountKey
+import app.serea.android.calendar.ui.CalendarAgendaScreen
 import app.serea.android.googleauth.AccessTokenLease
 import app.serea.android.googleauth.AuthorizationFailure
 import app.serea.android.googleauth.AuthorizationStatus
@@ -42,6 +48,9 @@ import app.serea.android.googleauth.GoogleScope
 import app.serea.android.googleauth.GoogleServiceState
 import app.serea.android.googleauth.ScopePermission
 import app.serea.android.googleauth.TokenSupplyResult
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -56,9 +65,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
 
 /** UI-to-agenda test using a test-only session factory pinned to this process's loopback server. */
 @RunWith(AndroidJUnit4::class)
@@ -147,6 +153,10 @@ class GoogleCalendarDemoLoopbackUiTest {
     @Test
     fun consentUiOpensLoopbackAgendaAndAccountSwitchDisconnectsIt() {
         val factory = LoopbackSessionFactory(server, clientCertificates)
+        val baseConfiguration = Configuration(
+            InstrumentationRegistry.getInstrumentation().targetContext.resources.configuration,
+        )
+        val largeFont = mutableStateOf(false)
         val demoViewModel = GoogleAuthorizationDemoViewModel(
             gateway = FakeGoogleAuthorizationGateway(),
             calendarSessionFactory = factory,
@@ -155,23 +165,33 @@ class GoogleCalendarDemoLoopbackUiTest {
 
         compose.setContent {
             val openedSession = remember { mutableStateOf<CalendarProviderSession?>(null) }
-            SereaTheme {
-                val current = openedSession.value
-                if (current == null) {
-                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        GoogleAuthorizationDemoPanel(
-                            viewModel = demoViewModel,
-                            onOpenCalendar = { openedSession.value = it },
+            val baseDensity = LocalDensity.current
+            val fontScale = if (largeFont.value) 2f else baseConfiguration.fontScale
+            val configuration = remember(fontScale) {
+                Configuration(baseConfiguration).apply { this.fontScale = fontScale }
+            }
+            androidx.compose.runtime.CompositionLocalProvider(
+                LocalConfiguration provides configuration,
+                LocalDensity provides Density(baseDensity.density, fontScale),
+            ) {
+                SereaTheme {
+                    val current = openedSession.value
+                    if (current == null) {
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            GoogleAuthorizationDemoPanel(
+                                viewModel = demoViewModel,
+                                onOpenCalendar = { openedSession.value = it },
+                            )
+                        }
+                    } else {
+                        CalendarAgendaScreen(
+                            onBack = { openedSession.value = null },
+                            provider = current,
+                            authorizationPort = current,
+                            clock = Clock.fixed(Instant.parse("2026-10-28T12:00:00Z"), ZoneId.of("UTC")),
+                            displayZone = ZoneId.of("UTC"),
                         )
                     }
-                } else {
-                    CalendarAgendaScreen(
-                        onBack = { openedSession.value = null },
-                        provider = current,
-                        authorizationPort = current,
-                        clock = Clock.fixed(Instant.parse("2026-10-28T12:00:00Z"), ZoneId.of("UTC")),
-                        displayZone = ZoneId.of("UTC"),
-                    )
                 }
             }
         }
@@ -247,6 +267,17 @@ class GoogleCalendarDemoLoopbackUiTest {
             compose.onAllNodesWithTag("calendar_agenda_list").fetchSemanticsNodes().singleOrNull()
                 ?.config?.getOrElseNullable(CalendarAgendaLoadedEventCountKey) { 0 } == 1
         }
+        // P-R4: the Calendar screen's large-font compact-controls path must retain visible and
+        // actionable refresh/mode controls while the loaded agenda remains on screen.
+        largeFont.value = true
+        compose.waitForIdle()
+        compose.onNodeWithTag("calendar_agenda_refresh").assertIsDisplayed().assertHasClickAction()
+        listOf("今日", "明日", "今後7日間", "指定日").forEach { label ->
+            compose.onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHasClickAction()
+        }
+        compose.onNodeWithTag("calendar_agenda_list").assertIsDisplayed()
+        largeFont.value = false
+        compose.waitForIdle()
         compose.onNodeWithTag("calendar_agenda_list").performScrollToNode(hasText("Loopback UI event"))
         compose.onNodeWithText("Google Calendarから取得 · 変更はできません").assertIsDisplayed()
         compose.onNodeWithText("Loopback UI event").assertIsDisplayed().performClick()

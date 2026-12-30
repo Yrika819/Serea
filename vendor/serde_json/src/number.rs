@@ -314,7 +314,7 @@ impl Number {
         match self.n {
             N::PosInt(n) => Some(n as f32),
             N::NegInt(n) => Some(n as f32),
-            N::Float(n) => Some(n as f32),
+            N::Float(n) => Some(n as f32).filter(|float| float.is_finite()),
         }
         #[cfg(feature = "arbitrary_precision")]
         self.n.parse::<f32>().ok().filter(|float| float.is_finite())
@@ -337,12 +337,18 @@ impl Number {
             None
         }
     }
+}
 
-    #[cfg(feature = "arbitrary_precision")]
-    /// Not public API. Only tests use this.
-    #[doc(hidden)]
-    #[inline]
-    pub fn from_string_unchecked(n: String) -> Self {
+/// Not public API. Only tests use this.
+#[cfg(feature = "arbitrary_precision")]
+#[doc(hidden)]
+pub trait NumberTestingExt {
+    fn from_string_unchecked(n: String) -> Self;
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl NumberTestingExt for Number {
+    fn from_string_unchecked(n: String) -> Self {
         Number { n }
     }
 }
@@ -473,13 +479,6 @@ impl<'de> de::Deserialize<'de> for NumberKey {
         impl<'de> de::Visitor<'de> for FieldVisitor {
             type Value = ();
 
-            fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: de::Deserializer<'de>,
-            {
-                deserializer.deserialize_str(self)
-            }
-
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a valid number field")
             }
@@ -496,7 +495,7 @@ impl<'de> de::Deserialize<'de> for NumberKey {
             }
         }
 
-        tri!(deserializer.deserialize_any(FieldVisitor));
+        tri!(deserializer.deserialize_identifier(FieldVisitor));
         Ok(NumberKey)
     }
 }
@@ -561,10 +560,16 @@ macro_rules! deserialize_any {
                 return visitor.visit_u64(u);
             } else if let Some(i) = self.as_i64() {
                 return visitor.visit_i64(i);
+            } else if let Some(u) = self.as_u128() {
+                return visitor.visit_u128(u);
+            } else if let Some(i) = self.as_i128() {
+                return visitor.visit_i128(i);
+            } else if let Some(f) = self.as_f64() {
+                if zmij::Buffer::new().format_finite(f) == self.n {
+                    return visitor.visit_f64(f);
+                }
             }
 
-            // Match raw JSON replay: Content cannot buffer u128/i128 events,
-            // and a float fallback can respell a precise number.
             visitor.visit_map(NumberDeserializer {
                 number: Some(self.$($num_string)*),
             })
@@ -688,34 +693,13 @@ impl<'de> Deserializer<'de> for NumberFieldDeserializer {
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_newtype_struct(serde::de::value::BorrowedStrDeserializer::<Error>::new(
-            TOKEN,
-        ))
-    }
-
-    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
         visitor.visit_borrowed_str(TOKEN)
-    }
-    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        self.deserialize_str(visitor)
-    }
-    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        self.deserialize_str(visitor)
     }
 
     forward_to_deserialize_any! {
-        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char seq
+        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char str string seq
         bytes byte_buf map struct option unit newtype_struct ignored_any
-        unit_struct tuple_struct tuple enum
+        unit_struct tuple_struct tuple enum identifier
     }
 }
 

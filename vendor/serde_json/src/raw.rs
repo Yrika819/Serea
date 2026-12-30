@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -119,11 +119,27 @@ pub struct RawValue {
 }
 
 impl RawValue {
-    const fn from_borrowed(json: &str) -> &Self {
+    fn from_borrowed(json: &str) -> Result<&Self, Error> {
+        const WHITESPACE: [char; 4] = [' ', '\n', '\t', '\r'];
+        if json.starts_with(WHITESPACE) || json.ends_with(WHITESPACE) {
+            return Err(Error::syntax(ErrorCode::RawValueWhitespace, 0, 0));
+        }
+        let mut de = crate::Deserializer::from_str(json);
+        tri!(de.ignore_raw_value());
+        tri!(de.end());
+        Ok(Self::from_already_validated_borrowed(json))
+    }
+
+    const fn from_already_validated_borrowed(json: &str) -> &Self {
         unsafe { mem::transmute::<&str, &RawValue>(json) }
     }
 
-    fn from_owned(json: Box<str>) -> Box<Self> {
+    fn from_owned(json: Box<str>) -> Result<Box<Self>, Error> {
+        let _ = tri!(Self::from_borrowed(&json));
+        Ok(Self::from_already_validated_owned(json))
+    }
+
+    fn from_already_validated_owned(json: Box<str>) -> Box<Self> {
         unsafe { mem::transmute::<Box<str>, Box<RawValue>>(json) }
     }
 
@@ -142,7 +158,7 @@ impl ToOwned for RawValue {
     type Owned = Box<RawValue>;
 
     fn to_owned(&self) -> Self::Owned {
-        RawValue::from_owned(self.json.to_owned().into_boxed_str())
+        RawValue::from_already_validated_owned(self.json.to_owned().into_boxed_str())
     }
 }
 
@@ -169,11 +185,11 @@ impl Display for RawValue {
 
 impl RawValue {
     /// A constant RawValue with the JSON value `null`.
-    pub const NULL: &'static RawValue = RawValue::from_borrowed("null");
+    pub const NULL: &'static RawValue = RawValue::from_already_validated_borrowed("null");
     /// A constant RawValue with the JSON value `true`.
-    pub const TRUE: &'static RawValue = RawValue::from_borrowed("true");
+    pub const TRUE: &'static RawValue = RawValue::from_already_validated_borrowed("true");
     /// A constant RawValue with the JSON value `false`.
-    pub const FALSE: &'static RawValue = RawValue::from_borrowed("false");
+    pub const FALSE: &'static RawValue = RawValue::from_already_validated_borrowed("false");
 
     /// Convert an owned `String` of JSON data to an owned `RawValue`.
     ///
@@ -188,7 +204,7 @@ impl RawValue {
         if borrowed.json.len() < json.len() {
             return Ok(borrowed.to_owned());
         }
-        Ok(Self::from_owned(json.into_boxed_str()))
+        Ok(Self::from_already_validated_owned(json.into_boxed_str()))
     }
 
     /// Convert an owned `String` of JSON data to an owned `RawValue` without
@@ -231,7 +247,7 @@ impl RawValue {
             "from_string_unchecked: input is not a single well-formed JSON value \
              with no leading or trailing whitespace",
         );
-        Self::from_owned(json.into_boxed_str())
+        Self::from_already_validated_owned(json.into_boxed_str())
     }
 
     /// Access the JSON text underlying a raw value.
@@ -336,7 +352,7 @@ where
     T: ?Sized + Serialize,
 {
     let json_string = tri!(crate::to_string(value));
-    Ok(RawValue::from_owned(json_string.into_boxed_str()))
+    RawValue::from_owned(json_string.into_boxed_str())
 }
 
 pub const TOKEN: &str = "$serde_json::private::RawValue";
@@ -424,13 +440,6 @@ impl<'de> Deserialize<'de> for RawKey {
         impl<'de> Visitor<'de> for FieldVisitor {
             type Value = ();
 
-            fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: de::Deserializer<'de>,
-            {
-                deserializer.deserialize_str(self)
-            }
-
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("raw value")
             }
@@ -447,7 +456,7 @@ impl<'de> Deserialize<'de> for RawKey {
             }
         }
 
-        tri!(deserializer.deserialize_any(FieldVisitor));
+        tri!(deserializer.deserialize_identifier(FieldVisitor));
         Ok(RawKey)
     }
 }
@@ -476,7 +485,7 @@ impl<'de> Visitor<'de> for ReferenceFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_borrowed(s))
+        RawValue::from_borrowed(s).map_err(de::Error::custom)
     }
 }
 
@@ -504,7 +513,7 @@ impl<'de> Visitor<'de> for BoxedFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_owned(s.to_owned().into_boxed_str()))
+        RawValue::from_owned(s.to_owned().into_boxed_str()).map_err(de::Error::custom)
     }
 
     #[cfg(any(feature = "std", feature = "alloc"))]
@@ -512,7 +521,7 @@ impl<'de> Visitor<'de> for BoxedFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_owned(s.into_boxed_str()))
+        RawValue::from_owned(s.into_boxed_str()).map_err(de::Error::custom)
     }
 }
 
@@ -525,34 +534,13 @@ impl<'de> Deserializer<'de> for RawKeyDeserializer {
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_newtype_struct(serde::de::value::BorrowedStrDeserializer::<Error>::new(
-            TOKEN,
-        ))
-    }
-
-    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
         visitor.visit_borrowed_str(TOKEN)
-    }
-    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        self.deserialize_str(visitor)
-    }
-    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        self.deserialize_str(visitor)
     }
 
     forward_to_deserialize_any! {
-        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char seq
+        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char str string seq
         bytes byte_buf map struct option unit newtype_struct ignored_any
-        unit_struct tuple_struct tuple enum
+        unit_struct tuple_struct tuple enum identifier
     }
 }
 

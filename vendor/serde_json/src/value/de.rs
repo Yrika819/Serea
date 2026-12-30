@@ -1343,35 +1343,35 @@ impl<'de> DeserializeSeed<'de> for KeyClassifier {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(self)
+        deserializer.deserialize_str(self)
     }
 }
 
 impl<'de> Visitor<'de> for KeyClassifier {
     type Value = KeyClass;
+
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a string key")
     }
+
     fn visit_str<E>(self, s: &str) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(KeyClass::Map(s.to_owned()))
+        match s {
+            #[cfg(feature = "arbitrary_precision")]
+            crate::number::TOKEN => Ok(KeyClass::Number),
+            #[cfg(feature = "raw_value")]
+            crate::raw::TOKEN => Ok(KeyClass::RawValue),
+            _ => Ok(KeyClass::Map(s.to_owned())),
+        }
     }
+
     #[cfg(any(feature = "std", feature = "alloc"))]
     fn visit_string<E>(self, s: String) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(KeyClass::Map(s))
-    }
-    // Synthetic keys carry a newtype through Serde's Content buffering. Literal
-    // JSON and Value object keys remain strings, even when they match a token.
-    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
         match s.as_str() {
             #[cfg(feature = "arbitrary_precision")]
             crate::number::TOKEN => Ok(KeyClass::Number),

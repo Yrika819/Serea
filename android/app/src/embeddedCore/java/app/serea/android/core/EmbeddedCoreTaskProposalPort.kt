@@ -1,0 +1,113 @@
+package app.serea.android.core
+
+import app.serea.android.assistant.taskproposal.core.CoreProposalException
+import app.serea.android.assistant.taskproposal.core.CoreProposalPermit
+import app.serea.android.assistant.taskproposal.core.CoreProposalResult
+import app.serea.android.assistant.taskproposal.core.CoreProposalState
+import app.serea.android.assistant.taskproposal.core.CoreProposalStatus
+import app.serea.android.assistant.taskproposal.core.TaskProposalCorePort
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.serea_android_bridge.TaskProposalBridgeException
+import uniffi.serea_android_bridge.TaskProposalBridgeOperation
+import uniffi.serea_android_bridge.TaskProposalBridgeResult
+import uniffi.serea_android_bridge.TaskProposalBridgeState
+import uniffi.serea_android_bridge.TaskProposalBridgeStatus
+import uniffi.serea_android_bridge.taskProposalApprove
+import uniffi.serea_android_bridge.taskProposalDeny
+import uniffi.serea_android_bridge.taskProposalExpire
+import uniffi.serea_android_bridge.taskProposalOpen
+import uniffi.serea_android_bridge.taskProposalPermit
+import uniffi.serea_android_bridge.taskProposalPropose
+import uniffi.serea_android_bridge.taskProposalRecordResult
+import uniffi.serea_android_bridge.taskProposalStatus
+
+/** The task-proposal functions of one opened synthetic Core. Validation build only. */
+internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskProposalCorePort {
+    override suspend fun openSession(): String = call { taskProposalOpen(handle) }
+
+    override suspend fun propose(proposalId: String, contentDigest: String) = call {
+        taskProposalPropose(handle, proposalId, TaskProposalBridgeOperation.ADD_TASK, contentDigest).toStatus()
+    }
+
+    override suspend fun status(proposalId: String) = call {
+        taskProposalStatus(handle, proposalId)?.toStatus()
+    }
+
+    override suspend fun approve(session: String, proposalId: String, contentDigest: String) = call {
+        taskProposalApprove(handle, session, proposalId, contentDigest).toStatus()
+    }
+
+    override suspend fun deny(session: String, proposalId: String) = call {
+        taskProposalDeny(handle, session, proposalId).toStatus()
+    }
+
+    override suspend fun expire(proposalId: String) = call {
+        taskProposalExpire(handle, proposalId).toStatus()
+    }
+
+    override suspend fun permit(session: String, proposalId: String, contentDigest: String) = call {
+        val permit = taskProposalPermit(handle, session, proposalId, contentDigest)
+        CoreProposalPermit(permit.proposalId, permit.contentDigest, permit.idempotencyKey, permit.expiresAtMs)
+    }
+
+    override suspend fun recordResult(
+        session: String,
+        proposalId: String,
+        contentDigest: String,
+        result: CoreProposalResult,
+    ) = call {
+        val reported = when (result) {
+            CoreProposalResult.SUCCEEDED -> TaskProposalBridgeResult.SUCCEEDED
+            CoreProposalResult.FAILED -> TaskProposalBridgeResult.FAILED
+            CoreProposalResult.UNKNOWN -> TaskProposalBridgeResult.UNKNOWN
+        }
+        taskProposalRecordResult(handle, session, proposalId, contentDigest, reported).toStatus()
+    }
+
+    private suspend fun <T> call(block: () -> T): T = withContext(Dispatchers.IO) {
+        try {
+            block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: TaskProposalBridgeException) {
+            throw CoreProposalException(reasonOf(error))
+        } catch (_: Exception) {
+            throw CoreProposalException(CoreProposalException.Reason.UNAVAILABLE)
+        } catch (_: LinkageError) {
+            throw CoreProposalException(CoreProposalException.Reason.UNAVAILABLE)
+        }
+    }
+
+    private fun reasonOf(error: TaskProposalBridgeException) = when (error) {
+        is TaskProposalBridgeException.NotAuthenticated -> CoreProposalException.Reason.NOT_AUTHENTICATED
+        is TaskProposalBridgeException.DigestMismatch -> CoreProposalException.Reason.DIGEST_MISMATCH
+        is TaskProposalBridgeException.AlreadyDecided -> CoreProposalException.Reason.ALREADY_DECIDED
+        is TaskProposalBridgeException.TooLateToApprove -> CoreProposalException.Reason.TOO_LATE_TO_APPROVE
+        is TaskProposalBridgeException.Expired -> CoreProposalException.Reason.EXPIRED
+        is TaskProposalBridgeException.AlreadyPermitted -> CoreProposalException.Reason.ALREADY_PERMITTED
+        is TaskProposalBridgeException.NotPermitted -> CoreProposalException.Reason.NOT_PERMITTED
+        is TaskProposalBridgeException.ResultConflict -> CoreProposalException.Reason.RESULT_CONFLICT
+        is TaskProposalBridgeException.Unavailable,
+        is TaskProposalBridgeException.InvalidHandle,
+        -> CoreProposalException.Reason.UNAVAILABLE
+        else -> CoreProposalException.Reason.REFUSED
+    }
+
+    private fun TaskProposalBridgeStatus.toStatus() = CoreProposalStatus(
+        state = when (state) {
+            TaskProposalBridgeState.PENDING -> CoreProposalState.PENDING
+            TaskProposalBridgeState.APPROVED -> CoreProposalState.APPROVED
+            TaskProposalBridgeState.DENIED -> CoreProposalState.DENIED
+            TaskProposalBridgeState.EXPIRED -> CoreProposalState.EXPIRED
+        },
+        expiresAtEpochMillis = expiresAtMs,
+        result = when (result) {
+            TaskProposalBridgeResult.SUCCEEDED -> CoreProposalResult.SUCCEEDED
+            TaskProposalBridgeResult.FAILED -> CoreProposalResult.FAILED
+            TaskProposalBridgeResult.UNKNOWN -> CoreProposalResult.UNKNOWN
+            null -> null
+        },
+    )
+}

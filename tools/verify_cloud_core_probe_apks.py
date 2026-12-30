@@ -16,6 +16,8 @@ TEST_PACKAGE = TARGET_PACKAGE + ".test"
 REQUIRED_METHODS = (
     ("Lapp/serea/android/core/EmbeddedCoreAdapterTest;", "syntheticLifecycle"),
     ("Lapp/serea/android/core/EmbeddedCoreNativeRaceTest;", "cancellationLifecycleRaces"),
+    ("Lapp/serea/android/tasks/EmbeddedCoreTaskProposalIntegrationTest;",
+     "approvedProposalIsAddedOnceAndRecordedThroughRealCore"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",

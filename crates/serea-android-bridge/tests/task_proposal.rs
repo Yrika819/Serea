@@ -1,0 +1,276 @@
+//! The bridge functions of the task-proposal validation build.
+#![cfg(feature = "task-proposal-dev")]
+
+use serea_android_bridge::{
+    TaskProposalBridgeError as Error, TaskProposalBridgeOperation as Operation,
+    TaskProposalBridgeResult as Outcome, TaskProposalBridgeState as State, close, initialize,
+    task_proposal_approve, task_proposal_deny, task_proposal_expire, task_proposal_open,
+    task_proposal_permit, task_proposal_propose, task_proposal_record_result, task_proposal_status,
+};
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+/// The bridge holds one Core per process, so these tests take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
+const PROPOSAL: &str = "prop_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const OTHER_SESSION: &str = "ses_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+struct Db {
+    directory: PathBuf,
+    handle: u64,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Db {
+    fn open() -> Self {
+        let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "serea-bridge-proposal-{}-{}",
+            std::process::id(),
+            u64::from_ne_bytes(random)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let handle = initialize(Self::path(&directory)).unwrap();
+        Self {
+            directory,
+            handle,
+            _turn: turn,
+        }
+    }
+
+    fn path(directory: &std::path::Path) -> String {
+        directory.join("core.db").to_str().unwrap().to_owned()
+    }
+
+    fn reopen(&mut self) {
+        close(self.handle).unwrap();
+        self.handle = initialize(Self::path(&self.directory)).unwrap();
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        std::fs::read_dir(&self.directory).unwrap().any(|entry| {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _ = close(self.handle);
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn digest(fill: char) -> String {
+    format!("sha256:{}", fill.to_string().repeat(64))
+}
+
+fn propose(db: &Db) {
+    let status =
+        task_proposal_propose(db.handle, PROPOSAL.into(), Operation::AddTask, digest('a')).unwrap();
+    assert_eq!(status.state, State::Pending);
+    assert_eq!(status.result, None);
+}
+
+#[test]
+fn approve_permit_and_report_once() {
+    let db = Db::open();
+    let session = task_proposal_open(db.handle).unwrap();
+    propose(&db);
+    let approved =
+        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    assert_eq!(approved.state, State::Approved);
+    assert!(approved.task_settled);
+    let report = |outcome| {
+        task_proposal_record_result(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            digest('a'),
+            outcome,
+        )
+    };
+    assert_eq!(report(Outcome::Succeeded), Err(Error::NotPermitted));
+
+    let permit =
+        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    assert_eq!(permit.proposal_id, PROPOSAL);
+    assert_eq!(permit.operation, Operation::AddTask);
+    assert_eq!(permit.content_digest, digest('a'));
+    assert!(!permit.idempotency_key.is_empty());
+    assert_eq!(permit.expires_at_ms, approved.expires_at_ms);
+    assert_eq!(
+        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::AlreadyPermitted)
+    );
+
+    assert_eq!(
+        report(Outcome::Succeeded).unwrap().result,
+        Some(Outcome::Succeeded)
+    );
+    assert_eq!(
+        report(Outcome::Succeeded).unwrap().result,
+        Some(Outcome::Succeeded)
+    );
+    assert_eq!(report(Outcome::Failed), Err(Error::ResultConflict));
+    assert_eq!(
+        task_proposal_status(db.handle, PROPOSAL.into())
+            .unwrap()
+            .unwrap()
+            .result,
+        Some(Outcome::Succeeded)
+    );
+}
+
+#[test]
+fn only_this_cores_session_value_can_decide_permit_or_report() {
+    let db = Db::open();
+    assert_eq!(
+        task_proposal_propose(db.handle, PROPOSAL.into(), Operation::AddTask, digest('a')),
+        Err(Error::NotEnabled)
+    );
+    let session = task_proposal_open(db.handle).unwrap();
+    assert_eq!(
+        task_proposal_open(db.handle),
+        Err(Error::SessionAlreadyIssued)
+    );
+    propose(&db);
+    for wrong in [OTHER_SESSION, "", "not-a-session"] {
+        let wrong = wrong.to_owned();
+        assert_eq!(
+            task_proposal_approve(db.handle, wrong.clone(), PROPOSAL.into(), digest('a')),
+            Err(Error::NotAuthenticated)
+        );
+        assert_eq!(
+            task_proposal_deny(db.handle, wrong.clone(), PROPOSAL.into()),
+            Err(Error::NotAuthenticated)
+        );
+        assert_eq!(
+            task_proposal_permit(db.handle, wrong.clone(), PROPOSAL.into(), digest('a')),
+            Err(Error::NotAuthenticated)
+        );
+        assert_eq!(
+            task_proposal_record_result(
+                db.handle,
+                wrong,
+                PROPOSAL.into(),
+                digest('a'),
+                Outcome::Succeeded
+            ),
+            Err(Error::NotAuthenticated)
+        );
+    }
+    let status = task_proposal_status(db.handle, PROPOSAL.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, State::Pending);
+    task_proposal_approve(db.handle, session, PROPOSAL.into(), digest('a')).unwrap();
+}
+
+#[test]
+fn a_reopened_core_refuses_the_old_session_and_takes_the_late_report() {
+    let mut db = Db::open();
+    let first = task_proposal_open(db.handle).unwrap();
+    propose(&db);
+    task_proposal_approve(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    task_proposal_permit(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    let closed = db.handle;
+    db.reopen();
+    assert_eq!(
+        task_proposal_status(closed, PROPOSAL.into()),
+        Err(Error::InvalidHandle)
+    );
+    // No session is issued yet for the new Core.
+    assert_eq!(
+        task_proposal_record_result(
+            db.handle,
+            first.clone(),
+            PROPOSAL.into(),
+            digest('a'),
+            Outcome::Succeeded
+        ),
+        Err(Error::NotAuthenticated)
+    );
+    let second = task_proposal_open(db.handle).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        task_proposal_permit(db.handle, first, PROPOSAL.into(), digest('a')),
+        Err(Error::NotAuthenticated)
+    );
+    assert_eq!(
+        task_proposal_permit(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::AlreadyPermitted)
+    );
+    let status = task_proposal_record_result(
+        db.handle,
+        second,
+        PROPOSAL.into(),
+        digest('a'),
+        Outcome::Succeeded,
+    )
+    .unwrap();
+    assert_eq!(status.result, Some(Outcome::Succeeded));
+}
+
+#[test]
+fn a_denied_or_changed_proposal_gets_no_permit() {
+    let db = Db::open();
+    let session = task_proposal_open(db.handle).unwrap();
+    propose(&db);
+    assert_eq!(
+        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('b')),
+        Err(Error::DigestMismatch)
+    );
+    assert_eq!(
+        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::NotApproved)
+    );
+    // Not overdue, so nothing changes.
+    assert_eq!(
+        task_proposal_expire(db.handle, PROPOSAL.into())
+            .unwrap()
+            .state,
+        State::Pending
+    );
+    assert_eq!(
+        task_proposal_deny(db.handle, session.clone(), PROPOSAL.into())
+            .unwrap()
+            .state,
+        State::Denied
+    );
+    assert_eq!(
+        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::AlreadyDecided)
+    );
+    assert_eq!(
+        task_proposal_permit(db.handle, session, PROPOSAL.into(), digest('a')),
+        Err(Error::AlreadyDecided)
+    );
+}
+
+#[test]
+fn malformed_values_are_refused_before_core() {
+    let db = Db::open();
+    task_proposal_open(db.handle).unwrap();
+    for (proposal, content) in [
+        ("prop_short".to_owned(), digest('a')),
+        (PROPOSAL.to_owned(), "a task title".to_owned()),
+    ] {
+        assert_eq!(
+            task_proposal_propose(db.handle, proposal, Operation::AddTask, content),
+            Err(Error::InvalidInput)
+        );
+    }
+    assert_eq!(task_proposal_status(db.handle, PROPOSAL.into()), Ok(None));
+    assert!(!db.contains("a task title"));
+    assert_eq!(
+        task_proposal_status(db.handle + 1000, PROPOSAL.into()),
+        Err(Error::InvalidHandle)
+    );
+}

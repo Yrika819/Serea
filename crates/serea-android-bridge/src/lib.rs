@@ -26,6 +26,11 @@ mod diagnostic_gate;
 #[cfg(feature = "chat-memory-synthetic-integration-dev")]
 mod synthetic_memory_runtime;
 
+#[cfg(feature = "task-proposal-dev")]
+mod task_proposal_bridge;
+#[cfg(feature = "task-proposal-dev")]
+pub use task_proposal_bridge::*;
+
 #[cfg(feature = "s1b-diagnostic")]
 #[uniffi::export]
 pub fn diagnostic_arm() -> Result<(), BridgeError> {

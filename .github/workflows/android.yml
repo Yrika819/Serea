@@ -262,6 +262,9 @@ jobs:
             expected_page_size: 16384
             system_image_target: google_apis_ps16k
             emulator_memory_mb: 6144
+          - case_name: task-proposal-core-gate
+            test_method: app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore
+            mode: instrumentation
           - case_name: task-reminder-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification
             mode: instrumentation

@@ -334,6 +334,12 @@ android {
                 else -> "src/isolated/AndroidManifest.xml"
             })
         }
+        // The task-proposal gate is compiled only by unit tests here and by the
+        // Embedded Core validation build below, so no normal APK contains it.
+        getByName("testDebug") {
+            java.srcDir("src/taskProposalCore/java")
+            java.srcDir("src/taskProposalCoreUnitTest/java")
+        }
         if (syntheticMemoryIntegrationDev) {
             getByName("androidTest") {
                 java.srcDir("src/syntheticMemoryIntegrationDevAndroidTest/java")
@@ -342,6 +348,7 @@ android {
         if (embeddedCoreOptIn) {
             getByName("isolated") {
                 java.srcDir("src/embeddedCore/java")
+                java.srcDir("src/taskProposalCore/java")
                 if (syntheticMemoryIntegrationDev) {
                     java.srcDir("src/syntheticMemoryIntegrationDev/java")
                 }
@@ -424,7 +431,7 @@ if (embeddedCoreOptIn) {
         if (offlineDiagnostic) cargoArgs.add("--offline")
         // Embedded Core is restricted to the isolated diagnostic variant above; keep the
         // native lifecycle gate out of every product build and available to its exact test.
-        val embeddedCoreFeatures = mutableListOf("s1b-diagnostic")
+        val embeddedCoreFeatures = mutableListOf("s1b-diagnostic", "task-proposal-dev")
         if (syntheticMemoryIntegrationDev) {
             check(!offlineDiagnostic) { "Synthetic Memory integration is unavailable in offline diagnostic builds." }
             embeddedCoreFeatures.add("chat-memory-synthetic-integration-dev")

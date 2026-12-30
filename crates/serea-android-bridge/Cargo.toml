@@ -12,6 +12,7 @@ crate-type = ["lib", "cdylib"]
 [features]
 default = []
 s1b-diagnostic = []
+task-proposal-dev = []
 chat-memory-synthetic-integration-dev = ["serea-core/chat-memory-synthetic-integration-dev"]
 
 [dependencies]

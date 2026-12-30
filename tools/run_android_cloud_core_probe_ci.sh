@@ -5,6 +5,7 @@ method="${SEREA_CLOUD_CORE_METHOD:?SEREA_CLOUD_CORE_METHOD must name one exact a
 case "$method" in
   'app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle'|\
   'app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces'|\
+  'app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume'|\
   'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm'|\
@@ -185,6 +186,7 @@ for artifact, path in ((record["target"], pathlib.Path(sys.argv[2])),
 expected = {
     "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle",
     "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces",
+    "app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm",

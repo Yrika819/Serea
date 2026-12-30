@@ -854,11 +854,14 @@ fn p3_public_method_inventory_exposes_only_the_fixed_participant_composition() {
             "renew_lease"
         ]
     );
+    // Task-book stage 2 adds one audited whole operation: the outcome write for
+    // a step whose grant use is durable, limited to the named owner's lease.
     assert_eq!(
         public_methods(include_str!("outcome.rs")),
         [
             "acquire_audited",
             "begin_attempt",
+            "commit_reconciled_outcome",
             "commit_step_outcome",
             "release_audited"
         ]

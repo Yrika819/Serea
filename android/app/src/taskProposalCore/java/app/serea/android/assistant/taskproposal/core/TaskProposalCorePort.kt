@@ -11,12 +11,22 @@ package app.serea.android.assistant.taskproposal.core
  * validation build, so normal builds do not contain it.
  */
 
-internal enum class CoreProposalState { PENDING, APPROVED, DENIED, EXPIRED }
+/** WITHDRAWN was ended by this app before any permit; nobody denied it. */
+internal enum class CoreProposalState { PENDING, APPROVED, DENIED, EXPIRED, WITHDRAWN }
 
 /** FAILED means the device confirmed that it wrote nothing. */
 internal enum class CoreProposalResult { SUCCEEDED, FAILED, UNKNOWN }
 
 internal data class CoreProposalStatus(
+    val state: CoreProposalState,
+    val expiresAtEpochMillis: Long,
+    val result: CoreProposalResult?,
+)
+
+/** One proposal Core still holds as open. [result] is null before a permit. */
+internal data class CoreUnfinishedProposal(
+    val proposalId: String,
+    val contentDigest: String?,
     val state: CoreProposalState,
     val expiresAtEpochMillis: Long,
     val result: CoreProposalResult?,
@@ -39,6 +49,7 @@ internal class CoreProposalException(val reason: Reason) : Exception("Core propo
         ALREADY_PERMITTED,
         NOT_PERMITTED,
         RESULT_CONFLICT,
+        WITHDRAWN,
         REFUSED,
         UNAVAILABLE,
     }
@@ -59,4 +70,10 @@ internal interface TaskProposalCorePort {
         contentDigest: String,
         result: CoreProposalResult,
     ): CoreProposalStatus
+
+    /** Ends a proposal that was never permitted. Core refuses after a permit. */
+    suspend fun withdraw(session: String, proposalId: String): CoreProposalStatus
+
+    /** At most [limit] open proposals in proposal-id order, after [after]. */
+    suspend fun unfinished(session: String, after: String?, limit: Int): List<CoreUnfinishedProposal>
 }

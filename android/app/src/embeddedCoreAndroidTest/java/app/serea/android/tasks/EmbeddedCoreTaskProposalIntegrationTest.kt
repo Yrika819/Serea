@@ -12,11 +12,15 @@ import app.serea.android.assistant.taskproposal.TaskProposalReviewResult
 import app.serea.android.assistant.taskproposal.TaskProposalReviewScreen
 import app.serea.android.assistant.taskproposal.core.CoreGatedTaskProposalRepository
 import app.serea.android.assistant.taskproposal.core.CoreProposalResult
+import app.serea.android.assistant.taskproposal.core.TaskDaoProposalLedger
 import app.serea.android.core.EmbeddedCoreAdapter
 import app.serea.android.core.EmbeddedCoreTaskProposalPort
 import app.serea.android.core.EmbeddedCoreTestLock
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,6 +43,7 @@ class EmbeddedCoreTaskProposalIntegrationTest {
             val adapter = EmbeddedCoreAdapter(context)
             val handle = adapter.initialize().get(60, TimeUnit.SECONDS)
             val database = Room.inMemoryDatabaseBuilder(context, TasksDatabase::class.java).build()
+            val scope = CoroutineScope(SupervisorJob())
             try {
                 val dao = database.taskDao()
                 val tasks = EncryptedTaskRepository(dao, KeystoreTaskCipher())
@@ -48,7 +53,7 @@ class EmbeddedCoreTaskProposalIntegrationTest {
                 )
                 val gate = runBlocking {
                     CoreGatedTaskProposalRepository.open(
-                        EmbeddedCoreTaskProposalPort(handle), tasks, tasks, { dao.receipt(it) != null },
+                        EmbeddedCoreTaskProposalPort(handle), tasks, tasks, TaskDaoProposalLedger(dao), scope,
                     )
                 }
                 val session = runBlocking { gate.review(proposal) }
@@ -72,6 +77,7 @@ class EmbeddedCoreTaskProposalIntegrationTest {
                     assertFalse(file.name, file.readBytes().toString(Charsets.ISO_8859_1).contains(proposal.title!!))
                 }
             } finally {
+                scope.cancel()
                 database.close()
                 adapter.close().get(10, TimeUnit.SECONDS)
             }

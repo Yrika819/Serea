@@ -6,6 +6,7 @@ use serea_android_bridge::{
     TaskProposalBridgeResult as Outcome, TaskProposalBridgeState as State, close, initialize,
     task_proposal_approve, task_proposal_deny, task_proposal_expire, task_proposal_open,
     task_proposal_permit, task_proposal_propose, task_proposal_record_result, task_proposal_status,
+    task_proposal_unfinished, task_proposal_withdraw,
 };
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -275,4 +276,48 @@ fn malformed_values_are_refused_before_core() {
     // Windows refuses to read the owner lock while the Core holds it.
     close(db.handle).unwrap();
     assert!(!db.contains("a task title"));
+}
+
+#[test]
+fn a_reopened_core_lists_what_is_left_and_withdraws_the_unpermitted_one() {
+    let mut db = Db::open();
+    let first = task_proposal_open(db.handle).unwrap();
+    propose(&db);
+    task_proposal_approve(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    db.reopen();
+    let second = task_proposal_open(db.handle).unwrap();
+
+    assert_eq!(
+        task_proposal_unfinished(db.handle, first.clone(), None, 64),
+        Err(Error::NotAuthenticated)
+    );
+    assert_eq!(
+        task_proposal_withdraw(db.handle, first, PROPOSAL.into()),
+        Err(Error::NotAuthenticated)
+    );
+    let listed = task_proposal_unfinished(db.handle, second.clone(), None, 64).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].proposal_id, PROPOSAL);
+    assert_eq!(listed[0].state, State::Approved);
+    assert_eq!(listed[0].content_digest, Some(digest('a')));
+    assert_eq!(listed[0].result, None);
+    assert_eq!(
+        task_proposal_unfinished(db.handle, second.clone(), Some(PROPOSAL.into()), 64),
+        Ok(Vec::new())
+    );
+
+    let withdrawn = task_proposal_withdraw(db.handle, second.clone(), PROPOSAL.into()).unwrap();
+    assert_eq!(withdrawn.state, State::Withdrawn);
+    assert_eq!(
+        task_proposal_permit(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::Withdrawn)
+    );
+    assert_eq!(
+        task_proposal_approve(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        Err(Error::Withdrawn)
+    );
+    assert_eq!(
+        task_proposal_unfinished(db.handle, second, None, 64),
+        Ok(Vec::new())
+    );
 }

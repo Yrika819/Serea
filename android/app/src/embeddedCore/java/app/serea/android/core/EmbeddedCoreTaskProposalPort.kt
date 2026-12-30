@@ -5,6 +5,7 @@ import app.serea.android.assistant.taskproposal.core.CoreProposalPermit
 import app.serea.android.assistant.taskproposal.core.CoreProposalResult
 import app.serea.android.assistant.taskproposal.core.CoreProposalState
 import app.serea.android.assistant.taskproposal.core.CoreProposalStatus
+import app.serea.android.assistant.taskproposal.core.CoreUnfinishedProposal
 import app.serea.android.assistant.taskproposal.core.TaskProposalCorePort
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,8 @@ import uniffi.serea_android_bridge.taskProposalPermit
 import uniffi.serea_android_bridge.taskProposalPropose
 import uniffi.serea_android_bridge.taskProposalRecordResult
 import uniffi.serea_android_bridge.taskProposalStatus
+import uniffi.serea_android_bridge.taskProposalUnfinished
+import uniffi.serea_android_bridge.taskProposalWithdraw
 
 /** The task-proposal functions of one opened synthetic Core. Validation build only. */
 internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskProposalCorePort {
@@ -66,6 +69,22 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         taskProposalRecordResult(handle, session, proposalId, contentDigest, reported).toStatus()
     }
 
+    override suspend fun withdraw(session: String, proposalId: String) = call {
+        taskProposalWithdraw(handle, session, proposalId).toStatus()
+    }
+
+    override suspend fun unfinished(session: String, after: String?, limit: Int) = call {
+        taskProposalUnfinished(handle, session, after, limit.toUShort()).map {
+            CoreUnfinishedProposal(
+                it.proposalId,
+                it.contentDigest,
+                it.state.toState(),
+                it.expiresAtMs,
+                it.result?.toResult(),
+            )
+        }
+    }
+
     private suspend fun <T> call(block: () -> T): T = withContext(Dispatchers.IO) {
         try {
             block()
@@ -89,6 +108,7 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         is TaskProposalBridgeException.AlreadyPermitted -> CoreProposalException.Reason.ALREADY_PERMITTED
         is TaskProposalBridgeException.NotPermitted -> CoreProposalException.Reason.NOT_PERMITTED
         is TaskProposalBridgeException.ResultConflict -> CoreProposalException.Reason.RESULT_CONFLICT
+        is TaskProposalBridgeException.Withdrawn -> CoreProposalException.Reason.WITHDRAWN
         is TaskProposalBridgeException.Unavailable,
         is TaskProposalBridgeException.InvalidHandle,
         -> CoreProposalException.Reason.UNAVAILABLE
@@ -96,18 +116,22 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
     }
 
     private fun TaskProposalBridgeStatus.toStatus() = CoreProposalStatus(
-        state = when (state) {
-            TaskProposalBridgeState.PENDING -> CoreProposalState.PENDING
-            TaskProposalBridgeState.APPROVED -> CoreProposalState.APPROVED
-            TaskProposalBridgeState.DENIED -> CoreProposalState.DENIED
-            TaskProposalBridgeState.EXPIRED -> CoreProposalState.EXPIRED
-        },
+        state = state.toState(),
         expiresAtEpochMillis = expiresAtMs,
-        result = when (result) {
-            TaskProposalBridgeResult.SUCCEEDED -> CoreProposalResult.SUCCEEDED
-            TaskProposalBridgeResult.FAILED -> CoreProposalResult.FAILED
-            TaskProposalBridgeResult.UNKNOWN -> CoreProposalResult.UNKNOWN
-            null -> null
-        },
+        result = result?.toResult(),
     )
+
+    private fun TaskProposalBridgeState.toState() = when (this) {
+        TaskProposalBridgeState.PENDING -> CoreProposalState.PENDING
+        TaskProposalBridgeState.APPROVED -> CoreProposalState.APPROVED
+        TaskProposalBridgeState.DENIED -> CoreProposalState.DENIED
+        TaskProposalBridgeState.EXPIRED -> CoreProposalState.EXPIRED
+        TaskProposalBridgeState.WITHDRAWN -> CoreProposalState.WITHDRAWN
+    }
+
+    private fun TaskProposalBridgeResult.toResult() = when (this) {
+        TaskProposalBridgeResult.SUCCEEDED -> CoreProposalResult.SUCCEEDED
+        TaskProposalBridgeResult.FAILED -> CoreProposalResult.FAILED
+        TaskProposalBridgeResult.UNKNOWN -> CoreProposalResult.UNKNOWN
+    }
 }

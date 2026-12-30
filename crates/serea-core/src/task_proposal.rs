@@ -10,6 +10,10 @@
 //! success, or confirms that nothing was written, the result is unknown and no
 //! second permit is ever issued.
 //!
+//! A proposal that was never permitted can be withdrawn by the host, which is
+//! not a decision of the person. A restarted host asks [`TaskProposals::unfinished`]
+//! what is left and keeps no list of its own.
+//!
 //! Core never receives the task's title, description, due date or any other
 //! content. The host keeps them and hands over only a proposal id, the
 //! operation and a content digest. The host must mix a fresh random value per
@@ -47,7 +51,7 @@ use serea_protocol::{
 };
 use serea_scheduler::{ScheduleError, Scheduler};
 use serea_storage::{
-    ApprovalRequestState, ApprovalRequestStatus, ApprovalResponseStorageOutcome,
+    ApprovalRequestState, ApprovalRequestStatus, ApprovalResponseStorageOutcome, BlobRef,
     GrantConsumptionOutcome, PolicyActorClass, Store, StoreError,
 };
 use serea_task_engine::{
@@ -67,6 +71,8 @@ pub const TASK_PROPOSAL_LIFETIME_MS: i64 = 30 * 60 * 1000;
 /// The time an approval always leaves for execution. Approval closes this long
 /// before the expiry.
 pub const TASK_PROPOSAL_EXECUTION_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// The most entries one [`TaskProposals::unfinished`] call returns.
+pub const TASK_PROPOSAL_LIST_LIMIT: u16 = 64;
 
 const PROVIDER: &str = "device";
 const INPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-add-input.json";
@@ -78,6 +84,8 @@ const TASK_TITLE: &str = "Add one task to the task book";
 const SUMMARY_KIND: &str = "device.tasks.create";
 const SUMMARY_TEXT: &str = "Add one task to the task book";
 const PERMIT_OWNER: &str = "task-proposal-permit";
+// Recorded as who cancelled the Task: the host, never the person.
+const WITHDRAWN_BY: &str = "SYSTEM";
 const APPLIED_SUMMARY: &str = "Added one task to the task book";
 const APPLIED_RESULT: &[u8] = br#"{"recorded":true}"#;
 const NOT_APPLIED_CODE: &str = "TASK_BOOK_WRITE_NOT_APPLIED";
@@ -125,6 +133,9 @@ pub enum TaskProposalState {
     Denied,
     /// It reached its expiry without a decision.
     Expired,
+    /// The host ended it before any permit. It can be neither approved nor
+    /// permitted, and nothing says that a person denied it.
+    Withdrawn,
 }
 
 /// Durable facts about one proposal.
@@ -154,6 +165,22 @@ pub enum TaskProposalResult {
     Failed,
     /// Permitted and not confirmed either way.
     Unknown,
+}
+
+/// A proposal that still needs something from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedTaskProposal {
+    /// Identity of the proposal.
+    pub proposal_id: ProposalId,
+    /// [`TaskProposalState::Pending`] or [`TaskProposalState::Approved`].
+    pub state: TaskProposalState,
+    /// Digest stored with the proposal. `None` only when the proposal was
+    /// interrupted before its content reached the Task.
+    pub content_digest: Option<Digest>,
+    /// Inclusive expiry instant.
+    pub expires_at: EpochMillis,
+    /// `None` before a permit, [`TaskProposalResult::Unknown`] after one.
+    pub result: Option<TaskProposalResult>,
 }
 
 /// The one-time permission to add the proposed task.
@@ -217,6 +244,8 @@ pub enum TaskProposalError {
     ResultConflict,
     /// The proposal expired.
     Expired,
+    /// The proposal was withdrawn by the host.
+    Withdrawn,
     /// The responder was not verified.
     NotAuthenticated,
     /// Policy or lifecycle rules refused the call.
@@ -243,6 +272,7 @@ impl std::fmt::Display for TaskProposalError {
             Self::NotPermitted => "task proposal has no permit",
             Self::ResultConflict => "task proposal already has a different result",
             Self::Expired => "task proposal expired",
+            Self::Withdrawn => "task proposal was withdrawn",
             Self::NotAuthenticated => "task proposal responder was not verified",
             Self::Refused => "task proposal was refused",
             Self::Storage(_) => "task proposal storage failed",
@@ -357,6 +387,9 @@ impl TaskProposals<'_> {
                 .create_task(new_task(&ids, now)?, &context)?,
             Err(error) => return Err(error.into()),
         };
+        if record.task.state == TaskState::Cancelled {
+            return Err(TaskProposalError::Withdrawn);
+        }
         if record.task.state == TaskState::Received {
             record = self.core.tasks.start_planning(
                 ids.task.clone(),
@@ -499,6 +532,9 @@ impl TaskProposals<'_> {
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let ids = Ids::derive(proposal_id)?;
         let request = self.require_request(&ids)?;
+        if self.is_withdrawn(&request)? {
+            return self.describe(&request);
+        }
         if request.status == ApprovalRequestStatus::Pending && now >= request.expires_at {
             let event = self.core.events.draft_approval_lifecycle(
                 ApprovalLifecycleKindV1::Expired,
@@ -518,6 +554,205 @@ impl TaskProposals<'_> {
         self.require_status(&ids)
     }
 
+    /// Ends a proposal that was never permitted, for the host's own reasons: a
+    /// closed review, a restart, or a permit that could not be had. It cancels
+    /// the Task through Task Engine, leaves the recorded decision untouched and
+    /// is safe to repeat. A proposal that was denied or that expired stays as
+    /// recorded. After a permit it is refused, because a write may have begun.
+    pub fn withdraw(
+        &mut self,
+        proposal_id: &ProposalId,
+        responder: &TaskProposalResponder,
+        authenticator: &dyn TaskProposalAuthenticator,
+        now: EpochMillis,
+    ) -> Result<TaskProposalStatus, TaskProposalError> {
+        require_responder(responder, authenticator)?;
+        let ids = Ids::derive(proposal_id)?;
+        let record = match self.core.tasks.load(ids.task.clone()) {
+            Ok(record) => record,
+            Err(EngineError::TaskNotFound) => return Err(TaskProposalError::NotFound),
+            Err(error) => return Err(error.into()),
+        };
+        if !is_proposal_task(
+            record.task.title.as_str(),
+            record.steps.iter().map(|item| &item.step.step_id),
+            &ids,
+        ) {
+            return Err(TaskProposalError::NotFound);
+        }
+        let request = self.core.store.approval_request_state(&ids.approval)?;
+        if let Some(request) = &request
+            && matches!(
+                request.status,
+                ApprovalRequestStatus::Denied | ApprovalRequestStatus::Expired
+            )
+        {
+            self.settle(&ids, now);
+            return self.describe(request);
+        }
+        if record
+            .steps
+            .iter()
+            .any(|item| item.step.step_id == ids.action && item.step.status.as_str() != "PLANNED")
+        {
+            return Err(TaskProposalError::AlreadyPermitted);
+        }
+        match record.task.state {
+            TaskState::Cancelled => {}
+            TaskState::Completed | TaskState::Failed => return Err(TaskProposalError::Refused),
+            _ => {
+                let actor_id = actor("serea-core")?;
+                let actor_version = version()?;
+                let by =
+                    TaskOriginKind::new(WITHDRAWN_BY).map_err(|_| TaskProposalError::Refused)?;
+                self.core.tasks.cancel(
+                    ids.task.clone(),
+                    by,
+                    now,
+                    &host_context(&actor_id, &actor_version),
+                )?;
+            }
+        }
+        match request {
+            Some(request) => self.describe(&request),
+            // Interrupted before the person was ever asked.
+            None => {
+                let expires_at = self.unraised_expiry(&ids)?;
+                Ok(TaskProposalStatus {
+                    state: TaskProposalState::Withdrawn,
+                    expires_at,
+                    approve_before: after(expires_at, -TASK_PROPOSAL_EXECUTION_WINDOW_MS)?,
+                    task_settled: true,
+                    result: None,
+                })
+            }
+        }
+    }
+
+    /// Lists, in proposal-id order, what a host still has to settle: waiting for
+    /// a decision, approved without a permit, and permitted with an unknown
+    /// result. Pass the last id of a page as `after` to read the next one. At
+    /// most [`TASK_PROPOSAL_LIST_LIMIT`] entries are returned. Nothing changes.
+    pub fn unfinished(
+        &self,
+        after: Option<&ProposalId>,
+        limit: u16,
+    ) -> Result<Vec<UnfinishedTaskProposal>, TaskProposalError> {
+        let limit = usize::from(limit.clamp(1, TASK_PROPOSAL_LIST_LIMIT));
+        let after = after.map(Ids::derive).transpose()?.map(|ids| ids.task);
+        let tasks = self
+            .core
+            .store
+            .transact(|tx| tx.recovery_pass(|pass| pass.recovery_tasks()))?;
+        let mut found = Vec::new();
+        for task_id in tasks {
+            if after
+                .as_ref()
+                .is_some_and(|after| task_id.as_str() <= after.as_str())
+            {
+                continue;
+            }
+            if let Some(entry) = self.unfinished_entry(&task_id)? {
+                found.push(entry);
+                if found.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn unfinished_entry(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<UnfinishedTaskProposal>, TaskProposalError> {
+        let record = self.core.store.load_task(task_id)?;
+        if matches!(
+            record.task.state,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        ) {
+            return Ok(None);
+        }
+        let proposal_id = task_id
+            .as_str()
+            .strip_prefix("tsk_")
+            .and_then(|body| ProposalId::new(format!("{}{body}", ProposalId::PREFIX)).ok())
+            .ok_or(TaskProposalError::Refused)?;
+        let ids = Ids::derive(&proposal_id)?;
+        if !is_proposal_task(
+            record.task.title.as_str(),
+            record.steps.iter().map(|item| &item.step.step_id),
+            &ids,
+        ) {
+            return Ok(None);
+        }
+        let action = record
+            .steps
+            .iter()
+            .find(|item| item.step.step_id == ids.action);
+        let request = self.core.store.approval_request_state(&ids.approval)?;
+        let (state, expires_at, result) = match request {
+            None => (
+                TaskProposalState::Pending,
+                self.unraised_expiry(&ids)?,
+                None,
+            ),
+            Some(request) => match request.status {
+                ApprovalRequestStatus::Pending => {
+                    (TaskProposalState::Pending, request.expires_at, None)
+                }
+                ApprovalRequestStatus::Approved => {
+                    let result = match action.map(|item| item.step.status.as_str()) {
+                        Some("EXECUTING") => Some(TaskProposalResult::Unknown),
+                        Some("SUCCEEDED" | "FAILED") => return Ok(None),
+                        _ => None,
+                    };
+                    (TaskProposalState::Approved, request.expires_at, result)
+                }
+                ApprovalRequestStatus::Denied | ApprovalRequestStatus::Expired => return Ok(None),
+            },
+        };
+        let content_digest = action
+            .map(|item| self.stored_content_digest(&item.step.input_digest))
+            .transpose()?;
+        Ok(Some(UnfinishedTaskProposal {
+            proposal_id,
+            state,
+            content_digest,
+            expires_at,
+            result,
+        }))
+    }
+
+    /// Reads the digest back from the arguments Core stored with the step.
+    fn stored_content_digest(&self, input_digest: &Digest) -> Result<Digest, TaskProposalError> {
+        let blob = BlobRef::new(input_digest.clone(), DataClass::Personal);
+        let bytes = self.core.store.transact(|tx| tx.get_blob(&blob))?;
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("content_digest")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .and_then(|digest| Digest::new(digest).ok())
+            .ok_or(TaskProposalError::Refused)
+    }
+
+    /// The expiry a proposal would have had, for one whose request was never raised.
+    fn unraised_expiry(&self, ids: &Ids) -> Result<EpochMillis, TaskProposalError> {
+        let created = self.core.store.load_task(&ids.task)?.task.created_at;
+        after(created.to_epoch_millis(), TASK_PROPOSAL_LIFETIME_MS)
+    }
+
+    fn is_withdrawn(&self, request: &ApprovalRequestState) -> Result<bool, TaskProposalError> {
+        Ok(matches!(
+            request.status,
+            ApprovalRequestStatus::Pending | ApprovalRequestStatus::Approved
+        ) && self.core.store.load_task(&request.task_id)?.task.state == TaskState::Cancelled)
+    }
+
     /// Issues the one permit for an approved proposal. Spending the approval
     /// and starting the attempt are one transaction, after the responder, the
     /// content, the expiry, the policy, the capability registration and the
@@ -535,6 +770,9 @@ impl TaskProposals<'_> {
         let ids = Ids::derive(proposal_id)?;
         let request = self.require_request(&ids)?;
         self.require_reported_content(&ids, content_digest)?;
+        if self.is_withdrawn(&request)? {
+            return Err(TaskProposalError::Withdrawn);
+        }
         match request.status {
             ApprovalRequestStatus::Approved => {}
             ApprovalRequestStatus::Pending => return Err(TaskProposalError::NotApproved),
@@ -734,6 +972,9 @@ impl TaskProposals<'_> {
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let grant = decision == ApprovalResponseDecisionV1::Grant;
+        if self.is_withdrawn(request)? {
+            return Err(TaskProposalError::Withdrawn);
+        }
         match request.status {
             ApprovalRequestStatus::Pending => {}
             ApprovalRequestStatus::Approved if grant => return self.settled(ids, now),
@@ -861,8 +1102,12 @@ impl TaskProposals<'_> {
         } else {
             None
         };
+        let cancelled = task.task.state == TaskState::Cancelled;
         Ok(TaskProposalStatus {
             state: match request.status {
+                ApprovalRequestStatus::Pending | ApprovalRequestStatus::Approved if cancelled => {
+                    TaskProposalState::Withdrawn
+                }
                 ApprovalRequestStatus::Pending => TaskProposalState::Pending,
                 ApprovalRequestStatus::Approved => TaskProposalState::Approved,
                 ApprovalRequestStatus::Denied => TaskProposalState::Denied,
@@ -1336,6 +1581,13 @@ fn prepare(
         None,
     )
     .map_err(|_| TaskProposalError::Refused)
+}
+
+/// A proposal's Task has the fixed title and either no plan yet or the
+/// proposal's own action step.
+fn is_proposal_task<'a>(title: &str, steps: impl Iterator<Item = &'a StepId>, ids: &Ids) -> bool {
+    let mut steps = steps.peekable();
+    title == TASK_TITLE && (steps.peek().is_none() || steps.any(|step| *step == ids.action))
 }
 
 fn new_task(ids: &Ids, now: EpochMillis) -> Result<NewTask, TaskProposalError> {

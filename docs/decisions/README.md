@@ -110,6 +110,7 @@ MSRV verification. A green wire-member gate does not accept full runtime fencing
 | [ADR-0028](ADR-0028-scheduler-predicate-and-template-v1.md) | Exact EventPredicateV1 and ScheduledTaskTemplateV1 contracts | **Accepted**; architecture `serea-arch/2.2.0`; Event and Scheduler surfaces unchanged. |
 | [ADR-0029](ADR-0029-device-session-task-resume-waits.md) | Explicit durable device-session task resume waits | **Accepted**; architecture `serea-arch/2.3.0`; Event, Scheduler, and Task surfaces unchanged. |
 | [ADR-0030](ADR-0030-durable-approval-lifecycle-wake.md) | Durable approval-lifecycle wake handoff to future P6 | **Accepted**; architecture `serea-arch/2.4.0`; Event, Scheduler, Approval, and Task surfaces unchanged. |
+| [ADR-0047](ADR-0047-android-permission-tiers.md) | Android permission order; limits on ADB grants and root (supplements ADR-0007) | Accepted |
 
 ### Numbering note
 

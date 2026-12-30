@@ -3,6 +3,7 @@
 - Status: **Accepted**
 - Architecture version: `serea-arch/0.1.0`
 - Decision date: 2026-10-01
+- Supplemented by: [ADR-0047](ADR-0047-android-permission-tiers.md)
 
 ## Context
 

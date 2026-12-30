@@ -20,6 +20,10 @@ serea-storage = { workspace = true }
 serea-event-bus = { workspace = true }
 serea-task-engine = { workspace = true }
 serea-scheduler = { workspace = true }
+serea-capability = { workspace = true }
+serea-policy = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]

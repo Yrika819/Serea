@@ -1,9 +1,14 @@
-//! Task-book proposals: propose, ask a person, record the answer.
+//! Task-book proposals: propose, ask a person, permit once, record the result.
 //!
-//! This is stage 1 of the line conversation → proposal → approval → task book
-//! (`docs/plans/2026-12-30-task-proposal-approval-stages.md`). One operation
-//! exists, "add one task to the Android task book", and it always needs a human
-//! decision. Nothing here permits or performs that operation.
+//! These are stages 1 and 2 of the line conversation → proposal → approval →
+//! task book (`docs/plans/2026-12-30-task-proposal-approval-stages.md`). One
+//! operation exists, "add one task to the Android task book", and it always
+//! needs a human decision. Core permits it once and records what the device
+//! reports; it never performs it.
+//!
+//! The attempt starts when the permit is issued. Until the device reports
+//! success, or confirms that nothing was written, the result is unknown and no
+//! second permit is ever issued.
 //!
 //! Core never receives the task's title, description, due date or any other
 //! content. The host keeps them and hands over only a proposal id, the
@@ -31,21 +36,23 @@ use serea_policy::{
 use serea_protocol::provider::CapabilityProvider;
 use serea_protocol::{
     ActionError, ActionErrorKind, ActionRequest, ActionResult, ActorId, ActorKind, ApprovalId,
-    AttemptBudget, Authorization, CapabilityDescriptor, CapabilityDescriptorDraft, CapabilityId,
-    CostClass, DataClass, DescriptorDescription, DescriptorTitle, DeviceId, Digest, EpochMillis,
-    ErrorCode, ErrorMessage, GrantId, HostAction, IdempotencySupport, JsonSchemaRef, ProposalId,
-    ProviderContext, ProviderHealth, ProviderId, ReasonCode, ReplaySafety, RequestedBy, RiskClass,
-    RootRequirement, SemVer, SessionId, SideEffectClass, StepId, TaskId, TaskKind, TaskOrigin,
-    TaskOriginKind, TaskState, TaskTitle,
+    AttemptBudget, Authorization, BlockedReason, CapabilityDescriptor, CapabilityDescriptorDraft,
+    CapabilityId, CostClass, DataClass, DescriptorDescription, DescriptorTitle, DeviceId, Digest,
+    EffectSummary, EpochMillis, ErrorCode, ErrorMessage, FailureReason, GrantId, HostAction,
+    IdempotencyKey, IdempotencySupport, JsonSchemaRef, LeaseOwner, ProposalId, ProviderContext,
+    ProviderHealth, ProviderId, ProviderReference, ReasonCode, ReceiptId, ReplaySafety,
+    RequestedBy, RiskClass, RootRequirement, SemVer, SessionId, SideEffectClass, SideEffectReceipt,
+    StepId, StepKind, TaskId, TaskKind, TaskOrigin, TaskOriginKind, TaskState, TaskTitle,
+    Timestamp, digest_of,
 };
 use serea_scheduler::{ScheduleError, Scheduler};
 use serea_storage::{
-    ApprovalRequestState, ApprovalRequestStatus, ApprovalResponseStorageOutcome, PolicyActorClass,
-    Store, StoreError,
+    ApprovalRequestState, ApprovalRequestStatus, ApprovalResponseStorageOutcome,
+    GrantConsumptionOutcome, PolicyActorClass, Store, StoreError,
 };
 use serea_task_engine::{
-    CapabilityPlanStep, EngineError, MixedCapabilityPlanStep, NewTask, TaskEngine, TaskRecord,
-    TransitionContext,
+    CapabilityPlanStep, EngineError, ExecutionAuthority, MixedCapabilityPlanStep, NewTask,
+    StepFailure, StepOutcome, StepRecord, TaskEngine, TaskRecord, TransitionContext,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -57,6 +64,9 @@ pub const TASK_PROPOSAL_CAPABILITY: &str = "device.tasks.create";
 /// is expired at the instant `expires_at`. This is the policy crate's maximum
 /// approval lifetime of thirty minutes.
 pub const TASK_PROPOSAL_LIFETIME_MS: i64 = 30 * 60 * 1000;
+/// The time an approval always leaves for execution. Approval closes this long
+/// before the expiry.
+pub const TASK_PROPOSAL_EXECUTION_WINDOW_MS: i64 = 10 * 60 * 1000;
 
 const PROVIDER: &str = "device";
 const INPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-add-input.json";
@@ -67,6 +77,11 @@ const OUTPUT_SCHEMA_DOCUMENT: &str = r#"{"$schema":"https://json-schema.org/draf
 const TASK_TITLE: &str = "Add one task to the task book";
 const SUMMARY_KIND: &str = "device.tasks.create";
 const SUMMARY_TEXT: &str = "Add one task to the task book";
+const PERMIT_OWNER: &str = "task-proposal-permit";
+const APPLIED_SUMMARY: &str = "Added one task to the task book";
+const APPLIED_RESULT: &[u8] = br#"{"recorded":true}"#;
+const NOT_APPLIED_CODE: &str = "TASK_BOOK_WRITE_NOT_APPLIED";
+const NOT_APPLIED_MESSAGE: &str = "The device confirmed that nothing was written";
 const CONSUMER: &str = "task-proposal";
 const CONSUMER_LEASE_MS: i64 = 120_000;
 /// Bounds one settle pass to 64 event pages; a longer backlog is finished by a
@@ -104,7 +119,7 @@ pub struct TaskProposal {
 pub enum TaskProposalState {
     /// Waiting for a decision.
     Pending,
-    /// A person approved it. This is not yet permission to execute.
+    /// A person approved it. Execution still needs [`TaskProposals::permit`].
     Approved,
     /// A person denied it.
     Denied,
@@ -119,9 +134,42 @@ pub struct TaskProposalStatus {
     pub state: TaskProposalState,
     /// Inclusive expiry instant.
     pub expires_at: EpochMillis,
+    /// Approval is refused from this instant on, so that an approval always
+    /// leaves [`TASK_PROPOSAL_EXECUTION_WINDOW_MS`] to execute.
+    pub approve_before: EpochMillis,
     /// Whether the underlying Task has followed the decision. A decision is
     /// durable even while this is `false`; repeating the call catches up.
     pub task_settled: bool,
+    /// `None` until a permit is issued.
+    pub result: Option<TaskProposalResult>,
+}
+
+/// What is known about a permitted operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskProposalResult {
+    /// The device wrote the task.
+    Succeeded,
+    /// The device confirmed that it wrote nothing. Never report this on a
+    /// guess: anything unconfirmed is [`Self::Unknown`].
+    Failed,
+    /// Permitted and not confirmed either way.
+    Unknown,
+}
+
+/// The one-time permission to add the proposed task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskProposalPermit {
+    /// The proposal this permits.
+    pub proposal_id: ProposalId,
+    /// The permitted operation.
+    pub operation: TaskProposalOperation,
+    /// Digest of the only content this permits.
+    pub content_digest: Digest,
+    /// Key the device records with its write, so that it can answer later
+    /// whether the write happened.
+    pub idempotency_key: IdempotencyKey,
+    /// The device must not start writing at or after this instant.
+    pub expires_at: EpochMillis,
 }
 
 /// The person's authenticated surface answering a proposal.
@@ -155,6 +203,18 @@ pub enum TaskProposalError {
     DigestMismatch,
     /// The proposal already has the opposite decision.
     AlreadyDecided,
+    /// Too little time is left to execute after an approval.
+    TooLateToApprove,
+    /// No person approved the proposal yet.
+    NotApproved,
+    /// The task has not followed the recorded decision yet; try again.
+    NotSettled,
+    /// The one permit was already issued. It is never issued again.
+    AlreadyPermitted,
+    /// No permit was issued, so there is no result to record.
+    NotPermitted,
+    /// The opposite result is already recorded.
+    ResultConflict,
     /// The proposal expired.
     Expired,
     /// The responder was not verified.
@@ -176,6 +236,12 @@ impl std::fmt::Display for TaskProposalError {
             Self::Conflict => "task proposal id is already in use",
             Self::DigestMismatch => "task proposal content digest does not match",
             Self::AlreadyDecided => "task proposal already has a different decision",
+            Self::TooLateToApprove => "task proposal can no longer be approved",
+            Self::NotApproved => "task proposal is not approved",
+            Self::NotSettled => "task proposal decision is not applied to its task yet",
+            Self::AlreadyPermitted => "task proposal permit was already issued",
+            Self::NotPermitted => "task proposal has no permit",
+            Self::ResultConflict => "task proposal already has a different result",
             Self::Expired => "task proposal expired",
             Self::NotAuthenticated => "task proposal responder was not verified",
             Self::Refused => "task proposal was refused",
@@ -338,6 +404,7 @@ impl TaskProposals<'_> {
                 arguments_digest: prepared.arguments_digest().clone(),
                 raised_at: now,
                 expires_at,
+                policy_revision: evaluation.evidence.policy_revision_id(),
             },
         )?;
         self.core
@@ -372,6 +439,13 @@ impl TaskProposals<'_> {
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let ids = Ids::derive(proposal_id)?;
+        let authenticated = authenticate(
+            &ids,
+            ApprovalResponseDecisionV1::Grant,
+            responder,
+            authenticator,
+            now,
+        )?;
         let request = self.require_request(&ids)?;
         let (contract, snapshot) = self.snapshot()?;
         let claimed = TaskProposal {
@@ -385,8 +459,7 @@ impl TaskProposals<'_> {
             &ids,
             &request,
             ApprovalResponseDecisionV1::Grant,
-            responder,
-            authenticator,
+            authenticated,
             now,
         )
     }
@@ -400,13 +473,19 @@ impl TaskProposals<'_> {
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let ids = Ids::derive(proposal_id)?;
+        let authenticated = authenticate(
+            &ids,
+            ApprovalResponseDecisionV1::Deny,
+            responder,
+            authenticator,
+            now,
+        )?;
         let request = self.require_request(&ids)?;
         self.decide(
             &ids,
             &request,
             ApprovalResponseDecisionV1::Deny,
-            responder,
-            authenticator,
+            authenticated,
             now,
         )
     }
@@ -439,44 +518,222 @@ impl TaskProposals<'_> {
         self.require_status(&ids)
     }
 
+    /// Issues the one permit for an approved proposal. Spending the approval
+    /// and starting the attempt are one transaction, after the responder, the
+    /// content, the expiry, the policy, the capability registration and the
+    /// task are checked again. A policy activated since the proposal was made
+    /// refuses the permit, and a denial by current policy always wins.
+    pub fn permit(
+        &mut self,
+        proposal_id: &ProposalId,
+        content_digest: &Digest,
+        responder: &TaskProposalResponder,
+        authenticator: &dyn TaskProposalAuthenticator,
+        now: EpochMillis,
+    ) -> Result<TaskProposalPermit, TaskProposalError> {
+        require_responder(responder, authenticator)?;
+        let ids = Ids::derive(proposal_id)?;
+        let request = self.require_request(&ids)?;
+        self.require_reported_content(&ids, content_digest)?;
+        match request.status {
+            ApprovalRequestStatus::Approved => {}
+            ApprovalRequestStatus::Pending => return Err(TaskProposalError::NotApproved),
+            ApprovalRequestStatus::Denied => return Err(TaskProposalError::AlreadyDecided),
+            ApprovalRequestStatus::Expired => return Err(TaskProposalError::Expired),
+        }
+        self.settle(&ids, now);
+        let (task_state, action) = self.action_step(&ids)?;
+        if action.step.status.as_str() != "PLANNED" {
+            return Err(TaskProposalError::AlreadyPermitted);
+        }
+        if now >= request.expires_at {
+            return Err(TaskProposalError::Expired);
+        }
+        match task_state {
+            TaskState::Ready => {}
+            TaskState::WaitingApproval => return Err(TaskProposalError::NotSettled),
+            _ => return Err(TaskProposalError::Refused),
+        }
+        let idempotency_key = action
+            .step
+            .idempotency_key
+            .clone()
+            .ok_or(TaskProposalError::Refused)?;
+
+        let (contract, snapshot) = self.snapshot()?;
+        let claimed = TaskProposal {
+            proposal_id: proposal_id.clone(),
+            operation: TaskProposalOperation::AddTask,
+            content_digest: content_digest.clone(),
+        };
+        let prepared = prepare(&contract, &snapshot, &ids, &claimed)?;
+        let evaluation = self.core.tasks.evaluate_prepared_action(&prepared)?;
+        // The grant satisfies a requirement for approval and nothing else.
+        if !matches!(evaluation.decision, PolicyDecision::RequireApproval(_))
+            || evaluation.evidence.policy_revision_id() != self.proposal_policy_revision(&ids)?
+        {
+            return Err(TaskProposalError::Refused);
+        }
+        let authority = ExecutionAuthority {
+            grant_id: &ids.grant,
+            policy_revision_id: evaluation.evidence.policy_revision_id(),
+            policy_rules_digest: evaluation.evidence.policy_rules_digest(),
+            capability_id: &contract.capability_id,
+            generation_id: prepared.generation_id(),
+        };
+        let actor_id = actor("serea-core")?;
+        let actor_version = version()?;
+        let context = host_context(&actor_id, &actor_version);
+        let owner = permit_owner()?;
+        match self.core.tasks.start_granted_step(
+            &authority,
+            ids.task.clone(),
+            ids.action.clone(),
+            owner,
+            now,
+            request.expires_at,
+            &context,
+        )? {
+            GrantConsumptionOutcome::Consumed { .. } => Ok(TaskProposalPermit {
+                proposal_id: proposal_id.clone(),
+                operation: TaskProposalOperation::AddTask,
+                content_digest: content_digest.clone(),
+                idempotency_key,
+                expires_at: request.expires_at,
+            }),
+            GrantConsumptionOutcome::AlreadyConsumed | GrantConsumptionOutcome::Exhausted => {
+                Err(TaskProposalError::AlreadyPermitted)
+            }
+            GrantConsumptionOutcome::Expired => Err(TaskProposalError::Expired),
+            GrantConsumptionOutcome::Revoked => Err(TaskProposalError::Refused),
+        }
+    }
+
+    /// Records what the device reports for a permitted proposal. It works after
+    /// a restart and after the expiry, because the write may already have
+    /// happened. Repeating a report changes nothing; a success and a failure
+    /// never replace each other; an unknown report never replaces either.
+    pub fn record_result(
+        &mut self,
+        proposal_id: &ProposalId,
+        content_digest: &Digest,
+        result: TaskProposalResult,
+        responder: &TaskProposalResponder,
+        authenticator: &dyn TaskProposalAuthenticator,
+        now: EpochMillis,
+    ) -> Result<TaskProposalStatus, TaskProposalError> {
+        require_responder(responder, authenticator)?;
+        let ids = Ids::derive(proposal_id)?;
+        let request = self.require_request(&ids)?;
+        self.require_reported_content(&ids, content_digest)?;
+        if request.status != ApprovalRequestStatus::Approved {
+            return Err(TaskProposalError::NotPermitted);
+        }
+        let (task_state, action) = self.action_step(&ids)?;
+        match action.step.status.as_str() {
+            "EXECUTING" => {}
+            "SUCCEEDED" | "FAILED" => return self.same_result(&ids, result),
+            _ => return Err(TaskProposalError::NotPermitted),
+        }
+        let actor_id = actor("serea-core")?;
+        let actor_version = version()?;
+        let context = host_context(&actor_id, &actor_version);
+        let owner = permit_owner()?;
+        let written = match result {
+            TaskProposalResult::Unknown => {
+                // Recovery may have recorded this already.
+                if task_state == TaskState::Executing {
+                    self.core
+                        .tasks
+                        .block(
+                            ids.task.clone(),
+                            TaskState::Executing,
+                            BlockedReason::new("NEEDS_RECONCILIATION")
+                                .map_err(|_| TaskProposalError::Refused)?,
+                            now,
+                            &context,
+                        )
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            TaskProposalResult::Succeeded => {
+                let receipt = receipt(&ids, &action, now)?;
+                self.core
+                    .tasks
+                    .record_reconciled_outcome(
+                        &ids.task,
+                        &ids.action,
+                        &owner,
+                        StepOutcome::Succeeded {
+                            result_json: APPLIED_RESULT,
+                            receipt: Some(&receipt),
+                        },
+                        now,
+                        &context,
+                    )
+                    .map(|_| ())
+            }
+            TaskProposalResult::Failed => {
+                let refused = |_| TaskProposalError::Refused;
+                let code = ErrorCode::new(NOT_APPLIED_CODE).map_err(refused)?;
+                let message = ErrorMessage::new(NOT_APPLIED_MESSAGE).map_err(refused)?;
+                let host_action = HostAction::new("NONE").map_err(refused)?;
+                let reason = FailureReason::new(NOT_APPLIED_CODE).map_err(refused)?;
+                self.core
+                    .tasks
+                    .record_reconciled_outcome(
+                        &ids.task,
+                        &ids.action,
+                        &owner,
+                        StepOutcome::Failed(StepFailure {
+                            kind: ActionErrorKind::ProviderError,
+                            code: &code,
+                            message: &message,
+                            retryable: false,
+                            host_action: &host_action,
+                            details_json: None,
+                            failure_reason: &reason,
+                        }),
+                        now,
+                        &context,
+                    )
+                    .map(|_| ())
+            }
+        };
+        match written {
+            Ok(()) => self.require_status(&ids),
+            // Another report may have been recorded in between.
+            Err(error) => match self.action_step(&ids)?.1.step.status.as_str() {
+                "SUCCEEDED" | "FAILED" => self.same_result(&ids, result),
+                _ => Err(error.into()),
+            },
+        }
+    }
+
+    fn same_result(
+        &self,
+        ids: &Ids,
+        reported: TaskProposalResult,
+    ) -> Result<TaskProposalStatus, TaskProposalError> {
+        let status = self.require_status(ids)?;
+        if reported == TaskProposalResult::Unknown || status.result == Some(reported) {
+            Ok(status)
+        } else {
+            Err(TaskProposalError::ResultConflict)
+        }
+    }
+
     fn decide(
         &mut self,
         ids: &Ids,
         request: &ApprovalRequestState,
         decision: ApprovalResponseDecisionV1,
-        responder: &TaskProposalResponder,
-        authenticator: &dyn TaskProposalAuthenticator,
+        authenticated: AuthenticatedApprovalResponseV1,
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let grant = decision == ApprovalResponseDecisionV1::Grant;
-        // Authentication comes first: an unverified caller learns nothing and
-        // changes nothing.
-        let candidate = ApprovalResponseCandidateV1::new(
-            ids.approval.clone(),
-            decision,
-            ApprovalPrincipalV1::User,
-            Some(responder.device_id.clone()),
-            Some(responder.session_id.clone()),
-            ApprovalAuthenticationStrengthV1::Session,
-            now,
-            None,
-            if grant {
-                vec![ids.action.clone()]
-            } else {
-                Vec::new()
-            },
-            grant.then_some(1),
-            None,
-        );
-        let authenticated = AuthenticatedApprovalResponseV1::authenticate(
-            candidate,
-            &Verifier {
-                responder,
-                authenticator,
-            },
-        )
-        .map_err(|_| TaskProposalError::NotAuthenticated)?;
-
         match request.status {
             ApprovalRequestStatus::Pending => {}
             ApprovalRequestStatus::Approved if grant => return self.settled(ids, now),
@@ -489,6 +746,9 @@ impl TaskProposals<'_> {
         if now >= request.expires_at {
             self.expire(&ids.proposal, now)?;
             return Err(TaskProposalError::Expired);
+        }
+        if grant && now >= approve_before(request)? {
+            return Err(TaskProposalError::TooLateToApprove);
         }
 
         let contract = Contract::build()?;
@@ -506,6 +766,7 @@ impl TaskProposals<'_> {
                 arguments_digest: self.stored_arguments_digest(ids)?,
                 raised_at: request.raised_at,
                 expires_at: request.expires_at,
+                policy_revision: self.proposal_policy_revision(ids)?,
             },
         )?;
         let facts = authenticated
@@ -587,6 +848,19 @@ impl TaskProposals<'_> {
         request: &ApprovalRequestState,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
         let task = self.core.store.load_task(&request.task_id)?;
+        let result = if request.status == ApprovalRequestStatus::Approved {
+            task.steps
+                .iter()
+                .filter(|item| item.step.kind == StepKind::Capability)
+                .find_map(|item| match item.step.status.as_str() {
+                    "EXECUTING" => Some(TaskProposalResult::Unknown),
+                    "SUCCEEDED" => Some(TaskProposalResult::Succeeded),
+                    "FAILED" => Some(TaskProposalResult::Failed),
+                    _ => None,
+                })
+        } else {
+            None
+        };
         Ok(TaskProposalStatus {
             state: match request.status {
                 ApprovalRequestStatus::Pending => TaskProposalState::Pending,
@@ -595,8 +869,10 @@ impl TaskProposals<'_> {
                 ApprovalRequestStatus::Expired => TaskProposalState::Expired,
             },
             expires_at: request.expires_at,
+            approve_before: approve_before(request)?,
             task_settled: request.status == ApprovalRequestStatus::Pending
                 || task.task.state != TaskState::WaitingApproval,
+            result,
         })
     }
 
@@ -612,14 +888,53 @@ impl TaskProposals<'_> {
         self.describe(&request)
     }
 
-    fn stored_arguments_digest(&self, ids: &Ids) -> Result<Digest, TaskProposalError> {
+    fn action_step(&self, ids: &Ids) -> Result<(TaskState, StepRecord), TaskProposalError> {
         let record: TaskRecord = self.core.tasks.load(ids.task.clone())?;
+        let state = record.task.state;
         record
             .steps
-            .iter()
+            .into_iter()
             .find(|item| item.step.step_id == ids.action)
-            .map(|item| item.step.input_digest.clone())
+            .map(|item| (state, item))
             .ok_or(TaskProposalError::Refused)
+    }
+
+    fn stored_arguments_digest(&self, ids: &Ids) -> Result<Digest, TaskProposalError> {
+        Ok(self.action_step(ids)?.1.step.input_digest.clone())
+    }
+
+    /// The policy revision that was active when the person was asked. It is
+    /// part of the approved scope, so it cannot be changed afterwards.
+    fn proposal_policy_revision(&self, ids: &Ids) -> Result<i64, TaskProposalError> {
+        self.core
+            .store
+            .approval_action_scope_json(&ids.approval, &ids.action)?
+            .and_then(|scope| serde_json::from_str::<Value>(&scope).ok())
+            .and_then(|scope| scope.get("policy_revision").and_then(Value::as_i64))
+            .ok_or(TaskProposalError::Refused)
+    }
+
+    /// Compares a digest the host names with the stored one. It does not depend
+    /// on the capability registry, so a result can be recorded after a change.
+    fn require_reported_content(
+        &self,
+        ids: &Ids,
+        content_digest: &Digest,
+    ) -> Result<(), TaskProposalError> {
+        let claimed = TaskProposal {
+            proposal_id: ids.proposal.clone(),
+            operation: TaskProposalOperation::AddTask,
+            content_digest: content_digest.clone(),
+        };
+        let digest = serde_json::to_string(&arguments_map(&claimed))
+            .ok()
+            .and_then(|text| digest_of(&text).ok())
+            .ok_or(TaskProposalError::Refused)?;
+        if self.stored_arguments_digest(ids)? == digest {
+            Ok(())
+        } else {
+            Err(TaskProposalError::DigestMismatch)
+        }
     }
 
     /// The stored action step commits to the proposal id, the operation and the
@@ -830,12 +1145,110 @@ impl ApprovalAuthenticationVerifier for Verifier<'_> {
     }
 }
 
+fn require_responder(
+    responder: &TaskProposalResponder,
+    authenticator: &dyn TaskProposalAuthenticator,
+) -> Result<(), TaskProposalError> {
+    if authenticator.verify(responder) {
+        Ok(())
+    } else {
+        Err(TaskProposalError::NotAuthenticated)
+    }
+}
+
+/// Runs before any lookup: an unverified caller learns nothing about which
+/// proposals exist or what they contain, and changes nothing.
+fn authenticate(
+    ids: &Ids,
+    decision: ApprovalResponseDecisionV1,
+    responder: &TaskProposalResponder,
+    authenticator: &dyn TaskProposalAuthenticator,
+    now: EpochMillis,
+) -> Result<AuthenticatedApprovalResponseV1, TaskProposalError> {
+    let grant = decision == ApprovalResponseDecisionV1::Grant;
+    let candidate = ApprovalResponseCandidateV1::new(
+        ids.approval.clone(),
+        decision,
+        ApprovalPrincipalV1::User,
+        Some(responder.device_id.clone()),
+        Some(responder.session_id.clone()),
+        ApprovalAuthenticationStrengthV1::Session,
+        now,
+        None,
+        if grant {
+            vec![ids.action.clone()]
+        } else {
+            Vec::new()
+        },
+        grant.then_some(1),
+        None,
+    );
+    AuthenticatedApprovalResponseV1::authenticate(
+        candidate,
+        &Verifier {
+            responder,
+            authenticator,
+        },
+    )
+    .map_err(|_| TaskProposalError::NotAuthenticated)
+}
+
+fn permit_owner() -> Result<LeaseOwner, TaskProposalError> {
+    LeaseOwner::new(PERMIT_OWNER).map_err(|_| TaskProposalError::Refused)
+}
+
+fn approve_before(request: &ApprovalRequestState) -> Result<EpochMillis, TaskProposalError> {
+    after(request.expires_at, -TASK_PROPOSAL_EXECUTION_WINDOW_MS)
+}
+
+fn host_context<'a>(actor_id: &'a ActorId, actor_version: &'a SemVer) -> TransitionContext<'a> {
+    TransitionContext {
+        actor_kind: ActorKind::Host,
+        actor_id,
+        actor_version,
+        causation_id: None,
+    }
+}
+
+/// Every field is a fixed string or an identity; no task content can reach it.
+fn receipt(
+    ids: &Ids,
+    action: &StepRecord,
+    now: EpochMillis,
+) -> Result<SideEffectReceipt, TaskProposalError> {
+    let refused = |_| TaskProposalError::Refused;
+    let body = ids
+        .proposal
+        .as_str()
+        .strip_prefix(ProposalId::PREFIX)
+        .ok_or(TaskProposalError::Refused)?;
+    Ok(SideEffectReceipt {
+        receipt_id: ReceiptId::new(format!("rcp_{body}")).map_err(refused)?,
+        capability_id: CapabilityId::new(TASK_PROPOSAL_CAPABILITY).map_err(refused)?,
+        idempotency_key: action
+            .step
+            .idempotency_key
+            .clone()
+            .ok_or(TaskProposalError::Refused)?,
+        // Names the device's own record of the write: its `proposal_receipts`
+        // row for this proposal.
+        provider_reference: Some(
+            ProviderReference::new(format!("proposal_receipts:{}", ids.proposal.as_str()))
+                .map_err(refused)?,
+        ),
+        effect_summary: EffectSummary::new(APPLIED_SUMMARY).map_err(refused)?,
+        observed_at: Timestamp::from_epoch_millis(now),
+        replay_safe: false,
+    })
+}
+
 struct RequestFacts {
     plan_revision: i64,
     generation_id: i64,
     arguments_digest: Digest,
     raised_at: EpochMillis,
     expires_at: EpochMillis,
+    policy_revision: i64,
 }
 
 /// The single builder for raising a request and for rebuilding it after a
@@ -851,6 +1264,7 @@ fn approval_request(
         facts.arguments_digest.clone(),
         json!({
             "operation": TaskProposalOperation::AddTask.wire_name(),
+            "policy_revision": facts.policy_revision,
             "proposal_id": ids.proposal.as_str(),
         }),
         DataClass::Personal,
@@ -884,7 +1298,7 @@ fn approval_request(
     .map_err(refused)
 }
 
-fn arguments(proposal: &TaskProposal) -> ClassifiedArgumentsV1 {
+fn arguments_map(proposal: &TaskProposal) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert(
         "content_digest".into(),
@@ -898,7 +1312,11 @@ fn arguments(proposal: &TaskProposal) -> ClassifiedArgumentsV1 {
         "proposal_id".into(),
         Value::String(proposal.proposal_id.as_str().to_owned()),
     );
-    ClassifiedArgumentsV1::new_trusted(map, DataClass::Personal)
+    map
+}
+
+fn arguments(proposal: &TaskProposal) -> ClassifiedArgumentsV1 {
+    ClassifiedArgumentsV1::new_trusted(arguments_map(proposal), DataClass::Personal)
 }
 
 fn prepare(

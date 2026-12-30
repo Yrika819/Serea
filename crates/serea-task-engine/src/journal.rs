@@ -124,7 +124,8 @@ impl TaskAuditParticipant for TaskJournal {
             | AuditOperation::Blocked
             | AuditOperation::DeviceSessionResumed
             | AuditOperation::InvariantFailed
-            | AuditOperation::RecoveryStateChanged => vec![],
+            | AuditOperation::RecoveryStateChanged
+            | AuditOperation::Reconciled => vec![],
             AuditOperation::RecoveryDecision => return Err(StoreError::AuditRejected),
         };
         if let Some(from) = facts.task_from().filter(|from| *from != facts.task_to()) {

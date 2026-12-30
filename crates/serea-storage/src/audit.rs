@@ -28,6 +28,8 @@ pub enum AuditOperation {
     Cancelled,
     RecoveryDecision,
     RecoveryStateChanged,
+    /// Task edges made while recording a device's report of a permitted step.
+    Reconciled,
 }
 
 /// Immutable facts from successful writes in an open operation savepoint.
@@ -541,7 +543,8 @@ impl TaskAuditParticipant for TestAudit {
             | AuditOperation::Blocked
             | AuditOperation::DeviceSessionResumed
             | AuditOperation::InvariantFailed
-            | AuditOperation::RecoveryStateChanged => vec![],
+            | AuditOperation::RecoveryStateChanged
+            | AuditOperation::Reconciled => vec![],
         };
         if facts.task_from.is_some_and(|from| from != facts.task_to) {
             rows.push(task(JournalKind::TaskStateChanged));

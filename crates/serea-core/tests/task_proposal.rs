@@ -1,13 +1,15 @@
-//! Stage 1 of the task-book line: proposal, decision and expiry. No provider is
-//! invoked and no task content exists anywhere in these tests' Core state.
+//! Stages 1 and 2 of the task-book line: proposal, decision, the one permit and
+//! the device's report. No provider is invoked and no task content exists
+//! anywhere in these tests' Core state.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serea_core::Core;
 use serea_core::task_proposal::{
-    TASK_PROPOSAL_LIFETIME_MS, TaskProposal, TaskProposalAuthenticator, TaskProposalError,
-    TaskProposalOperation, TaskProposalResponder, TaskProposalState,
+    TASK_PROPOSAL_EXECUTION_WINDOW_MS, TASK_PROPOSAL_LIFETIME_MS, TaskProposal,
+    TaskProposalAuthenticator, TaskProposalError, TaskProposalOperation, TaskProposalPermit,
+    TaskProposalResponder, TaskProposalResult, TaskProposalState,
 };
 use serea_event_bus::EventBus;
 use serea_protocol::{
@@ -538,7 +540,7 @@ fn durable_text_is_fixed_and_refusals_echo_no_input() {
     );
     assert_eq!(
         db.text("SELECT scope FROM approval_request_actions"),
-        r#"{"operation":"ADD_TASK","proposal_id":"prop_00000000000000000000000001"}"#
+        r#"{"operation":"ADD_TASK","policy_revision":1,"proposal_id":"prop_00000000000000000000000001"}"#
     );
     let refusal = core
         .task_proposals()
@@ -580,4 +582,711 @@ fn a_proposal_interrupted_before_its_request_is_completed_by_proposing_again() {
         assert_eq!(db.count("SELECT COUNT(*) FROM tasks"), 1);
         assert_eq!(db.count("SELECT COUNT(*) FROM approval_requests"), 1);
     }
+}
+
+/// The latest instant at which a proposal raised at offset 10 can be approved
+/// is one millisecond before this.
+const APPROVE_BEFORE: i64 = 10 + TASK_PROPOSAL_LIFETIME_MS - TASK_PROPOSAL_EXECUTION_WINDOW_MS;
+const DUE: i64 = 10 + TASK_PROPOSAL_LIFETIME_MS;
+
+fn approved(core: &mut Core, suffix: char, salted: &str) {
+    let mut port = core.task_proposals();
+    port.propose(&proposal(suffix, salted), at(10)).unwrap();
+    port.approve(
+        &id(suffix),
+        &digest(salted),
+        &responder(),
+        &Verified(true),
+        at(20),
+    )
+    .unwrap();
+}
+
+fn permit(
+    core: &mut Core,
+    suffix: char,
+    salted: &str,
+    offset: i64,
+) -> Result<TaskProposalPermit, TaskProposalError> {
+    core.task_proposals().permit(
+        &id(suffix),
+        &digest(salted),
+        &responder(),
+        &Verified(true),
+        at(offset),
+    )
+}
+
+fn report(
+    core: &mut Core,
+    suffix: char,
+    result: TaskProposalResult,
+    offset: i64,
+) -> Result<Option<TaskProposalResult>, TaskProposalError> {
+    core.task_proposals()
+        .record_result(
+            &id(suffix),
+            &digest("salt-a"),
+            result,
+            &responder(),
+            &Verified(true),
+            at(offset),
+        )
+        .map(|status| status.result)
+}
+
+fn result_of(core: &mut Core, suffix: char) -> Option<TaskProposalResult> {
+    core.task_proposals()
+        .status(&id(suffix))
+        .unwrap()
+        .unwrap()
+        .result
+}
+
+/// Grant uses, remaining uses and started action steps.
+fn spent(db: &Db) -> (i64, i64, i64) {
+    (
+        db.count("SELECT COUNT(*) FROM approval_grant_uses"),
+        db.count("SELECT COALESCE(SUM(uses_remaining),0) FROM approval_grants"),
+        db.count("SELECT COUNT(*) FROM task_steps WHERE kind='CAPABILITY' AND status<>'PLANNED'"),
+    )
+}
+
+#[test]
+fn a_permit_is_issued_once_and_names_only_what_the_device_needs() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    assert_eq!(result_of(&mut core, '1'), None);
+
+    assert!(matches!(
+        core.task_proposals().permit(
+            &id('1'),
+            &digest("salt-a"),
+            &responder(),
+            &Verified(false),
+            at(30)
+        ),
+        Err(TaskProposalError::NotAuthenticated)
+    ));
+    assert_eq!(spent(&db), (0, 1, 0));
+
+    let issued = permit(&mut core, '1', "salt-a", 40).unwrap();
+    assert_eq!(
+        issued,
+        TaskProposalPermit {
+            proposal_id: id('1'),
+            operation: TaskProposalOperation::AddTask,
+            content_digest: digest("salt-a"),
+            idempotency_key: serea_protocol::IdempotencyKey::new(
+                db.text("SELECT idempotency_key FROM task_steps WHERE kind='CAPABILITY'")
+            )
+            .unwrap(),
+            expires_at: at(DUE),
+        }
+    );
+    assert!(matches!(
+        permit(&mut core, '1', "salt-a", 50),
+        Err(TaskProposalError::AlreadyPermitted)
+    ));
+    assert_eq!(spent(&db), (1, 0, 1));
+    assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+    assert_eq!(
+        core.load_task(task_of('1')).unwrap().task.state,
+        TaskState::Executing
+    );
+}
+
+#[test]
+fn two_connections_asking_at_once_get_one_permit() {
+    for round in 0..8 {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        approved(&mut core, '1', "salt-a");
+        drop(core);
+
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes: Vec<bool> = std::thread::scope(|scope| {
+            let workers: Vec<_> = [1, 2]
+                .map(|generation| {
+                    let (db, barrier) = (&db, &barrier);
+                    scope.spawn(move || {
+                        let mut core = db.open(generation);
+                        barrier.wait();
+                        match permit(&mut core, '1', "salt-a", 30) {
+                            Ok(_) => true,
+                            Err(TaskProposalError::AlreadyPermitted) => false,
+                            Err(error) => panic!("round {round}: {error:?}"),
+                        }
+                    })
+                })
+                .into_iter()
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        assert_eq!(outcomes.iter().filter(|won| **won).count(), 1);
+        assert_eq!(spent(&db), (1, 0, 1));
+        assert_eq!(db.count("SELECT COUNT(*) FROM leases"), 1);
+    }
+}
+
+#[test]
+fn nothing_but_a_live_approval_of_the_same_content_is_permitted() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    let mut port = core.task_proposals();
+    for suffix in ['1', '2', '3', '4'] {
+        port.propose(&proposal(suffix, "salt-a"), at(10)).unwrap();
+    }
+    port.deny(&id('2'), &responder(), &Verified(true), at(20))
+        .unwrap();
+    port.expire(&id('3'), at(DUE)).unwrap();
+    port.approve(
+        &id('4'),
+        &digest("salt-a"),
+        &responder(),
+        &Verified(true),
+        at(21),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        permit(&mut core, '1', "salt-a", 30),
+        Err(TaskProposalError::NotApproved)
+    ));
+    assert!(matches!(
+        permit(&mut core, '2', "salt-a", 30),
+        Err(TaskProposalError::AlreadyDecided)
+    ));
+    assert!(matches!(
+        permit(&mut core, '3', "salt-a", 30),
+        Err(TaskProposalError::Expired)
+    ));
+    assert!(matches!(
+        permit(&mut core, '4', "salt-other", 30),
+        Err(TaskProposalError::DigestMismatch)
+    ));
+    assert!(matches!(
+        permit(&mut core, '4', "salt-a", DUE),
+        Err(TaskProposalError::Expired)
+    ));
+    assert!(matches!(
+        permit(&mut core, '5', "salt-a", 30),
+        Err(TaskProposalError::NotFound)
+    ));
+    assert_eq!(spent(&db), (0, 1, 0));
+    for suffix in ['1', '2', '3', '4'] {
+        assert_eq!(result_of(&mut core, suffix), None);
+    }
+}
+
+fn activate(db: &Db, decision: serea_policy::RuleDecision, name: &str) {
+    let store = Store::open(db.path(), &Fixed(START)).unwrap();
+    let rule =
+        serea_policy::PolicyRule::new(name, 100, true, Default::default(), decision).unwrap();
+    let revision = serea_policy::prepare_revision(
+        &store,
+        vec![rule],
+        at(25),
+        PolicyActorClass::Host,
+        ActorId::new("policy-host").unwrap(),
+        ReasonCode::new("POLICY_IMPORT").unwrap(),
+    )
+    .unwrap();
+    serea_policy::activate_revision(
+        &store,
+        &events(5),
+        &revision,
+        at(26),
+        SemVer::new("0.1.0").unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn any_policy_change_or_a_disabled_capability_refuses_the_permit() {
+    for (decision, name) in [
+        (
+            serea_policy::RuleDecision::Deny(serea_policy::DenyReason::PolicyRuleDenied),
+            "deny_everything",
+        ),
+        // Still asks for approval, but it is not the policy the person saw.
+        (serea_policy::RuleDecision::RequireApproval, "ask_again"),
+        (serea_policy::RuleDecision::Allow, "allow_everything"),
+    ] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        approved(&mut core, '1', "salt-a");
+        activate(&db, decision, name);
+        assert!(
+            matches!(
+                permit(&mut core, '1', "salt-a", 30),
+                Err(TaskProposalError::Refused)
+            ),
+            "{name}"
+        );
+        assert_eq!(spent(&db), (0, 1, 0), "{name}");
+    }
+
+    // A change between proposal and decision refuses the permit too, while the
+    // decision itself is still recorded.
+    let db = Db::new();
+    let mut core = enabled(&db);
+    core.task_proposals()
+        .propose(&proposal('1', "salt-a"), at(10))
+        .unwrap();
+    activate(
+        &db,
+        serea_policy::RuleDecision::RequireApproval,
+        "ask_again",
+    );
+    let status = core
+        .task_proposals()
+        .approve(
+            &id('1'),
+            &digest("salt-a"),
+            &responder(),
+            &Verified(true),
+            at(30),
+        )
+        .unwrap();
+    assert_eq!(status.state, TaskProposalState::Approved);
+    assert!(matches!(
+        permit(&mut core, '1', "salt-a", 40),
+        Err(TaskProposalError::Refused)
+    ));
+    assert_eq!(spent(&db), (0, 1, 0));
+
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    let store = Store::open(db.path(), &Fixed(START)).unwrap();
+    serea_capability::CapabilityRegistry::set_overlay(
+        &store,
+        &events(5),
+        serea_protocol::CapabilityId::new("device.tasks.create").unwrap(),
+        0,
+        serea_storage::CapabilityOverlayState::Disabled,
+        false,
+        at(25),
+    )
+    .unwrap();
+    assert!(permit(&mut core, '1', "salt-a", 30).is_err());
+    assert_eq!(spent(&db), (0, 1, 0));
+}
+
+#[test]
+fn approval_closes_while_ten_minutes_of_execution_remain() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    let mut port = core.task_proposals();
+    let proposed = port.propose(&proposal('1', "salt-a"), at(10)).unwrap();
+    port.propose(&proposal('2', "salt-a"), at(10)).unwrap();
+    assert_eq!(proposed.approve_before, at(APPROVE_BEFORE));
+    assert_eq!(proposed.expires_at, at(DUE));
+    for offset in [APPROVE_BEFORE, DUE - 1] {
+        assert!(matches!(
+            port.approve(
+                &id('1'),
+                &digest("salt-a"),
+                &responder(),
+                &Verified(true),
+                at(offset)
+            ),
+            Err(TaskProposalError::TooLateToApprove)
+        ));
+    }
+    assert_eq!(grants(&db), 0);
+    // Refusing is still possible, and so is expiring.
+    assert_eq!(
+        port.deny(&id('1'), &responder(), &Verified(true), at(APPROVE_BEFORE))
+            .unwrap()
+            .state,
+        TaskProposalState::Denied
+    );
+    port.approve(
+        &id('2'),
+        &digest("salt-a"),
+        &responder(),
+        &Verified(true),
+        at(APPROVE_BEFORE - 1),
+    )
+    .unwrap();
+    let issued = permit(&mut core, '2', "salt-a", APPROVE_BEFORE - 1).unwrap();
+    assert!(
+        issued.expires_at.get() - at(APPROVE_BEFORE - 1).get() >= TASK_PROPOSAL_EXECUTION_WINDOW_MS
+    );
+}
+
+#[test]
+fn a_failure_inside_the_permit_transaction_spends_nothing() {
+    for (table, event) in [
+        (
+            "approval_grant_uses",
+            "BEFORE INSERT ON approval_grant_uses",
+        ),
+        ("leases", "BEFORE INSERT ON leases"),
+        (
+            "attempt",
+            "BEFORE UPDATE OF status ON task_steps WHEN NEW.status='EXECUTING'",
+        ),
+    ] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        approved(&mut core, '1', "salt-a");
+        let fault = rusqlite::Connection::open(db.path()).unwrap();
+        fault
+            .execute_batch(&format!(
+                "CREATE TRIGGER injected {event}
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ))
+            .unwrap();
+        permit(&mut core, '1', "salt-a", 30).unwrap_err();
+        assert_eq!(spent(&db), (0, 1, 0), "{table}");
+        assert_eq!(db.count("SELECT COUNT(*) FROM leases"), 0, "{table}");
+        assert_eq!(result_of(&mut core, '1'), None, "{table}");
+        assert_eq!(
+            core.load_task(task_of('1')).unwrap().task.state,
+            TaskState::Ready,
+            "{table}"
+        );
+        fault.execute_batch("DROP TRIGGER injected").unwrap();
+        permit(&mut core, '1', "salt-a", 40).unwrap();
+        assert_eq!(spent(&db), (1, 0, 1), "{table}");
+    }
+}
+
+#[test]
+fn a_crash_after_the_permit_never_reissues_it_and_the_result_arrives_late() {
+    for (result, task) in [
+        (TaskProposalResult::Succeeded, TaskState::Completed),
+        (TaskProposalResult::Failed, TaskState::Failed),
+    ] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        approved(&mut core, '1', "salt-a");
+        permit(&mut core, '1', "salt-a", 30).unwrap();
+        drop(core);
+
+        // Restart before the expiry, then after it.
+        for (generation, offset) in [(1, 100), (2, DUE + 100)] {
+            let mut core = db.open(generation);
+            let recovered = core.recover(at(offset), "restart").unwrap();
+            assert_eq!(recovered.task_recovery.invariant_violations, 0);
+            assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+            assert!(matches!(
+                permit(&mut core, '1', "salt-a", offset + 1),
+                Err(TaskProposalError::AlreadyPermitted)
+            ));
+            assert_eq!(spent(&db), (1, 0, 1));
+        }
+        let mut core = db.open(3);
+        assert_eq!(
+            core.load_task(task_of('1')).unwrap().task.state,
+            TaskState::Blocked
+        );
+        assert_eq!(
+            report(&mut core, '1', result, DUE + 200).unwrap(),
+            Some(result)
+        );
+        assert_eq!(core.load_task(task_of('1')).unwrap().task.state, task);
+        drop(core);
+
+        let mut core = db.open(4);
+        let recovered = core.recover(at(DUE + 300), "restart-again").unwrap();
+        assert_eq!(recovered.task_recovery.invariant_violations, 0);
+        assert_eq!(result_of(&mut core, '1'), Some(result));
+        assert_eq!(core.load_task(task_of('1')).unwrap().task.state, task);
+        assert_eq!(spent(&db), (1, 0, 1));
+    }
+}
+
+#[test]
+fn repeated_reports_agree_and_contradictions_are_refused() {
+    use TaskProposalResult::{Failed, Succeeded, Unknown};
+    for (first, opposite) in [(Succeeded, Failed), (Failed, Succeeded)] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        approved(&mut core, '1', "salt-a");
+        assert!(matches!(
+            report(&mut core, '1', first, 25),
+            Err(TaskProposalError::NotPermitted)
+        ));
+        permit(&mut core, '1', "salt-a", 30).unwrap();
+        for offset in [40, 41] {
+            assert_eq!(
+                report(&mut core, '1', Unknown, offset).unwrap(),
+                Some(Unknown)
+            );
+        }
+        assert_eq!(
+            core.load_task(task_of('1')).unwrap().task.state,
+            TaskState::Blocked
+        );
+        assert!(matches!(
+            core.task_proposals().record_result(
+                &id('1'),
+                &digest("salt-a"),
+                first,
+                &responder(),
+                &Verified(false),
+                at(42)
+            ),
+            Err(TaskProposalError::NotAuthenticated)
+        ));
+        assert!(matches!(
+            core.task_proposals().record_result(
+                &id('1'),
+                &digest("salt-other"),
+                first,
+                &responder(),
+                &Verified(true),
+                at(43)
+            ),
+            Err(TaskProposalError::DigestMismatch)
+        ));
+        assert_eq!(result_of(&mut core, '1'), Some(Unknown));
+
+        assert_eq!(report(&mut core, '1', first, 50).unwrap(), Some(first));
+        let recorded = db.count("SELECT COUNT(*) FROM task_journal");
+        assert_eq!(report(&mut core, '1', first, 51).unwrap(), Some(first));
+        assert_eq!(report(&mut core, '1', Unknown, 52).unwrap(), Some(first));
+        assert!(matches!(
+            report(&mut core, '1', opposite, 53),
+            Err(TaskProposalError::ResultConflict)
+        ));
+        assert_eq!(db.count("SELECT COUNT(*) FROM task_journal"), recorded);
+        assert_eq!(result_of(&mut core, '1'), Some(first));
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM side_effect_receipts"),
+            i64::from(first == Succeeded)
+        );
+    }
+}
+
+/// Every text and blob value of every table, one line each.
+fn dump(db: &Db) -> Vec<(String, String)> {
+    use rusqlite::types::ValueRef;
+    let connection = rusqlite::Connection::open(db.path()).unwrap();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut values = Vec::new();
+    for table in tables {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .unwrap();
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for column in 0..columns {
+                if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(column).unwrap()
+                {
+                    values.push((table.clone(), String::from_utf8_lossy(bytes).into_owned()));
+                }
+            }
+        }
+    }
+    values
+}
+
+#[test]
+fn receipts_errors_and_events_hold_only_fixed_text() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    approved(&mut core, '2', "salt-a");
+    permit(&mut core, '1', "salt-a", 30).unwrap();
+    permit(&mut core, '2', "salt-a", 31).unwrap();
+    report(&mut core, '1', TaskProposalResult::Succeeded, 40).unwrap();
+    report(&mut core, '2', TaskProposalResult::Failed, 41).unwrap();
+
+    assert_eq!(
+        db.text("SELECT effect_summary FROM side_effect_receipts"),
+        "Added one task to the task book"
+    );
+    assert_eq!(
+        db.text("SELECT provider_reference FROM side_effect_receipts"),
+        format!("proposal_receipts:{}", id('1').as_str())
+    );
+    assert_eq!(
+        db.text("SELECT error_message FROM task_steps WHERE error_message IS NOT NULL"),
+        "The device confirmed that nothing was written"
+    );
+    // The salted digest stays in the stored arguments and nowhere else.
+    let secret = digest("salt-a");
+    let holders: std::collections::BTreeSet<String> = dump(&db)
+        .into_iter()
+        .filter(|(_, value)| value.contains(secret.as_str()))
+        .map(|(table, _)| table)
+        .collect();
+    assert_eq!(
+        holders.into_iter().collect::<Vec<_>>(),
+        ["blobs"],
+        "digest appears only in the stored arguments"
+    );
+    let refusal = report(&mut core, '1', TaskProposalResult::Failed, 50).unwrap_err();
+    for rendered in [refusal.to_string(), format!("{refusal:?}")] {
+        assert!(!rendered.contains("prop_"), "{rendered}");
+        assert!(!rendered.contains("sha256:"), "{rendered}");
+    }
+}
+
+#[test]
+fn a_decision_recorded_before_the_task_followed_survives_a_restart() {
+    for (decision, state, task) in [
+        ("approve", TaskProposalState::Approved, TaskState::Ready),
+        ("deny", TaskProposalState::Denied, TaskState::Failed),
+        ("expire", TaskProposalState::Expired, TaskState::Failed),
+    ] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        core.task_proposals()
+            .propose(&proposal('1', "salt-a"), at(10))
+            .unwrap();
+        // Another consumer holds the wake stream, as if the process died right
+        // after the decision was written.
+        let other = Scheduler::new(
+            Store::open(db.path(), &Fixed(START)).unwrap(),
+            TaskEngine::new(Store::open(db.path(), &Fixed(START)).unwrap(), events(7)),
+            events(7),
+        );
+        let decided_at = if decision == "expire" { DUE } else { 20 };
+        other
+            .claim_event_consumer("other", at(decided_at - 5), at(decided_at + 60_000))
+            .unwrap();
+        let mut port = core.task_proposals();
+        let recorded = match decision {
+            "approve" => port.approve(
+                &id('1'),
+                &digest("salt-a"),
+                &responder(),
+                &Verified(true),
+                at(decided_at),
+            ),
+            "deny" => port.deny(&id('1'), &responder(), &Verified(true), at(decided_at)),
+            _ => port.expire(&id('1'), at(decided_at)),
+        }
+        .unwrap();
+        assert_eq!(recorded.state, state, "{decision}");
+        assert!(!recorded.task_settled, "{decision}");
+        drop(other);
+        drop(core);
+
+        let later = decided_at + 120_000;
+        let mut core = db.open(1);
+        let recovered = core.recover(at(later), "after-crash").unwrap();
+        assert_eq!(
+            recovered.task_recovery.invariant_violations, 0,
+            "{decision}"
+        );
+        let mut port = core.task_proposals();
+        let repeated = match decision {
+            "approve" => port.approve(
+                &id('1'),
+                &digest("salt-a"),
+                &responder(),
+                &Verified(true),
+                at(later + 1),
+            ),
+            "deny" => port.deny(&id('1'), &responder(), &Verified(true), at(later + 1)),
+            _ => port.expire(&id('1'), at(later + 1)),
+        }
+        .unwrap();
+        assert_eq!(repeated.state, state, "{decision}");
+        assert!(repeated.task_settled, "{decision}");
+        assert_eq!(
+            core.load_task(task_of('1')).unwrap().task.state,
+            task,
+            "{decision}"
+        );
+        let recovered = core.recover(at(later + 2), "again").unwrap();
+        assert_eq!(
+            recovered.task_recovery.invariant_violations, 0,
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn a_permit_first_applies_an_unreflected_decision_or_refuses() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    core.task_proposals()
+        .propose(&proposal('1', "salt-a"), at(10))
+        .unwrap();
+    let other = Scheduler::new(
+        Store::open(db.path(), &Fixed(START)).unwrap(),
+        TaskEngine::new(Store::open(db.path(), &Fixed(START)).unwrap(), events(7)),
+        events(7),
+    );
+    let lease = other
+        .claim_event_consumer("other", at(15), at(60_000))
+        .unwrap();
+    core.task_proposals()
+        .approve(
+            &id('1'),
+            &digest("salt-a"),
+            &responder(),
+            &Verified(true),
+            at(20),
+        )
+        .unwrap();
+
+    assert!(matches!(
+        permit(&mut core, '1', "salt-a", 30),
+        Err(TaskProposalError::NotSettled)
+    ));
+    assert_eq!(spent(&db), (0, 1, 0));
+    other.release_event_consumer(&lease).unwrap();
+    permit(&mut core, '1', "salt-a", 40).unwrap();
+    assert_eq!(spent(&db), (1, 0, 1));
+}
+
+#[test]
+fn a_reported_unknown_survives_a_restart_and_can_still_be_settled() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    permit(&mut core, '1', "salt-a", 30).unwrap();
+    report(&mut core, '1', TaskProposalResult::Unknown, 40).unwrap();
+    drop(core);
+
+    let mut core = db.open(1);
+    let recovered = core.recover(at(DUE + 100), "restart").unwrap();
+    assert_eq!(recovered.task_recovery.invariant_violations, 0);
+    assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+    assert_eq!(
+        report(&mut core, '1', TaskProposalResult::Succeeded, DUE + 200).unwrap(),
+        Some(TaskProposalResult::Succeeded)
+    );
+    assert_eq!(
+        core.load_task(task_of('1')).unwrap().task.state,
+        TaskState::Completed
+    );
+}
+
+#[test]
+fn a_report_never_settles_a_lease_the_permit_did_not_take() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    permit(&mut core, '1', "salt-a", 30).unwrap();
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(
+            "UPDATE leases SET owner='another-worker';
+             UPDATE task_steps SET lease_owner='another-worker' WHERE lease_owner IS NOT NULL;",
+        )
+        .unwrap();
+    report(&mut core, '1', TaskProposalResult::Succeeded, 40).unwrap_err();
+    assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+    assert_eq!(db.count("SELECT COUNT(*) FROM side_effect_receipts"), 0);
 }

@@ -86,7 +86,7 @@ class SyntheticNativeProcessDeathWiringTest(unittest.TestCase):
         harness = (ROOT / 'tools/run_android_process_death_harness.sh').read_text()
         self.assertIn('LONG_HISTORY_MESSAGES = 200', receiver)
         self.assertIn('verifySyntheticLongHistories(context, repository, token)', receiver)
-        self.assertIn('verifySyntheticLongHistoryViewModel(repository, token)', receiver)
+        self.assertIn('verifySyntheticLongHistoryViewModel(repository, token, stage)', receiver)
         self.assertIn('viewModel.viewModelScope.cancel()', receiver)
         self.assertNotIn('store.put(', receiver)
         self.assertIn('adb shell am force-stop "$package"', harness)

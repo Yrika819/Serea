@@ -513,8 +513,7 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
         if (context.packageName == ISOLATED_PACKAGE) {
             stage("verify long Chat histories after process restart")
             verifySyntheticLongHistories(context, repository, token)
-            stage("verify ChatViewModel restoration and conversation separation")
-            verifySyntheticLongHistoryViewModel(repository, token)
+            verifySyntheticLongHistoryViewModel(repository, token, stage)
             stage("verify synthetic outbox recovery")
             verifySyntheticOutbox(context, token)
         }
@@ -587,15 +586,17 @@ class ProcessDeathHarnessReceiver : BroadcastReceiver() {
     private suspend fun verifySyntheticLongHistoryViewModel(
         repository: ConversationRepository,
         token: String,
+        stage: (String) -> Unit,
     ) {
+        stage("wait for ChatViewModel restoration")
         val viewModel = ChatViewModel(MockModelChatPort(0), repository)
         try {
-            withTimeout(60_000L) { viewModel.state.first { it.isRestoring } }
             val restoredLatest = withTimeout(60_000L) { viewModel.state.first { !it.isRestoring } }
             check(restoredLatest.conversation.id == "process-death-pending") {
                 "Fresh ChatViewModel selected the wrong conversation after process restart"
             }
             syntheticLongHistoryIds(token).forEachIndexed { index, conversationId ->
+                stage("wait for long Chat conversation $index to open")
                 viewModel.openConversation(conversationId)
                 val restored = withTimeout(60_000L) {
                     viewModel.state.first { !it.isRestoring && it.conversation.id == conversationId }

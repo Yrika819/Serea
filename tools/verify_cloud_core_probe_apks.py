@@ -18,6 +18,8 @@ REQUIRED_METHODS = (
     ("Lapp/serea/android/core/EmbeddedCoreNativeRaceTest;", "cancellationLifecycleRaces"),
     ("Lapp/serea/android/tasks/EmbeddedCoreTaskProposalIntegrationTest;",
      "approvedProposalIsAddedOnceAndRecordedThroughRealCore"),
+    ("Lapp/serea/android/tasks/EmbeddedCoreTaskProposalIntegrationTest;",
+     "aProposalFromTheChatIsAddedOnceAfterReviewThroughRealCore"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",
      "inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification"),
     ("Lapp/serea/android/tasks/TaskDeadlineReminderOsIntegrationTest;",

@@ -264,6 +264,7 @@ jobs:
             emulator_memory_mb: 6144
           - case_name: task-proposal-core-gate
             test_method: app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore
+            followup_method: app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#aProposalFromTheChatIsAddedOnceAfterReviewThroughRealCore
             mode: instrumentation
           - case_name: task-reminder-os-delivery
             test_method: app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification
@@ -389,6 +390,7 @@ jobs:
         env:
           SEREA_DISPOSABLE_CI_EMULATOR: '1'
           SEREA_CLOUD_CORE_METHOD: ${{ matrix.test_method }}
+          SEREA_CLOUD_CORE_FOLLOWUP_METHOD: ${{ matrix.followup_method }}
           SEREA_CLOUD_PROBE_MODE: ${{ matrix.mode }}
           SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE: ${{ matrix.expected_page_size || 4096 }}
           SEREA_CLOUD_PROBE_EVIDENCE_DIR: ${{ github.workspace }}/android/app/build/outputs/c09c-cloud-core/runtime-evidence

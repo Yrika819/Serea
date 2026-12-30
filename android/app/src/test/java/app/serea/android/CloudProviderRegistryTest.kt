@@ -774,7 +774,7 @@ class CloudProviderRegistryTest {
         }
     }
 
-    private class MemoryUsageDao : UsageDao {
+    internal class MemoryUsageDao : UsageDao {
         private val windows = mutableMapOf<String, UsageWindowRow>()
         private val reservations = mutableMapOf<String, UsageReservationRow>()
         private val ledgers = mutableMapOf<String, ModelUsageLedgerRow>()

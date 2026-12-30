@@ -292,6 +292,144 @@ impl Tx<'_> {
         self.outcome_savepoint(|tx| tx.commit_outcome_in(&guard, outcome, now, context))
     }
 
+    /// Records what a device reports for a step whose grant use is already
+    /// durable, after the worker that started it may be gone. It accepts only
+    /// the single open step of a task that is executing, or that was blocked
+    /// as `NEEDS_RECONCILIATION`, whose lease is held in the name of
+    /// `report_owner`: a lease taken by any other worker is never touched.
+    /// It then runs the ordinary fenced outcome write on that lease. A success
+    /// also completes the task: the device's report is its verification.
+    pub fn commit_reconciled_outcome(
+        &mut self,
+        task_id: &TaskId,
+        step_id: &StepId,
+        report_owner: &LeaseOwner,
+        outcome: StepOutcome<'_>,
+        now: EpochMillis,
+        context: &TransitionContext<'_>,
+    ) -> Result<StepCommit, StoreError> {
+        self.require_audit()?;
+        self.outcome_savepoint(|tx| {
+            tx.reconcile_in(task_id, step_id, report_owner, outcome, now, context)
+        })
+    }
+
+    fn reconcile_in(
+        &mut self,
+        task_id: &TaskId,
+        step_id: &StepId,
+        report_owner: &LeaseOwner,
+        outcome: StepOutcome<'_>,
+        now: EpochMillis,
+        context: &TransitionContext<'_>,
+    ) -> Result<StepCommit, StoreError> {
+        let row: Option<(String, Option<String>, u8, i64, u32)> = self
+            .inner
+            .query_row(
+                "SELECT t.state,t.blocked_reason,t.data_class_rank,t.updated_at_ms,l.generation
+                   FROM task_steps s
+                   JOIN tasks t ON t.task_id=s.task_id
+                   JOIN leases l ON l.step_id=s.step_id AND l.generation=s.lease_generation
+                  WHERE s.step_id=?1 AND s.task_id=?2 AND s.status='EXECUTING' AND l.owner=?3
+                    AND EXISTS(SELECT 1 FROM approval_grant_uses u
+                                WHERE u.step_id=s.step_id AND u.task_id=s.task_id)
+                    AND NOT EXISTS(SELECT 1 FROM task_steps p WHERE p.task_id=s.task_id
+                                    AND p.step_id<>s.step_id AND p.status<>'SUCCEEDED')",
+                rusqlite::params![step_id.as_str(), task_id.as_str(), report_owner.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (state, blocked, rank, updated, generation) = row.ok_or(StoreError::LeaseFenced)?;
+        let class = match rank {
+            0 => DataClass::Public,
+            1 => DataClass::Personal,
+            _ => return Err(StoreError::ClassRefused),
+        };
+        if now.get() < updated {
+            return Err(StoreError::InvalidLeaseInterval);
+        }
+        match (state.as_str(), blocked.as_deref()) {
+            ("EXECUTING", None) => {}
+            ("BLOCKED", Some("NEEDS_RECONCILIATION")) => {
+                for (from, to) in [
+                    (TaskState::Blocked, TaskState::Ready),
+                    (TaskState::Ready, TaskState::Executing),
+                ] {
+                    self.reconciled_edge(task_id, from, to, class, None, now, context)?;
+                }
+            }
+            _ => return Err(StoreError::IllegalTaskTransition),
+        }
+        // Recovery closes an expired lease. It is reopened only inside this
+        // transaction, and the outcome write below closes it again.
+        self.inner.execute(
+            "UPDATE leases SET released_at_ms=NULL WHERE step_id=?1 AND generation=?2",
+            rusqlite::params![step_id.as_str(), generation],
+        )?;
+        let guard = LeaseGuard {
+            task_id: task_id.clone(),
+            step_id: step_id.clone(),
+            owner: report_owner.clone(),
+            generation: std::num::NonZeroU32::new(generation).ok_or(StoreError::CorruptRow)?,
+            origin: self.origin.clone(),
+        };
+        let commit = self.commit_outcome_in(&guard, outcome, now, context)?;
+        if commit.task_state != TaskState::Verifying {
+            return Ok(commit);
+        }
+        let result = commit.result.as_ref().map(|blob| blob.digest().clone());
+        self.reconciled_edge(
+            task_id,
+            TaskState::Verifying,
+            TaskState::Completed,
+            class,
+            result,
+            now,
+            context,
+        )?;
+        Ok(StepCommit {
+            task_state: TaskState::Completed,
+            ..commit
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconciled_edge(
+        &mut self,
+        task_id: &TaskId,
+        from: TaskState,
+        to: TaskState,
+        class: DataClass,
+        result: Option<serea_protocol::Digest>,
+        now: EpochMillis,
+        context: &TransitionContext<'_>,
+    ) -> Result<(), StoreError> {
+        one(
+            self.inner.execute(
+                "UPDATE tasks SET state=?1,blocked_reason=NULL,updated_at_ms=?2
+                  WHERE task_id=?3 AND state=?4 AND updated_at_ms<=?2",
+                rusqlite::params![
+                    to.wire_name(),
+                    now.get(),
+                    task_id.as_str(),
+                    from.wire_name()
+                ],
+            )?,
+            StoreError::LeaseFenced,
+        )?;
+        let mut facts = DurableTransition::task(
+            AuditOperation::Reconciled,
+            task_id,
+            Some(from),
+            to,
+            class,
+            now,
+            context,
+        );
+        facts.result = result;
+        self.record_transition(&facts)
+    }
+
     fn commit_outcome_in(
         &mut self,
         guard: &LeaseGuard,

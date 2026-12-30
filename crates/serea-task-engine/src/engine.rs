@@ -4,13 +4,23 @@ use crate::{
 };
 use serea_event_bus::{ApprovalLifecycleKindV1, EventBus};
 use serea_protocol::{
-    ActorId, ActorKind, AssistantTask, BlockedReason, DeviceId, EpochMillis, LeaseOwner, StepId,
-    TaskId, TaskKind, TaskOriginKind, TaskState, Timestamp,
+    ActorId, ActorKind, AssistantTask, BlockedReason, CapabilityId, DeviceId, Digest, EpochMillis,
+    GrantId, LeaseOwner, StepId, TaskId, TaskKind, TaskOriginKind, TaskState, Timestamp,
 };
 use serea_storage::{
     ApprovalLifecycleWake, ApprovalWakeApplyOutcome, DeviceSessionResumeWake, EventDraft,
-    PlanWrite, ScheduleOccurrenceLease, StepInput, Store, StoreError,
+    GrantConsumptionOutcome, PlanWrite, ScheduleOccurrenceLease, StepInput, Store, StoreError,
 };
+
+/// The live facts an approved step was checked against. Starting the step
+/// refuses if any of them has changed.
+pub struct ExecutionAuthority<'a> {
+    pub grant_id: &'a GrantId,
+    pub policy_revision_id: i64,
+    pub policy_rules_digest: &'a Digest,
+    pub capability_id: &'a CapabilityId,
+    pub generation_id: i64,
+}
 
 /// Owns lifecycle orchestration, not identifier entropy, clocks or effect execution.
 /// A successful mutation result is published only after the outer commit succeeds.
@@ -857,6 +867,58 @@ impl TaskEngine {
         self.store
             .transact_with_participants(&TaskJournal, &self.event_bus, |tx| {
                 tx.begin_attempt(guard, now, context)
+            })
+            .map_err(EngineError::from)
+    }
+
+    /// Spends one grant use and starts the step's attempt in one transaction.
+    /// Anything but `Consumed` writes nothing. The lease stays with the durable
+    /// record; its result is recorded by [`Self::record_reconciled_outcome`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_granted_step(
+        &mut self,
+        authority: &ExecutionAuthority<'_>,
+        task_id: TaskId,
+        step_id: StepId,
+        owner: LeaseOwner,
+        now: EpochMillis,
+        expires_at: EpochMillis,
+        context: &TransitionContext<'_>,
+    ) -> Result<GrantConsumptionOutcome, EngineError> {
+        self.store
+            .transact_with_participants(&TaskJournal, &self.event_bus, |tx| {
+                tx.require_execution_authority(
+                    authority.policy_revision_id,
+                    authority.policy_rules_digest,
+                    authority.capability_id,
+                    authority.generation_id,
+                )?;
+                let consumed = tx.consume_grant_use(authority.grant_id, &task_id, &step_id, now)?;
+                if matches!(consumed, GrantConsumptionOutcome::Consumed { .. }) {
+                    let guard = tx
+                        .acquire_audited(task_id, step_id, owner, None, now, expires_at, context)?;
+                    tx.begin_attempt(&guard, now, context)?;
+                }
+                Ok(consumed)
+            })
+            .map_err(EngineError::from)
+    }
+
+    /// Records a device's report for a step started by
+    /// [`Self::start_granted_step`] under the same `owner`, with or without
+    /// the original worker.
+    pub fn record_reconciled_outcome(
+        &mut self,
+        task_id: &TaskId,
+        step_id: &StepId,
+        owner: &LeaseOwner,
+        outcome: StepOutcome<'_>,
+        now: EpochMillis,
+        context: &TransitionContext<'_>,
+    ) -> Result<StepCommit, EngineError> {
+        self.store
+            .transact_with_participants(&TaskJournal, &self.event_bus, |tx| {
+                tx.commit_reconciled_outcome(task_id, step_id, owner, outcome, now, context)
             })
             .map_err(EngineError::from)
     }

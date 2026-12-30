@@ -335,6 +335,26 @@ impl Store {
         self.transact(|tx| tx.approval_request_state(approval_id))
     }
 
+    /// Reads the immutable canonical scope a person was asked to approve for
+    /// one action.
+    pub fn approval_action_scope_json(
+        &self,
+        approval_id: &ApprovalId,
+        step_id: &StepId,
+    ) -> Result<Option<String>, StoreError> {
+        self.transact(|tx| {
+            Ok(tx
+                .inner
+                .query_row(
+                    "SELECT scope FROM approval_request_actions
+                      WHERE approval_id=?1 AND step_id=?2",
+                    params![approval_id.as_str(), step_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Applies one previously authenticated response to durable request state.
     pub fn respond_to_approval(
         &self,
@@ -386,6 +406,48 @@ impl Store {
 }
 
 impl Tx<'_> {
+    /// Refuses unless the policy revision, registry generation and capability
+    /// overlay a caller decided on are still the live ones. Join it with a
+    /// grant use so none of them can change in between.
+    pub fn require_execution_authority(
+        &mut self,
+        policy_revision_id: i64,
+        policy_rules_digest: &Digest,
+        capability_id: &CapabilityId,
+        generation_id: i64,
+    ) -> Result<(), StoreError> {
+        self.ensure_active()?;
+        let policy: bool = self.inner.query_row(
+            "SELECT EXISTS(SELECT 1 FROM policy_state p JOIN policy_revisions r
+                 ON r.revision_id=p.active_revision_id
+              WHERE p.singleton=1 AND p.active_revision_id=?1 AND r.rules_digest=?2)",
+            params![policy_revision_id, policy_rules_digest.as_str()],
+            |row| row.get(0),
+        )?;
+        if !policy {
+            return Err(StoreError::InvalidPolicyRevision);
+        }
+        let generation: bool = self.inner.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capability_registry_state
+              WHERE singleton=1 AND active_generation_id=?1)",
+            [generation_id],
+            |row| row.get(0),
+        )?;
+        if !generation {
+            return Err(StoreError::RegistryGenerationNotActive);
+        }
+        let disabled: bool = self.inner.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capability_overlays
+              WHERE capability_id=?1 AND availability_state<>'ENABLED')",
+            [capability_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if disabled {
+            return Err(StoreError::RegistryCapabilityUnavailable);
+        }
+        Ok(())
+    }
+
     /// Transaction-joinable form of [`Store::approval_request_state`].
     pub fn approval_request_state(
         &mut self,

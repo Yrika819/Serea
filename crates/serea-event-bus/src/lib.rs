@@ -1524,7 +1524,8 @@ fn task_event_kind(facts: &DurableTransition) -> Option<EventKind> {
         AuditOperation::AttemptStarted
         | AuditOperation::StepSucceeded
         | AuditOperation::StepFailed
-        | AuditOperation::RecoveryStateChanged => {
+        | AuditOperation::RecoveryStateChanged
+        | AuditOperation::Reconciled => {
             if to == TaskState::Blocked {
                 Some(EventKind::TaskBlocked)
             } else if to == TaskState::Failed {

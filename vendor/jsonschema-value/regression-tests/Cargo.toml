@@ -14,7 +14,7 @@ arbitrary-precision = ["jsonschema-value/arbitrary-precision"]
 
 [dependencies]
 jsonschema-value = { path = ".." }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [patch.crates-io]
 serde_json = { path = "../../serde_json" }

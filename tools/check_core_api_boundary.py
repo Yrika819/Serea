@@ -26,6 +26,12 @@ edition = "2021"
 """
         manifest += f'serea-core = {{ path = "{ROOT / "crates/serea-core"}" }}\n'
         manifest += f'serea-protocol = {{ path = "{ROOT / "crates/serea-protocol"}" }}\n'
+        # A patch applies only to the workspace that declares it. The consumer is
+        # outside ours, so repeat the vendored sources it needs: jsonschema does
+        # not compile against the published serde_json the workspace pins.
+        manifest += "\n[patch.crates-io]\n"
+        for crate in ("serde_json", "jsonschema-value"):
+            manifest += f'{crate} = {{ path = "{ROOT / "vendor" / crate}" }}\n'
         (consumer / "Cargo.toml").write_text(manifest)
         (consumer / "src/main.rs").write_text(
             """use serea_core::Core;

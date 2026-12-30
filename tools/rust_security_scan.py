@@ -21,10 +21,10 @@ LOCKFILES = [
 ]
 VENDORS = {
     "vendor/serde_json": {
-        "version": "1.0.151",
-        "upstream_revision": "de8500740cdcabffb9734f503e4889def823cf10",
-        "modified_rust": ["src/number.rs", "src/raw.rs", "src/value/de.rs"],
-        "source_tree_sha256": "c747734a4921784666fc0b41a3cd68cd6719b2c5217bcbdd1d8f5e696a77005f",
+        "version": "1.0.157",
+        "upstream_revision": "fb0e0849a5f39efdf2847519d762fd130ec9f290",
+        "modified_rust": ["src/de.rs", "src/error.rs", "src/number.rs", "src/raw.rs", "src/read.rs", "src/value/de.rs"],
+        "source_tree_sha256": "c429d4bca84f00b616fd198247014e39b188def96daa839fa73d87075ca50c66",
     },
     "vendor/jsonschema-value": {
         "version": "0.58.3",

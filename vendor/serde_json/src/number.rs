@@ -314,7 +314,7 @@ impl Number {
         match self.n {
             N::PosInt(n) => Some(n as f32),
             N::NegInt(n) => Some(n as f32),
-            N::Float(n) => Some(n as f32),
+            N::Float(n) => Some(n as f32).filter(|float| float.is_finite()),
         }
         #[cfg(feature = "arbitrary_precision")]
         self.n.parse::<f32>().ok().filter(|float| float.is_finite())
@@ -338,11 +338,26 @@ impl Number {
         }
     }
 
+    /// Not public API. Kept for `jsonschema` 0.58.3, which calls this inherent
+    /// method from serde_json 1.0.151 (see README.vendor.md).
     #[cfg(feature = "arbitrary_precision")]
-    /// Not public API. Only tests use this.
     #[doc(hidden)]
     #[inline]
     pub fn from_string_unchecked(n: String) -> Self {
+        Number { n }
+    }
+}
+
+/// Not public API. Only tests use this.
+#[cfg(feature = "arbitrary_precision")]
+#[doc(hidden)]
+pub trait NumberTestingExt {
+    fn from_string_unchecked(n: String) -> Self;
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl NumberTestingExt for Number {
+    fn from_string_unchecked(n: String) -> Self {
         Number { n }
     }
 }

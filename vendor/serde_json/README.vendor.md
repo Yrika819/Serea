@@ -2,20 +2,28 @@
 
 ## Provenance
 
-This directory retains the published `serde_json` **1.0.151** crate from
-crates.io, obtained from the local Cargo registry cache. It is licensed under
-MIT OR Apache-2.0; both original license files are retained.
+This directory retains the published `serde_json` **1.0.157** crate from
+crates.io, downloaded from the crates.io download endpoint and checked against
+the registry checksum. It is licensed under MIT OR Apache-2.0; both original
+license files are retained.
 
 - Published archive SHA-256:
-  `c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14`.
+  `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc`.
 - Upstream Git revision recorded in the original `.cargo_vcs_info.json`:
-  `de8500740cdcabffb9734f503e4889def823cf10`.
-- The normalized `Cargo.toml`, `Cargo.toml.orig`, upstream `Cargo.lock`, build
+  `fb0e0849a5f39efdf2847519d762fd130ec9f290`.
+- The normalized `Cargo.toml`, `Cargo.toml.orig`, build
   script, original README, licenses, and every published test/fixture are
   retained unchanged. Cargo's local `.cargo-ok` extraction marker is omitted;
   it is not part of the published crate.
-- Only `src/value/de.rs`, `src/number.rs`, and `src/raw.rs` differ from published
-  upstream source. This note is the only additional file.
+- Only `src/value/de.rs`, `src/number.rs`, `src/raw.rs`, `src/de.rs`,
+  `src/read.rs`, and `src/error.rs` differ from published upstream source. This
+  note is the only additional file.
+- The upstream `Cargo.lock` has one change: its development-only dependency on
+  the registry `serde_json` moved from 1.0.154 to 1.0.157, so that no lockfile
+  names an affected version.
+- 1.0.157 replaced 1.0.151 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and
+  RUSTSEC-2026-0659. Regression coverage for all three lives in
+  `crates/serea-protocol/tests/json_advisory_regressions.rs`.
 
 ## Reason and exact changes
 
@@ -48,6 +56,32 @@ newtype signal. No keys are reserved or banned, and no numeric precision
 feature is disabled. This is a transport discriminator, not an authorization
 mechanism for arbitrary custom deserializers.
 
+## Differences added with 1.0.157
+
+4. `de.rs`, `read.rs`, `error.rs`: upstream 1.0.157 rejects a `RawValue` whose
+   text holds an object with the RawValue token as its first key
+   (`unsupported nesting of RawValue`). That is upstream's defence against
+   RUSTSEC-2026-0650, where a literal key restarted the parser with a fresh
+   recursion budget. Changes 1 and 2 already keep every literal key literal, so
+   that restart cannot happen here, and the rejection would refuse valid opaque
+   JSON. The check, its helper `starts_with_ascii_token`, and the
+   `NestedRawValue` error code are removed. The RawValue validation that fixes
+   RUSTSEC-2026-0649 is kept. **Do not remove changes 1 or 2 while this removal
+   is in place:** the two together are what closes RUSTSEC-2026-0650.
+5. `number.rs`: the hidden, non-public `Number::from_string_unchecked` inherent
+   method is restored as in 1.0.151. `jsonschema` 0.58.3 calls it, and 1.0.157
+   moved it to a test-only trait.
+
+## Upstream tests that fail by design
+
+The published tests are retained unchanged. With `arbitrary_precision` and
+`raw_value` enabled, two fail against this patch:
+
+- `test_nested_fake_raw_value` expects the rejection removed by change 4. Here
+  the input parses as one literal object.
+- `regression::issue520` also fails with the earlier 1.0.151 patch; it depends
+  on the replay events changed by change 3.
+
 ## Scope and compatibility limits
 
 This is not a general Serde compatibility, numeric arithmetic, schema, or
@@ -70,8 +104,10 @@ two derive-flatten layers, genuine precise numbers/RawValue transport,
 explicit numeric targets, and exact schema classification. Original upstream
 tests remain intact; retaining them is not a claim they have all been run.
 
-The workspace pins `serde_json = "=1.0.151"` and patches crates.io to this
-path. The standalone jsonschema-value regression workspace has its own path
+The workspace pins `serde_json = "=1.0.157"` and patches crates.io to this
+path. `jsonschema` 0.58.3 builds only with this patch in place (change 5), so a
+build outside the workspace must repeat it, as
+`tools/check_core_api_boundary.py` does. The standalone jsonschema-value regression workspace has its own path
 patch because it does not inherit the root workspace's patches.
 
 ## Upgrade and removal
@@ -87,6 +123,6 @@ Once an upstream release provides those guarantees, update the exact pin,
 remove the root and standalone-harness serde_json path patches and the vendor
 workspace exclusion, update their lockfiles offline where possible, then
 remove this directory. Retain the protocol regression tests. If upgrading
-before an upstream fix, rebase only these three source changes against the
+before an upstream fix, rebase only these source changes against the
 published crate, preserve its manifest/licenses/tests, and refresh provenance
 and this note.

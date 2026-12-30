@@ -53,7 +53,8 @@ tree and checks the pinned upstream VCS revision and package version against
 the vendor provenance notes. The accepted local Rust changes are constrained
 to:
 
-- `serde_json` 1.0.151: `src/value/de.rs`, `src/number.rs`, `src/raw.rs`.
+- `serde_json` 1.0.157: `src/value/de.rs`, `src/number.rs`, `src/raw.rs`,
+  `src/de.rs`, `src/read.rs`, `src/error.rs`.
 - `jsonschema-value` 0.58.3: `src/numeric.rs`, `src/types.rs`.
 
 The provenance notes in the vendor directories describe why these changes

@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serea_core::Core;
 use serea_core::task_proposal::{
-    TASK_PROPOSAL_EXECUTION_WINDOW_MS, TASK_PROPOSAL_LIFETIME_MS, TaskProposal,
-    TaskProposalAuthenticator, TaskProposalError, TaskProposalOperation, TaskProposalPermit,
-    TaskProposalResponder, TaskProposalResult, TaskProposalState,
+    TASK_PROPOSAL_EXECUTION_WINDOW_MS, TASK_PROPOSAL_LIFETIME_MS, TASK_PROPOSAL_LIST_LIMIT,
+    TaskProposal, TaskProposalAuthenticator, TaskProposalError, TaskProposalOperation,
+    TaskProposalPermit, TaskProposalResponder, TaskProposalResult, TaskProposalState,
+    UnfinishedTaskProposal,
 };
 use serea_event_bus::EventBus;
 use serea_protocol::{
@@ -1289,4 +1290,309 @@ fn a_report_never_settles_a_lease_the_permit_did_not_take() {
     report(&mut core, '1', TaskProposalResult::Succeeded, 40).unwrap_err();
     assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
     assert_eq!(db.count("SELECT COUNT(*) FROM side_effect_receipts"), 0);
+}
+
+// ---- Stage 4: withdrawal and the unfinished list ----
+
+fn withdraw(
+    core: &mut Core,
+    suffix: char,
+    offset: i64,
+) -> Result<TaskProposalState, TaskProposalError> {
+    core.task_proposals()
+        .withdraw(&id(suffix), &responder(), &Verified(true), at(offset))
+        .map(|status| status.state)
+}
+
+fn unfinished(core: &mut Core) -> Vec<UnfinishedTaskProposal> {
+    core.task_proposals()
+        .unfinished(None, TASK_PROPOSAL_LIST_LIMIT)
+        .unwrap()
+}
+
+fn assert_refused_as_withdrawn(core: &mut Core, suffix: char, offset: i64) {
+    let mut port = core.task_proposals();
+    assert!(matches!(
+        port.approve(
+            &id(suffix),
+            &digest("salt-a"),
+            &responder(),
+            &Verified(true),
+            at(offset)
+        ),
+        Err(TaskProposalError::Withdrawn)
+    ));
+    assert!(matches!(
+        port.deny(&id(suffix), &responder(), &Verified(true), at(offset)),
+        Err(TaskProposalError::Withdrawn)
+    ));
+    assert!(matches!(
+        permit(core, suffix, "salt-a", offset),
+        Err(TaskProposalError::Withdrawn)
+    ));
+}
+
+#[test]
+fn a_withdrawn_proposal_can_be_neither_approved_nor_permitted_and_is_no_denial() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    core.task_proposals()
+        .propose(&proposal('1', "salt-a"), at(10))
+        .unwrap();
+    approved(&mut core, '2', "salt-a");
+
+    for suffix in ['1', '2'] {
+        assert_eq!(
+            withdraw(&mut core, suffix, 30).unwrap(),
+            TaskProposalState::Withdrawn
+        );
+        assert_eq!(
+            withdraw(&mut core, suffix, 40).unwrap(),
+            TaskProposalState::Withdrawn
+        );
+        assert_eq!(
+            core.load_task(task_of(suffix)).unwrap().task.state,
+            TaskState::Cancelled
+        );
+        assert_refused_as_withdrawn(&mut core, suffix, 50);
+        let mut port = core.task_proposals();
+        assert_eq!(
+            port.propose(&proposal(suffix, "salt-a"), at(60))
+                .unwrap()
+                .state,
+            TaskProposalState::Withdrawn
+        );
+        // Past the expiry a withdrawn proposal stays withdrawn.
+        assert_eq!(
+            port.expire(&id(suffix), at(DUE + 1)).unwrap().state,
+            TaskProposalState::Withdrawn
+        );
+    }
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM approval_requests WHERE status='DENIED'"),
+        0
+    );
+    assert_eq!(spent(&db).0, 0);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM tasks WHERE state='READY'"),
+        0
+    );
+    assert!(unfinished(&mut core).is_empty());
+
+    drop(core);
+    let mut core = db.open(1);
+    let recovered = core.recover(at(DUE + 10), "restart").unwrap();
+    assert_eq!(recovered.task_recovery.invariant_violations, 0);
+    assert_refused_as_withdrawn(&mut core, '2', DUE + 20);
+}
+
+#[test]
+fn withdrawal_is_refused_after_a_permit_and_leaves_decisions_that_already_ended() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    permit(&mut core, '1', "salt-a", 30).unwrap();
+    assert!(matches!(
+        withdraw(&mut core, '1', 40),
+        Err(TaskProposalError::AlreadyPermitted)
+    ));
+    assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+    report(&mut core, '1', TaskProposalResult::Succeeded, 50).unwrap();
+    assert!(matches!(
+        withdraw(&mut core, '1', 60),
+        Err(TaskProposalError::AlreadyPermitted)
+    ));
+
+    let mut port = core.task_proposals();
+    port.propose(&proposal('2', "salt-a"), at(70)).unwrap();
+    port.deny(&id('2'), &responder(), &Verified(true), at(80))
+        .unwrap();
+    assert_eq!(
+        withdraw(&mut core, '2', 90).unwrap(),
+        TaskProposalState::Denied
+    );
+    assert!(matches!(
+        withdraw(&mut core, '3', 90),
+        Err(TaskProposalError::NotFound)
+    ));
+    core.task_proposals()
+        .propose(&proposal('4', "salt-a"), at(100))
+        .unwrap();
+    assert!(matches!(
+        core.task_proposals()
+            .withdraw(&id('4'), &responder(), &Verified(false), at(110)),
+        Err(TaskProposalError::NotAuthenticated)
+    ));
+    assert_eq!(unfinished(&mut core).len(), 1);
+}
+
+#[test]
+fn the_unfinished_list_names_what_is_left_and_survives_a_restart() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    core.task_proposals()
+        .propose(&proposal('1', "salt-1"), at(10))
+        .unwrap();
+    approved(&mut core, '2', "salt-2");
+    approved(&mut core, '3', "salt-3");
+    permit(&mut core, '3', "salt-3", 30).unwrap();
+    // Finished ones: succeeded, denied and withdrawn.
+    approved(&mut core, '4', "salt-a");
+    permit(&mut core, '4', "salt-a", 30).unwrap();
+    report(&mut core, '4', TaskProposalResult::Succeeded, 40).unwrap();
+    core.task_proposals()
+        .propose(&proposal('5', "salt-5"), at(10))
+        .unwrap();
+    core.task_proposals()
+        .deny(&id('5'), &responder(), &Verified(true), at(20))
+        .unwrap();
+    approved(&mut core, '6', "salt-6");
+    withdraw(&mut core, '6', 30).unwrap();
+    drop(core);
+
+    let mut core = db.open(1);
+    core.recover(at(100), "restart").unwrap();
+    let journal = db.count("SELECT COUNT(*) FROM task_journal");
+    let listed = unfinished(&mut core);
+    assert_eq!(
+        listed,
+        [
+            ('1', "salt-1", TaskProposalState::Pending, None),
+            ('2', "salt-2", TaskProposalState::Approved, None),
+            (
+                '3',
+                "salt-3",
+                TaskProposalState::Approved,
+                Some(TaskProposalResult::Unknown)
+            ),
+        ]
+        .map(|(suffix, salted, state, result)| UnfinishedTaskProposal {
+            proposal_id: id(suffix),
+            state,
+            content_digest: Some(digest(salted)),
+            expires_at: at(DUE),
+            result,
+        })
+    );
+    // One at a time, each page starting after the previous one.
+    let mut paged = Vec::new();
+    let mut after = None;
+    while let Some(entry) = core
+        .task_proposals()
+        .unfinished(after.as_ref(), 1)
+        .unwrap()
+        .pop()
+    {
+        after = Some(entry.proposal_id.clone());
+        paged.push(entry);
+    }
+    assert_eq!(paged, listed);
+    assert_eq!(db.count("SELECT COUNT(*) FROM task_journal"), journal);
+}
+
+#[test]
+fn a_proposal_interrupted_before_its_request_is_listed_and_withdrawn() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    let fault = rusqlite::Connection::open(db.path()).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER injected BEFORE INSERT ON approval_requests
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    core.task_proposals()
+        .propose(&proposal('1', "salt-a"), at(10))
+        .unwrap_err();
+    fault.execute_batch("DROP TRIGGER injected").unwrap();
+    drop(core);
+
+    let mut core = db.open(1);
+    core.recover(at(20), "after-crash").unwrap();
+    let listed = unfinished(&mut core);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, TaskProposalState::Pending);
+    assert_eq!(listed[0].content_digest, Some(digest("salt-a")));
+    assert_eq!(
+        withdraw(&mut core, '1', 30).unwrap(),
+        TaskProposalState::Withdrawn
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM tasks WHERE state='READY'"),
+        0
+    );
+    assert!(unfinished(&mut core).is_empty());
+    assert!(matches!(
+        core.task_proposals()
+            .propose(&proposal('1', "salt-a"), at(40)),
+        Err(TaskProposalError::Withdrawn)
+    ));
+}
+
+#[test]
+fn a_clock_that_moved_backwards_refuses_until_it_catches_up() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    approved(&mut core, '1', "salt-a");
+    approved(&mut core, '2', "salt-a");
+    permit(&mut core, '2', "salt-a", 30).unwrap();
+
+    withdraw(&mut core, '1', 5).unwrap_err();
+    report(&mut core, '2', TaskProposalResult::Succeeded, 5).unwrap_err();
+    assert_eq!(unfinished(&mut core).len(), 2);
+    assert_eq!(result_of(&mut core, '2'), Some(TaskProposalResult::Unknown));
+
+    assert_eq!(
+        withdraw(&mut core, '1', 100).unwrap(),
+        TaskProposalState::Withdrawn
+    );
+    assert_eq!(
+        report(&mut core, '2', TaskProposalResult::Succeeded, 100).unwrap(),
+        Some(TaskProposalResult::Succeeded)
+    );
+    assert!(unfinished(&mut core).is_empty());
+}
+
+#[test]
+fn a_later_decision_wake_does_not_revive_a_withdrawn_proposal() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    core.task_proposals()
+        .propose(&proposal('1', "salt-a"), at(10))
+        .unwrap();
+    let other = Scheduler::new(
+        Store::open(db.path(), &Fixed(START)).unwrap(),
+        TaskEngine::new(Store::open(db.path(), &Fixed(START)).unwrap(), events(7)),
+        events(7),
+    );
+    let lease = other
+        .claim_event_consumer("other", at(15), at(60_000))
+        .unwrap();
+    // Approved, but the Task has not followed yet.
+    core.task_proposals()
+        .approve(
+            &id('1'),
+            &digest("salt-a"),
+            &responder(),
+            &Verified(true),
+            at(20),
+        )
+        .unwrap();
+    assert_eq!(
+        withdraw(&mut core, '1', 30).unwrap(),
+        TaskProposalState::Withdrawn
+    );
+    other.release_event_consumer(&lease).unwrap();
+
+    // Settling another proposal also processes the pending wake of the first.
+    approved(&mut core, '2', "salt-a");
+    assert_eq!(
+        core.load_task(task_of('1')).unwrap().task.state,
+        TaskState::Cancelled
+    );
+    assert_eq!(
+        core.load_task(task_of('2')).unwrap().task.state,
+        TaskState::Ready
+    );
+    assert_refused_as_withdrawn(&mut core, '1', 40);
 }

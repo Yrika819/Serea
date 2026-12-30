@@ -28,6 +28,20 @@ internal fun coreProposalId(proposalId: String): String {
     return "prop_" + String(body)
 }
 
+/** The task-book id that [coreProposalId] turns into this one, or null. */
+internal fun androidProposalId(coreId: String): String? {
+    val body = coreId.removePrefix("prop_")
+    if (body == coreId || body.length != 26) return null
+    var value = BigInteger.ZERO
+    for (character in body) {
+        val digit = CROCKFORD.indexOf(character)
+        if (digit < 0) return null
+        value = value.shiftLeft(5).or(BigInteger.valueOf(digit.toLong()))
+    }
+    if (value.bitLength() > 128) return null
+    return UUID(value.shiftRight(64).toLong(), value.toLong()).toString()
+}
+
 /**
  * Digest of everything the confirmation screen shows and the write uses, mixed
  * with a random value per proposal so that a short title cannot be guessed.

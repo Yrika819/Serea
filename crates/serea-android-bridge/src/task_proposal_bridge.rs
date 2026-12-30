@@ -5,13 +5,14 @@
 //! Titles, descriptions and due dates stay in Android.
 //!
 //! Each opened Core issues one session value, once. Approval, denial, the
-//! permit and the result report must present it.
+//! permit, the result report, withdrawal and the unfinished list must present
+//! it.
 
 use super::{Ids, STATE, WallClock};
 use serea_core::task_proposal::{
     TaskProposal, TaskProposalAuthenticator, TaskProposalError, TaskProposalOperation,
     TaskProposalResponder, TaskProposalResult, TaskProposalState, TaskProposalStatus,
-    TaskProposals,
+    TaskProposals, UnfinishedTaskProposal,
 };
 use serea_protocol::{
     Clock, DeviceId, Digest, EpochMillis, IdMinter, ProposalId, SessionId, TimestampMs,
@@ -30,6 +31,8 @@ pub enum TaskProposalBridgeState {
     Approved,
     Denied,
     Expired,
+    /// Ended by the host before any permit. Not a denial by the person.
+    Withdrawn,
 }
 
 /// `Failed` means the device confirmed that it wrote nothing.
@@ -46,6 +49,17 @@ pub struct TaskProposalBridgeStatus {
     pub expires_at_ms: i64,
     pub approve_before_ms: i64,
     pub task_settled: bool,
+    pub result: Option<TaskProposalBridgeResult>,
+}
+
+/// One proposal that still needs something from the device. `content_digest`
+/// is absent only when the proposal was interrupted before it was stored.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TaskProposalBridgeUnfinished {
+    pub proposal_id: String,
+    pub state: TaskProposalBridgeState,
+    pub content_digest: Option<String>,
+    pub expires_at_ms: i64,
     pub result: Option<TaskProposalBridgeResult>,
 }
 
@@ -77,6 +91,7 @@ pub enum TaskProposalBridgeError {
     NotPermitted,
     ResultConflict,
     Expired,
+    Withdrawn,
     Refused,
     Unavailable,
 }
@@ -106,6 +121,7 @@ fn map_error(error: TaskProposalError) -> Error {
         TaskProposalError::NotPermitted => Error::NotPermitted,
         TaskProposalError::ResultConflict => Error::ResultConflict,
         TaskProposalError::Expired => Error::Expired,
+        TaskProposalError::Withdrawn => Error::Withdrawn,
         TaskProposalError::NotAuthenticated => Error::NotAuthenticated,
         TaskProposalError::Storage(_) | TaskProposalError::TaskEngine(_) => Error::Unavailable,
     }
@@ -193,14 +209,31 @@ fn bridge_result(result: TaskProposalResult) -> TaskProposalBridgeResult {
     }
 }
 
+fn bridge_state(state: TaskProposalState) -> TaskProposalBridgeState {
+    match state {
+        TaskProposalState::Pending => TaskProposalBridgeState::Pending,
+        TaskProposalState::Approved => TaskProposalBridgeState::Approved,
+        TaskProposalState::Denied => TaskProposalBridgeState::Denied,
+        TaskProposalState::Expired => TaskProposalBridgeState::Expired,
+        TaskProposalState::Withdrawn => TaskProposalBridgeState::Withdrawn,
+    }
+}
+
+fn bridge_unfinished(entry: UnfinishedTaskProposal) -> TaskProposalBridgeUnfinished {
+    TaskProposalBridgeUnfinished {
+        proposal_id: entry.proposal_id.as_str().to_owned(),
+        state: bridge_state(entry.state),
+        content_digest: entry
+            .content_digest
+            .map(|digest| digest.as_str().to_owned()),
+        expires_at_ms: entry.expires_at.get(),
+        result: entry.result.map(bridge_result),
+    }
+}
+
 fn bridge_status(status: TaskProposalStatus) -> TaskProposalBridgeStatus {
     TaskProposalBridgeStatus {
-        state: match status.state {
-            TaskProposalState::Pending => TaskProposalBridgeState::Pending,
-            TaskProposalState::Approved => TaskProposalBridgeState::Approved,
-            TaskProposalState::Denied => TaskProposalBridgeState::Denied,
-            TaskProposalState::Expired => TaskProposalBridgeState::Expired,
-        },
+        state: bridge_state(status.state),
         expires_at_ms: status.expires_at.get(),
         approve_before_ms: status.approve_before.get(),
         task_settled: status.task_settled,
@@ -385,4 +418,45 @@ pub fn task_proposal_record_result(
                 .map_err(map_error)
         },
     )
+}
+
+/// Ends a proposal that was never permitted. It is not recorded as a denial.
+#[uniffi::export]
+pub fn task_proposal_withdraw(
+    handle: u64,
+    session: String,
+    proposal: String,
+) -> Result<TaskProposalBridgeStatus, Error> {
+    let proposal = proposal_id(proposal)?;
+    with_session(
+        handle,
+        &session,
+        |mut proposals, responder, authenticator| {
+            proposals
+                .withdraw(&proposal, responder, authenticator, now()?)
+                .map(bridge_status)
+                .map_err(map_error)
+        },
+    )
+}
+
+/// Lists what a restarted device still has to settle, at most 64 at a time, in
+/// proposal-id order after `after`.
+#[uniffi::export]
+pub fn task_proposal_unfinished(
+    handle: u64,
+    session: String,
+    after: Option<String>,
+    limit: u16,
+) -> Result<Vec<TaskProposalBridgeUnfinished>, Error> {
+    let after = after.map(proposal_id).transpose()?;
+    with_session(handle, &session, |proposals, responder, authenticator| {
+        if !authenticator.verify(responder) {
+            return Err(Error::NotAuthenticated);
+        }
+        proposals
+            .unfinished(after.as_ref(), limit)
+            .map(|entries| entries.into_iter().map(bridge_unfinished).collect())
+            .map_err(map_error)
+    })
 }

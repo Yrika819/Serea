@@ -218,7 +218,7 @@ done
 
 if [ -d "$evidence/junit" ]; then
   if python3 ../tools/verify_android_instrumentation.py "$evidence/junit" \
-    --minimum 47 --exact-count 47 \
+    --minimum 48 --exact-count 48 \
     --require-test app.serea.android.SereaAppShellTest#chatGmailBackShowsOnlyFictionalMailboxData \
     --require-test app.serea.android.SereaAppShellTest#gmailSearchAndMessageDetailUseTheFakeProviderFixtures \
     --require-test app.serea.android.SereaAppShellTest#chatCalendarBackShowsFictionalAgendaAndDetail \
@@ -236,6 +236,7 @@ if [ -d "$evidence/junit" ]; then
     --require-test app.serea.android.tasks.TaskScreenTest#deletingFrozenTaskIdCannotDeleteAnotherTask \
     --require-test app.serea.android.tasks.TaskScreenTest#rowActionsAnnounceTheirTargetTask \
     --require-test app.serea.android.tasks.TaskScreenTest#lateSaveFromClosedEditorPreservesTheNewEditorsUnsavedDraft \
+    --require-test app.serea.android.tasks.TaskScreenTest#taskSearchFiltersAndOverdueReminderDenialRemainVisible \
     --require-test app.serea.android.tasks.TaskDateTimePickerTest#datePickerConfirmSavesDateOnlyTaskAndEditorCanScroll \
     --require-test app.serea.android.tasks.TaskDateTimePickerTest#timePickerConfirmSavesTwentyFourHourTimeWithIanaZone \
     --require-test app.serea.android.tasks.TaskDateTimePickerTest#editingExistingTaskUpdatesExactDraftAndExpectedRevision \

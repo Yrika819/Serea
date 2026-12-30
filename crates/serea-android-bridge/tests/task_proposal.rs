@@ -268,9 +268,11 @@ fn malformed_values_are_refused_before_core() {
         );
     }
     assert_eq!(task_proposal_status(db.handle, PROPOSAL.into()), Ok(None));
-    assert!(!db.contains("a task title"));
     assert_eq!(
         task_proposal_status(db.handle + 1000, PROPOSAL.into()),
         Err(Error::InvalidHandle)
     );
+    // Windows refuses to read the owner lock while the Core holds it.
+    close(db.handle).unwrap();
+    assert!(!db.contains("a task title"));
 }

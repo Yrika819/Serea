@@ -30,6 +30,16 @@ case "$mode" in
     [[ "$method" == 'app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#seedSyntheticAlarmForHostReboot' ]] || exit 2 ;;
   *) echo 'Refusing unknown Cloud/Core probe mode.' >&2; exit 2 ;;
 esac
+# One exact second method, only beside the task-proposal gate.
+followup="${SEREA_CLOUD_CORE_FOLLOWUP_METHOD:-}"
+if [[ -n "$followup" ]]; then
+  if [[ "$mode" != instrumentation || \
+        "$method" != 'app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore' || \
+        "$followup" != 'app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#aProposalFromTheChatIsAddedOnceAfterReviewThroughRealCore' ]]; then
+    echo 'Refusing a follow-up method outside the exact CI allowlist.' >&2
+    exit 2
+  fi
+fi
 expected_page_size="${SEREA_CLOUD_PROBE_EXPECTED_PAGE_SIZE:-4096}"
 case "$expected_page_size" in
   4096) profile='api35-4k' ;;
@@ -156,8 +166,8 @@ finish() {
   else
     adb -s "$serial" logcat -d -v threadtime > "$evidence/logcat.txt" 2>&1
   fi
-  printf 'exit_code=%s\nserial=%s\nprofile=%s\nexpected_page_size=%s\nmode=%s\nmethod=%s\n' \
-    "$result" "$serial" "$profile" "$expected_page_size" "$mode" "$method" > "$evidence/runtime-summary.txt"
+  printf 'exit_code=%s\nserial=%s\nprofile=%s\nexpected_page_size=%s\nmode=%s\nmethod=%s\nfollowup=%s\n' \
+    "$result" "$serial" "$profile" "$expected_page_size" "$mode" "$method" "$followup" > "$evidence/runtime-summary.txt"
   # #region agent log
   if [[ -n "$debug_run_id" ]]; then
     printf 'SEREA_MEM_PROBE_EVENTS_BEGIN runId=%s\n' "$debug_run_id" >&2
@@ -187,6 +197,7 @@ expected = {
     "app.serea.android.core.EmbeddedCoreAdapterTest#syntheticLifecycle",
     "app.serea.android.core.EmbeddedCoreNativeRaceTest#cancellationLifecycleRaces",
     "app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#approvedProposalIsAddedOnceAndRecordedThroughRealCore",
+    "app.serea.android.tasks.EmbeddedCoreTaskProposalIntegrationTest#aProposalFromTheChatIsAddedOnceAfterReviewThroughRealCore",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmReachesTheOsReceiverAndPostsSyntheticNotification",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#inexactAlarmOnUserDisabledChannelDoesNotPostAndWarningReturnsOnResume",
     "app.serea.android.tasks.TaskDeadlineReminderOsIntegrationTest#systemTimeAndTimezoneChangesRestorePendingAlarm",
@@ -244,6 +255,25 @@ else
     "$instrumentation_status" "$evidence/instrumentation.txt"; then
     echo "Exact Cloud/Core instrumentation did not report exactly one passing test: $method" >&2
     exit 1
+  fi
+  if [[ -n "$followup" ]]; then
+    # The second exact method gets its own cleared and newly seeded namespace.
+    [[ "$(adb -s "$serial" shell pm clear "$target_package" | tr -d '\r')" == Success ]]
+    followup_token="${campaign_token}-f"
+    EXPECTED_API_LEVEL=35 bash "$GITHUB_WORKSPACE/tools/prepare_isolated_instrumentation_target.sh" "$followup_token" \
+      > "$evidence/followup-namespace-seed.txt" 2>&1
+    set +e
+    adb -s "$serial" shell am instrument -w \
+      -e sereaCampaignToken "$followup_token" \
+      -e listener app.serea.android.SereaInstrumentationLifecycleListener \
+      -e class "$followup" "${test_package}/${runner}" > "$evidence/followup-instrumentation.txt" 2>&1
+    followup_status=$?
+    set -e
+    if ! python3 "$GITHUB_WORKSPACE/tools/verify_android_instrumentation_result.py" \
+      "$followup_status" "$evidence/followup-instrumentation.txt"; then
+      echo "Exact Cloud/Core instrumentation did not report exactly one passing test: $followup" >&2
+      exit 1
+    fi
   fi
 fi
 for firewall in iptables ip6tables; do

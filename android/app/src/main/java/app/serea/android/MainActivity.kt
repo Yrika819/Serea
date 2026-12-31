@@ -281,7 +281,12 @@ data class ModelChatRequest(
     /** One-use durable source-scope authorization for Memory-derived local Demo context. */
     val memoryDispatchAuthorization: MemoryContextDispatchAuthorization? = null,
 )
-data class ModelChatResponse(val text: String, val usage: ProviderUsage? = null)
+data class ModelChatResponse(
+    val text: String,
+    val usage: ProviderUsage? = null,
+    /** Set only by a loopback test adapter that reads proposals. Never stored with the chat. */
+    val taskProposal: app.serea.android.tasks.TaskProposal? = null,
+)
 
 interface ModelChatPort {
     /** Must complete within the request timeout and preserve provider dispatch uncertainty in typed failures. */

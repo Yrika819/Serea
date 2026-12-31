@@ -46,7 +46,7 @@ class CoreGatedTaskProposalRepositoryTest {
     private class Killed : Error()
 
     /** The primary key and the task-plus-receipt transaction are atomic, as in Room. */
-    private class MemoryDao : TaskDao {
+    internal class MemoryDao : TaskDao {
         val rows = linkedMapOf<String, TaskRow>()
         val receipts = linkedMapOf<String, ProposalReceiptRow>()
         var insertFailure: Exception? = null
@@ -80,13 +80,13 @@ class CoreGatedTaskProposalRepositoryTest {
         override suspend fun deleteById(id: String) = 0
     }
 
-    private class TestCipher : TaskCipher {
+    internal class TestCipher : TaskCipher {
         override fun encrypt(id: String, plaintext: ByteArray): String = Base64.getEncoder().encodeToString(plaintext)
         override fun decrypt(id: String, ciphertext: String): ByteArray = Base64.getDecoder().decode(ciphertext)
     }
 
     /** Stands in for the bridge with Core's once-only rules. */
-    private class FakeCore(private val clock: () -> Instant) : TaskProposalCorePort {
+    internal class FakeCore(private val clock: () -> Instant) : TaskProposalCorePort {
         class Entry(val digest: String, val expiresAt: Long) {
             var state = CoreProposalState.PENDING
             var permitted = false

@@ -1,5 +1,6 @@
 package app.serea.android
 
+import app.serea.android.tasks.TaskProposal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -35,7 +36,20 @@ data class CloudSettings(val enabled: Boolean = false, val modelId: String = "")
 internal interface CredentialReader { fun readForRequest(): String }
 
 data class ProviderUsage(val inputTokens: Int?, val outputTokens: Int?)
-data class CloudReply(val text: String, val usage: ProviderUsage?)
+data class CloudReply(val text: String, val usage: ProviderUsage?, val taskProposal: TaskProposal? = null)
+
+/**
+ * Opt-in reader for a task proposal in a provider reply. Only an adapter for a
+ * loopback test server accepts one. Without it, the request and the handling of
+ * the reply are unchanged, and no build composes one outside tests.
+ */
+internal interface CloudTaskProposalReader {
+    /** The fixed tool declaration added to the request. */
+    fun tools(): JsonArray
+
+    /** Takes every non-blank line of one completed response. Returns at most one proposal. */
+    fun read(lines: List<String>): TaskProposal?
+}
 
 enum class ProviderFailureKind { DISABLED, CREDENTIAL_MISSING, CREDENTIAL_INVALID, AUTHENTICATION, FORBIDDEN, MODEL_UNAVAILABLE, USAGE_CREDITS_EXHAUSTED, RATE_LIMITED, SERVER, NETWORK, TIMEOUT, INVALID_RESPONSE, LIMIT_EXCEEDED }
 open class ProviderFailure(val kind: ProviderFailureKind, val mayHaveDispatched: Boolean = true) : Exception(
@@ -92,11 +106,17 @@ class OllamaCloudAdapter private constructor(
     private val endpoint: HttpUrl,
     internal val catalog: ModelCatalog,
     internal val allowedProviderIds: Set<String>,
+    private val proposalReader: CloudTaskProposalReader? = null,
 ) : CloudChatProvider {
     override val providerId: String = "ollama"
     override val networkScope: CloudProviderNetworkScope =
         if (endpoint.host == "127.0.0.1" || endpoint.host == "localhost") CloudProviderNetworkScope.LOOPBACK_TEST
         else CloudProviderNetworkScope.EXTERNAL
+    init {
+        require(proposalReader == null || networkScope == CloudProviderNetworkScope.LOOPBACK_TEST) {
+            "A task proposal reader is allowed only with a loopback test server."
+        }
+    }
     override val destination: String = "https://ollama.com/api/chat"
     override val capabilities = CloudProviderCapabilities(
         supportsStreaming = true,
@@ -132,13 +152,14 @@ class OllamaCloudAdapter private constructor(
 
     /** Test seam accepts only Ollama's fixed API URL or a loopback MockWebServer endpoint. */
     internal constructor(credentials: CredentialReader, settings: CloudSettings, testEndpoint: HttpUrl, testClient: OkHttpClient,
-        catalog: ModelCatalog = LocalModelCatalog(), allowedProviderIds: Set<String> = setOf("ollama")) : this(
+        catalog: ModelCatalog = LocalModelCatalog(), allowedProviderIds: Set<String> = setOf("ollama"),
+        proposalReader: CloudTaskProposalReader? = null) : this(
         credentials, settings, testClient, testEndpoint.also {
             val fixedProvider = it.isHttps && it.host == "ollama.com" && it.port == 443 &&
                 it.encodedPath == "/api/chat" && it.encodedQuery == null && it.encodedFragment == null
             val localTestServer = it.host == "127.0.0.1" || it.host == "localhost"
             require(fixedProvider || localTestServer) { "Only the fixed Ollama API or a loopback test server is allowed." }
-        }, catalog, allowedProviderIds,
+        }, catalog, allowedProviderIds, proposalReader,
     )
 
     override suspend fun send(payload: EgressApprovedPayload, onDelta: (String) -> Unit, selectedModelId: String?, outputTokenLimit: Int): CloudReply {
@@ -184,6 +205,7 @@ class OllamaCloudAdapter private constructor(
                 })
                 addProperty("stream", capabilities.supportsStreaming)
                 add("options", JsonObject().apply { addProperty("num_predict", outputTokenLimit) })
+                if (!fixedProbe) proposalReader?.let { add("tools", it.tools()) }
             }
             Request.Builder().url(endpoint)
                 .header("Authorization", "Bearer $key")
@@ -213,7 +235,7 @@ class OllamaCloudAdapter private constructor(
                 override fun onResponse(call: Call, response: Response) {
                     if (!continuation.isActive) { response.close(); return }
                     try {
-                        val result = consume(response, onDelta) { continuation.isActive }
+                        val result = consume(response, onDelta, proposalReader.takeUnless { fixedProbe }) { continuation.isActive }
                         if (continuation.isActive) continuation.resumeWith(Result.success(result))
                     } catch (error: Exception) {
                         if (continuation.isActive) {
@@ -237,7 +259,12 @@ class OllamaCloudAdapter private constructor(
         selectedModelId: String? = null,
     ): CloudReply = send(payload, onDelta, selectedModelId, capabilities.maxOutputTokens)
 
-    private fun consume(response: Response, onDelta: (String) -> Unit, active: () -> Boolean): CloudReply {
+    private fun consume(
+        response: Response,
+        onDelta: (String) -> Unit,
+        reader: CloudTaskProposalReader?,
+        active: () -> Boolean,
+    ): CloudReply {
         response.use {
             if (!response.isSuccessful) throw ProviderFailure(when (response.code) {
                 401 -> ProviderFailureKind.AUTHENTICATION
@@ -256,6 +283,7 @@ class OllamaCloudAdapter private constructor(
             var answerBytes = 0
             var completed = false
             val answer = StringBuilder()
+            val lines = mutableListOf<String>()
             var inputTokens: Int? = null
             var outputTokens: Int? = null
             val source = body.source()
@@ -267,6 +295,7 @@ class OllamaCloudAdapter private constructor(
                 val line = nextLine.text
                 if (line.isBlank()) continue
                 if (completed) throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
+                if (reader != null) lines += line
                 val json = try {
                     JsonReader(StringReader(line)).also { it.isLenient = false }.let { reader ->
                         Gson().getAdapter(JsonObject::class.java).read(reader).also {
@@ -288,8 +317,11 @@ class OllamaCloudAdapter private constructor(
                 if (done?.asBoolean == true) completed = true
             }
             if (!completed) throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
-            if (answer.isEmpty()) throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
-            return CloudReply(answer.toString(), if (inputTokens != null || outputTokens != null) ProviderUsage(inputTokens, outputTokens) else null)
+            // Only a response that reached its end is read for a proposal.
+            val proposal = reader?.read(lines)
+            if (answer.isEmpty() && proposal == null) throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
+            val usage = if (inputTokens != null || outputTokens != null) ProviderUsage(inputTokens, outputTokens) else null
+            return CloudReply(answer.toString(), usage, proposal)
         }
     }
 
@@ -531,7 +563,7 @@ internal class CloudProviderModelChatPort(
         return try {
             val outputTokenLimit = currentCoroutineContext()[CloudProviderRequestContext]?.outputTokenLimit
             providers.sendOnce(payload, request.selectedModelId, catalog, outputTokenLimit, onDelta)
-                .let { ModelChatResponse(it.text, it.usage) }
+                .let { ModelChatResponse(it.text, it.usage, it.taskProposal) }
         } catch (failure: ProviderFailure) {
             if (failure is ProviderPreDispatchFailure || !failure.mayHaveDispatched) {
                 throw PreDispatchModelChatFailure(failure.message ?: "The local provider request was rejected before dispatch.")

@@ -117,6 +117,7 @@ internal fun PrivateGoogleAuthorizationPanel(
                     state.status != PrivateGoogleAuthStatus.AUTHORIZING,
                 modifier = Modifier.testTag("private_google_select_account"),
             ) { Text("Googleアカウントを選ぶ") }
+            SavedAccountControls(state, viewModel::reconnectSavedAccount, viewModel::forgetSavedAccount)
         }
 
         Button(
@@ -215,6 +216,46 @@ internal fun PrivateGoogleAuthorizationPanel(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun SavedAccountControls(
+    state: PrivateGoogleAuthorizationUiState,
+    onReconnect: () -> Unit,
+    onForget: () -> Unit,
+) {
+    val savedName = state.savedAccountName
+    if (savedName != null) {
+        Text(
+            "前回のアカウント: $savedName",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.testTag("private_google_saved_account"),
+        )
+        if (!state.hasSelectedAccount && state.pendingAccountSelectionId == null &&
+            state.status != PrivateGoogleAuthStatus.AUTHORIZING &&
+            state.status != PrivateGoogleAuthStatus.CONSENT_PENDING &&
+            state.status != PrivateGoogleAuthStatus.REVOKING
+        ) {
+            Button(
+                onClick = onReconnect,
+                modifier = Modifier.testTag("private_google_reconnect_saved_account"),
+            ) { Text("前回のアカウントで再接続") }
+        }
+    }
+    state.savedAccountNotice?.let { notice ->
+        Text(
+            notice,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                .testTag("private_google_saved_account_notice"),
+        )
+    }
+    if (savedName != null || state.savedAccountDeleteFailed) {
+        TextButton(
+            onClick = onForget,
+            modifier = Modifier.testTag("private_google_forget_saved_account"),
+        ) { Text("保存したアカウント名を削除") }
     }
 }
 

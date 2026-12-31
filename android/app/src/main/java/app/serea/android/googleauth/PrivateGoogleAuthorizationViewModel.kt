@@ -44,8 +44,17 @@ internal data class PrivateGoogleAuthorizationUiState(
     val enabledInThisVariant: Boolean,
     val realOAuthEnabled: Boolean,
     val hasSelectedAccount: Boolean = false,
-    /** Shown only to identify the account in the explicit revoke confirmation; never persisted/logged. */
+    /**
+     * Shown to identify the account; never logged. Only after a successful authorization in an
+     * OAuth-enabled Private Beta build is this name stored, encrypted (ADR-0048).
+     */
     val selectedAccountDisplayName: String? = null,
+    /** Name stored by an earlier successful authorization; offered for explicit reconnection. */
+    val savedAccountName: String? = null,
+    /** A delete failed, so the stored name may still be on the device. */
+    val savedAccountDeleteFailed: Boolean = false,
+    /** Fixed text about the stored name. Never contains the name itself. */
+    val savedAccountNotice: String? = null,
     val revokeConfirmationPending: Boolean = false,
     val syntheticAccount: SyntheticGoogleAccount? = null,
     val status: PrivateGoogleAuthStatus = PrivateGoogleAuthStatus.DISCONNECTED,
@@ -62,7 +71,9 @@ internal data class PrivateGoogleAuthorizationUiState(
     override fun toString(): String =
         "PrivateGoogleAuthorizationUiState(enabledInThisVariant=$enabledInThisVariant, " +
             "realOAuthEnabled=$realOAuthEnabled, hasSelectedAccount=$hasSelectedAccount, " +
-            "selectedAccountDisplayName=<redacted>, revokeConfirmationPending=$revokeConfirmationPending, " +
+            "selectedAccountDisplayName=<redacted>, savedAccountName=<redacted>, " +
+            "savedAccountDeleteFailed=$savedAccountDeleteFailed, " +
+            "revokeConfirmationPending=$revokeConfirmationPending, " +
             "syntheticAccount=$syntheticAccount, status=$status, pendingIdentity=<redacted>, message=<redacted>)"
 }
 
@@ -92,6 +103,7 @@ internal class PrivateGoogleAuthorizationViewModel(
     },
     private val calendarGatewayForTests: GoogleAuthorizationGateway? = null,
     private val calendarCompositionFactoryForTests: (() -> PrivateGoogleCalendarProviderComposition)? = null,
+    accountStore: SavedGoogleAccountStore? = null,
 ) : ViewModel() {
     init {
         check(calendarGatewayForTests == null || BuildConfig.BUILD_TYPE == "isolated") {
@@ -110,6 +122,10 @@ internal class PrivateGoogleAuthorizationViewModel(
     /** Whether the configured gates allow selecting either the Fake or the eligible Live provider. */
     val calendarProviderSelectionAllowed: Boolean
         get() = !BuildConfig.PRIVATE_GOOGLE_CALENDAR_HTTP_ENABLED || calendarComposition.opensGoogleProvider
+    /** Null unless real OAuth can run here, so no other build reads or writes the stored name. */
+    private val accountStore = accountStore.takeIf { enabledInThisVariant && realOAuthEnabled }
+    /** Store ticket of the running authorization; a later delete stops it from saving the name. */
+    private var authorizationTicket = 0L
     private var fakeGateway = fakeGatewayFactory()
     private var realGateway: PrivateGoogleRealAuthorizationGateway? = null
     private val consentIdentityGate = PrivateGoogleConsentIdentityGate()
@@ -138,6 +154,91 @@ internal class PrivateGoogleAuthorizationViewModel(
         ),
     )
     val state: StateFlow<PrivateGoogleAuthorizationUiState> = mutableState.asStateFlow()
+
+    init {
+        // Reading the stored name is the only startup work: no gateway, authorization or token.
+        this.accountStore?.let(::loadSavedAccount)
+    }
+
+    private fun loadSavedAccount(store: SavedGoogleAccountStore) {
+        val ticket = store.ticket()
+        val load = store.load()
+        viewModelScope.launch {
+            val found = load.await()
+            if (ticket != store.ticket()) return@launch
+            when (found) {
+                SavedGoogleAccountLoad.None -> Unit
+                // Only this field changes, so a selection the user has already started is untouched.
+                is SavedGoogleAccountLoad.Saved -> mutableState.value = mutableState.value.copy(
+                    savedAccountName = mutableState.value.savedAccountName ?: found.accountName,
+                )
+                SavedGoogleAccountLoad.UnreadableAndNotDeleted -> mutableState.value =
+                    mutableState.value.copy(savedAccountDeleteFailed = true, savedAccountNotice = DELETE_FAILED)
+            }
+        }
+    }
+
+    /**
+     * Explicit reconnection with the stored account name. It starts the ordinary authorization flow,
+     * which continues silently when the grant remains and shows Google consent when it does not.
+     */
+    fun reconnectSavedAccount() {
+        val current = mutableState.value
+        val accountName = current.savedAccountName ?: return
+        if (accountStore == null || current.hasSelectedAccount || current.pendingAccountSelectionId != null ||
+            current.revokeConfirmationPending || current.status in BUSY_STATUSES
+        ) return
+        generation++
+        closeCalendarSession()
+        cancelPendingRealConsent()
+        if (!installRealAccount(accountName)) return
+        requestPrimaryCalendarConsent()
+    }
+
+    /** Removes only the stored name; the current connection is not changed. */
+    fun forgetSavedAccount() {
+        val store = accountStore ?: return
+        val delete = store.delete()
+        mutableState.value = mutableState.value.copy(
+            savedAccountName = null,
+            savedAccountDeleteFailed = false,
+            savedAccountNotice = null,
+        )
+        viewModelScope.launch {
+            if (!delete.await()) {
+                mutableState.value = mutableState.value.copy(
+                    savedAccountDeleteFailed = true,
+                    savedAccountNotice = DELETE_FAILED,
+                )
+            }
+        }
+    }
+
+    private fun rememberAuthorizedAccount() {
+        val store = accountStore ?: return
+        val accountName = mutableState.value.selectedAccountDisplayName ?: return
+        val ticket = authorizationTicket
+        val save = store.save(accountName, ticket)
+        viewModelScope.launch {
+            val saved = save.await()
+            // A delete that happened meanwhile wins over this save.
+            if (ticket != store.ticket()) return@launch
+            val previous = mutableState.value.savedAccountName
+            if (saved) {
+                mutableState.value = mutableState.value.copy(
+                    savedAccountName = accountName,
+                    savedAccountDeleteFailed = false,
+                    savedAccountNotice = null,
+                )
+                return@launch
+            }
+            // Do not keep offering an older account after another one was authorized.
+            if (previous != null && previous != accountName) forgetSavedAccount()
+            mutableState.value = mutableState.value.copy(
+                savedAccountNotice = "アカウント名を保存できませんでした。今回の接続はそのまま使えます。",
+            )
+        }
+    }
 
     /** Claims one explicit AccountPicker Activity Result operation. */
     fun beginRealAccountSelection(): PendingGoogleAccountSelection? {
@@ -210,6 +311,10 @@ internal class PrivateGoogleAuthorizationViewModel(
             )
             return
         }
+        installRealAccount(accountName)
+    }
+
+    private fun installRealAccount(accountName: String): Boolean {
         realGateway?.disableInApp(GoogleFeature.CALENDAR)
         realGateway = runCatching { realGatewayFactory(appContext, accountName) }
             .getOrElse {
@@ -217,7 +322,7 @@ internal class PrivateGoogleAuthorizationViewModel(
                     status = PrivateGoogleAuthStatus.ERROR,
                     message = "認可Sessionを安全に作成できません。認証を開始していません。",
                 )
-                return
+                return false
             }.also { it.disableInApp(GoogleFeature.GMAIL) }
         mutableState.value = mutableState.value.copy(
             hasSelectedAccount = true,
@@ -230,6 +335,7 @@ internal class PrivateGoogleAuthorizationViewModel(
             status = PrivateGoogleAuthStatus.ACCOUNT_SELECTED,
             message = "アカウントを選択しました。Calendar認可は別の明示操作が必要です。",
         )
+        return true
     }
 
     /** Fail closed if Android cannot return the request identity with an AccountPicker result. */
@@ -277,6 +383,7 @@ internal class PrivateGoogleAuthorizationViewModel(
             mutableState.value.status == PrivateGoogleAuthStatus.CONSENT_PENDING
         ) return
         val currentGeneration = generation
+        authorizationTicket = accountStore?.ticket() ?: 0L
         val requestedScopes = PrivatePrimaryCalendarScopeContract.scopes
         // Claim the one authorization slot synchronously before scheduling gateway work.
         mutableState.value = mutableState.value.copy(
@@ -330,9 +437,13 @@ internal class PrivateGoogleAuthorizationViewModel(
                         )
                         consentLaunches.send(PendingGoogleConsentActivityResult(identity, pendingIntent))
                     }
-                    is AuthorizationOutcome.Rejected -> setFailure(
-                        "Calendar認可を開始できません: ${outcome.failure}", currentGeneration,
-                    )
+                    is AuthorizationOutcome.Rejected -> if (
+                        outcome.failure == AuthorizationFailure.ACCOUNT_UNAVAILABLE
+                    ) {
+                        dropUnavailableAccount(currentGeneration)
+                    } else {
+                        setFailure("Calendar認可を開始できません: ${outcome.failure}", currentGeneration)
+                    }
                 }
             } else {
                 when (val outcome = fakeGateway.authorize(requestedScopes)) {
@@ -454,7 +565,11 @@ internal class PrivateGoogleAuthorizationViewModel(
                 markAuthorized(gateway, identity.generation)
             }
             is AuthorizationOutcome.ConsentRequired -> setFailure("Calendarの読み取りScopeが承認されませんでした。", identity.generation)
-            is AuthorizationOutcome.Rejected -> setFailure("Calendar認可結果を拒否しました: ${outcome.failure}", identity.generation)
+            is AuthorizationOutcome.Rejected -> if (outcome.failure == AuthorizationFailure.ACCOUNT_UNAVAILABLE) {
+                dropUnavailableAccount(identity.generation)
+            } else {
+                setFailure("Calendar認可結果を拒否しました: ${outcome.failure}", identity.generation)
+            }
         }
     }
 
@@ -502,6 +617,7 @@ internal class PrivateGoogleAuthorizationViewModel(
     fun disconnectCalendarInApp() {
         if (mutableState.value.status == PrivateGoogleAuthStatus.REVOKING) return
         generation++
+        forgetSavedAccount()
         if (realOAuthEnabled) realGateway?.disableInApp(GoogleFeature.CALENDAR)
         else fakeGateway.disableInApp(GoogleFeature.CALENDAR)
         closeCalendarSession()
@@ -552,6 +668,8 @@ internal class PrivateGoogleAuthorizationViewModel(
 
         val targetSessionId = gateway.authorizationSessionId ?: return false
         generation++
+        // The stored name goes when the revoke starts, whatever Google answers later.
+        forgetSavedAccount()
         val revokeGeneration = generation
         gateway.disableInApp(GoogleFeature.CALENDAR)
         gateway.disableInApp(GoogleFeature.GMAIL)
@@ -624,6 +742,25 @@ internal class PrivateGoogleAuthorizationViewModel(
                 "Mock認可に成功しました。Calendar表示は架空データです。実データは取得しません。"
             },
         )
+        if (gateway === realGateway) rememberAuthorizedAccount()
+    }
+
+    /** Only for a definite "this account cannot be used"; temporary failures keep the stored name. */
+    private fun dropUnavailableAccount(requestGeneration: Long) {
+        if (requestGeneration != generation) return
+        val accountName = mutableState.value.selectedAccountDisplayName
+        if (accountName != null && accountName == mutableState.value.savedAccountName) forgetSavedAccount()
+        generation++
+        closeCalendarSession()
+        cancelPendingRealConsent()
+        realGateway?.disableInApp(GoogleFeature.CALENDAR)
+        realGateway = null
+        mutableState.value = mutableState.value.copy(
+            hasSelectedAccount = false,
+            selectedAccountDisplayName = null,
+            status = PrivateGoogleAuthStatus.ERROR,
+            message = "このGoogleアカウントは利用できません。「Googleアカウントを選ぶ」で選び直してください。",
+        )
     }
 
     private fun setFailure(message: String, requestGeneration: Long) {
@@ -676,6 +813,14 @@ internal class PrivateGoogleAuthorizationViewModel(
 
     companion object {
         const val GOOGLE_ACCOUNT_TYPE = "com.google"
+        private const val DELETE_FAILED =
+            "保存したアカウント名を削除できませんでした。端末に残っている可能性があります。もう一度削除してください。"
+        private val BUSY_STATUSES = setOf(
+            PrivateGoogleAuthStatus.ACCOUNT_SELECTION_PENDING,
+            PrivateGoogleAuthStatus.AUTHORIZING,
+            PrivateGoogleAuthStatus.CONSENT_PENDING,
+            PrivateGoogleAuthStatus.REVOKING,
+        )
     }
 }
 
@@ -691,6 +836,10 @@ internal class PrivateGoogleAuthorizationViewModelFactory(
             context = appContext,
             enabledInThisVariant = BuildConfig.PRIVATE_GOOGLE_AUTH_UI_ENABLED,
             realOAuthEnabled = BuildConfig.OWNER_PRIVATE_BETA_GOOGLE_OAUTH_ENABLED,
+            accountStore = savedGoogleAccountStoreFor(
+                BuildConfig.BUILD_TYPE,
+                BuildConfig.OWNER_PRIVATE_BETA_GOOGLE_OAUTH_ENABLED,
+            ) { keystoreSavedGoogleAccountStore(appContext) },
         ) as T
     }
 }

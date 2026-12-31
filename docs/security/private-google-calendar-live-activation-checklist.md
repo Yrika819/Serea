@@ -48,7 +48,7 @@ Do not begin these steps until the Owner separately approves the specific phase 
 
 - [ ] Owner approves how Calendar-origin data is displayed, retained in memory, cleared on disconnect/revoke, and excluded from logs and build/CI artifacts.
 - [ ] Confirm no automatic Calendar-to-Chat or Calendar-to-Cloud-AI dispatch. Any future user-requested handoff must pass the existing explicit local confirmation and egress/usage/dispatch checks.
-- [ ] Verify no token persistence, account-name persistence, event-content analytics, crash-report payload, or CI artifact capture is introduced.
+- [ ] Verify no persistence of tokens, authorization codes, Calendar event content, or consent results, and no event-content analytics, crash-report payload, or CI artifact capture, is introduced. The only account data that may be persisted is the account name of the last successful authorization, encrypted on the device, in Private Beta builds with OAuth enabled ([ADR-0048](../decisions/ADR-0048-private-beta-saved-account-name.md)).
 - [ ] Review app-local disconnect versus Google Grant revoke as distinct operations; require explicit confirmation before provider-wide revoke.
 - [ ] Review session generation binding, stale-result rejection, process-death recovery, and reauthorization UX with tests on the exact candidate SHA.
 

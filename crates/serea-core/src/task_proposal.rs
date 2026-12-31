@@ -1,10 +1,11 @@
 //! Task-book proposals: propose, ask a person, permit once, record the result.
 //!
-//! These are stages 1 and 2 of the line conversation → proposal → approval →
-//! task book (`docs/plans/2026-12-30-task-proposal-approval-stages.md`). One
-//! operation exists, "add one task to the Android task book", and it always
-//! needs a human decision. Core permits it once and records what the device
-//! reports; it never performs it.
+//! These are the Core side of the line conversation → proposal → approval →
+//! task book (`docs/plans/2026-12-30-task-proposal-approval-stages.md`). Three
+//! operations exist, adding, completing and changing one task of the Android
+//! task book, and each always needs a human decision. Core permits it once and
+//! records what the device reports; it never performs it. Approval, the permit
+//! and the report name the operation again, and another one is refused.
 //!
 //! The attempt starts when the permit is issued. Until the device reports
 //! success, or confirms that nothing was written, the result is unknown and no
@@ -62,8 +63,12 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Core, FixedClock};
 
-/// The only capability a task proposal can name.
+/// The capability of a proposal to add a task.
 pub const TASK_PROPOSAL_CAPABILITY: &str = "device.tasks.create";
+/// The capability of a proposal to complete a task.
+pub const TASK_COMPLETE_CAPABILITY: &str = "device.task_completion.write";
+/// The capability of a proposal to change a task.
+pub const TASK_UPDATE_CAPABILITY: &str = "device.tasks.write";
 /// How long a proposal waits for a decision. The bound is inclusive: a proposal
 /// is expired at the instant `expires_at`. This is the policy crate's maximum
 /// approval lifetime of thirty minutes.
@@ -76,17 +81,16 @@ pub const TASK_PROPOSAL_LIST_LIMIT: u16 = 64;
 
 const PROVIDER: &str = "device";
 const INPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-add-input.json";
+const COMPLETE_INPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-complete-input.json";
+const UPDATE_INPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-update-input.json";
 const OUTPUT_SCHEMA: &str = "https://serea.local/schemas/task-book-add-output.json";
 const INPUT_SCHEMA_DOCUMENT: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["content_digest","operation","proposal_id"],"properties":{"content_digest":{"type":"string","maxLength":71},"operation":{"type":"string","maxLength":8,"enum":["ADD_TASK"]},"proposal_id":{"type":"string","maxLength":31}}}"#;
+const COMPLETE_INPUT_SCHEMA_DOCUMENT: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["content_digest","operation","proposal_id"],"properties":{"content_digest":{"type":"string","maxLength":71},"operation":{"type":"string","maxLength":13,"enum":["COMPLETE_TASK"]},"proposal_id":{"type":"string","maxLength":31}}}"#;
+const UPDATE_INPUT_SCHEMA_DOCUMENT: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["content_digest","operation","proposal_id"],"properties":{"content_digest":{"type":"string","maxLength":71},"operation":{"type":"string","maxLength":11,"enum":["UPDATE_TASK"]},"proposal_id":{"type":"string","maxLength":31}}}"#;
 const OUTPUT_SCHEMA_DOCUMENT: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"recorded":{"type":"boolean"}}}"#;
-// Fixed text only: these reach durable rows and audit records.
-const TASK_TITLE: &str = "Add one task to the task book";
-const SUMMARY_KIND: &str = "device.tasks.create";
-const SUMMARY_TEXT: &str = "Add one task to the task book";
 const PERMIT_OWNER: &str = "task-proposal-permit";
 // Recorded as who cancelled the Task: the host, never the person.
 const WITHDRAWN_BY: &str = "SYSTEM";
-const APPLIED_SUMMARY: &str = "Added one task to the task book";
 const APPLIED_RESULT: &[u8] = br#"{"recorded":true}"#;
 const NOT_APPLIED_CODE: &str = "TASK_BOOK_WRITE_NOT_APPLIED";
 const NOT_APPLIED_MESSAGE: &str = "The device confirmed that nothing was written";
@@ -96,17 +100,66 @@ const CONSUMER_LEASE_MS: i64 = 120_000;
 /// later call.
 const MAX_SETTLE_PAGES: u16 = 64;
 
-/// The operation a proposal asks for.
+/// The operation a proposal asks for. Each has its own capability, and each
+/// needs a person's approval and gets one permit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskProposalOperation {
     /// Add one task to the Android task book.
     AddTask,
+    /// Mark one open task of the task book as done.
+    CompleteTask,
+    /// Change the title or the due date of one open task.
+    UpdateTask,
 }
 
+/// Fixed text only: these reach durable rows and audit records.
+struct OperationText {
+    wire_name: &'static str,
+    capability: &'static str,
+    input_schema: &'static str,
+    input_schema_document: &'static str,
+    /// The title of the proposal's Task and of its approval summary.
+    title: &'static str,
+    description: &'static str,
+    applied: &'static str,
+}
+
+const ADD_TEXT: OperationText = OperationText {
+    wire_name: "ADD_TASK",
+    capability: TASK_PROPOSAL_CAPABILITY,
+    input_schema: INPUT_SCHEMA,
+    input_schema_document: INPUT_SCHEMA_DOCUMENT,
+    title: "Add one task to the task book",
+    description: "Add one task, kept by the device, after a person approves it",
+    applied: "Added one task to the task book",
+};
+const COMPLETE_TEXT: OperationText = OperationText {
+    wire_name: "COMPLETE_TASK",
+    capability: TASK_COMPLETE_CAPABILITY,
+    input_schema: COMPLETE_INPUT_SCHEMA,
+    input_schema_document: COMPLETE_INPUT_SCHEMA_DOCUMENT,
+    title: "Complete one task in the task book",
+    description: "Complete one task, kept by the device, after a person approves it",
+    applied: "Completed one task in the task book",
+};
+const UPDATE_TEXT: OperationText = OperationText {
+    wire_name: "UPDATE_TASK",
+    capability: TASK_UPDATE_CAPABILITY,
+    input_schema: UPDATE_INPUT_SCHEMA,
+    input_schema_document: UPDATE_INPUT_SCHEMA_DOCUMENT,
+    title: "Change one task in the task book",
+    description: "Change one task, kept by the device, after a person approves it",
+    applied: "Changed one task in the task book",
+};
+
 impl TaskProposalOperation {
-    const fn wire_name(self) -> &'static str {
+    const ALL: [Self; 3] = [Self::AddTask, Self::CompleteTask, Self::UpdateTask];
+
+    const fn text(self) -> &'static OperationText {
         match self {
-            Self::AddTask => "ADD_TASK",
+            Self::AddTask => &ADD_TEXT,
+            Self::CompleteTask => &COMPLETE_TEXT,
+            Self::UpdateTask => &UPDATE_TEXT,
         }
     }
 }
@@ -174,6 +227,8 @@ pub struct UnfinishedTaskProposal {
     pub proposal_id: ProposalId,
     /// [`TaskProposalState::Pending`] or [`TaskProposalState::Approved`].
     pub state: TaskProposalState,
+    /// Operation stored with the proposal. Absent with the digest.
+    pub operation: Option<TaskProposalOperation>,
     /// Digest stored with the proposal. `None` only when the proposal was
     /// interrupted before its content reached the Task.
     pub content_digest: Option<Digest>,
@@ -183,7 +238,7 @@ pub struct UnfinishedTaskProposal {
     pub result: Option<TaskProposalResult>,
 }
 
-/// The one-time permission to add the proposed task.
+/// The one-time permission to carry out the proposed operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProposalPermit {
     /// The proposal this permits.
@@ -308,22 +363,31 @@ impl Core {
 }
 
 impl TaskProposals<'_> {
-    /// Installs the one capability and, only when the store has no policy at
-    /// all, a policy that requires approval for it. Safe to repeat. An
-    /// existing capability registry or policy is never replaced.
+    /// Installs the capabilities and, only when the store has no policy at
+    /// all, a policy that requires approval. Safe to repeat. The registry this
+    /// window installed while it could only add a task is updated to this one.
+    /// Any other capability registry, and any policy, is never replaced.
     pub fn enable(&mut self, now: EpochMillis) -> Result<(), TaskProposalError> {
         let contract = Contract::build()?;
         let store = &self.core.store;
         let events = &self.core.events;
-        if CapabilityRegistry::current_generation(store)?
-            .is_some_and(|current| current.manifest_digest() != contract.manifest.digest())
+        if let Some(current) = CapabilityRegistry::current_generation(store)?
+            && current.manifest_digest() != contract.manifest.digest()
         {
-            return Err(TaskProposalError::RegistryInUse);
+            let previous = Contract::add_only()?;
+            if current.manifest_digest() != previous.manifest.digest()
+                || current.schema_catalog_digest() != previous.manifest.catalog_digest()
+            {
+                return Err(TaskProposalError::RegistryInUse);
+            }
+            // Reusing it checks every stored member and default against it.
+            serea_capability::install(store, events, &previous.manifest, &previous.registry, now)
+                .map_err(|_| TaskProposalError::Refused)?;
         }
         serea_capability::install(store, events, &contract.manifest, &contract.registry, now)
             .map_err(|_| TaskProposalError::Refused)?;
-        // Approval does not depend on this rule: the descriptor itself requires
-        // DEVICE_USER authorization, which no Allow rule can lower.
+        // Approval does not depend on this rule: every descriptor itself
+        // requires DEVICE_USER authorization, which no Allow rule can lower.
         if serea_policy::load_active_revision(store)
             .map_err(|_| TaskProposalError::Refused)?
             .is_none()
@@ -333,7 +397,12 @@ impl TaskProposals<'_> {
                 100,
                 true,
                 RuleMatch {
-                    capability_id: Some(contract.capability_id.clone()),
+                    capability_id: Some(
+                        contract
+                            .of(TaskProposalOperation::AddTask)?
+                            .capability_id
+                            .clone(),
+                    ),
                     ..Default::default()
                 },
                 RuleDecision::RequireApproval,
@@ -384,11 +453,15 @@ impl TaskProposals<'_> {
             Err(EngineError::TaskNotFound) => self
                 .core
                 .tasks
-                .create_task(new_task(&ids, now)?, &context)?,
+                .create_task(new_task(&ids, proposal.operation, now)?, &context)?,
             Err(error) => return Err(error.into()),
         };
         if record.task.state == TaskState::Cancelled {
             return Err(TaskProposalError::Withdrawn);
+        }
+        // An interrupted call of another operation left this Task.
+        if record.task.title.as_str() != proposal.operation.text().title {
+            return Err(TaskProposalError::Conflict);
         }
         if record.task.state == TaskState::Received {
             record = self.core.tasks.start_planning(
@@ -412,7 +485,7 @@ impl TaskProposals<'_> {
                     MixedCapabilityPlanStep::Capability(CapabilityPlanStep {
                         step_id: ids.action.clone(),
                         sequence: 2,
-                        capability_id: contract.capability_id.clone(),
+                        capability_id: contract.of(proposal.operation)?.capability_id.clone(),
                         arguments: arguments(proposal),
                         requested_by: RequestedBy::Model,
                     }),
@@ -422,6 +495,7 @@ impl TaskProposals<'_> {
             )?;
         }
         self.require_same_content(&ids, &prepared, TaskProposalError::Conflict)?;
+        self.require_current_registry(&ids, prepared.generation_id())?;
 
         let evaluation = self.core.tasks.evaluate_prepared_action(&prepared)?;
         if !matches!(evaluation.decision, PolicyDecision::RequireApproval(_)) {
@@ -431,6 +505,7 @@ impl TaskProposals<'_> {
         let request = approval_request(
             &contract,
             &ids,
+            proposal.operation,
             &RequestFacts {
                 plan_revision: evaluation.evidence.input_facts().plan_revision,
                 generation_id: prepared.generation_id(),
@@ -461,17 +536,16 @@ impl TaskProposals<'_> {
             .transpose()
     }
 
-    /// Records a person's approval of exactly the content they were shown.
-    /// Repeating an approval creates no second grant.
+    /// Records a person's approval of exactly the operation and content they
+    /// were shown. Repeating an approval creates no second grant.
     pub fn approve(
         &mut self,
-        proposal_id: &ProposalId,
-        content_digest: &Digest,
+        proposal: &TaskProposal,
         responder: &TaskProposalResponder,
         authenticator: &dyn TaskProposalAuthenticator,
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
-        let ids = Ids::derive(proposal_id)?;
+        let ids = Ids::derive(&proposal.proposal_id)?;
         let authenticated = authenticate(
             &ids,
             ApprovalResponseDecisionV1::Grant,
@@ -481,13 +555,9 @@ impl TaskProposals<'_> {
         )?;
         let request = self.require_request(&ids)?;
         let (contract, snapshot) = self.snapshot()?;
-        let claimed = TaskProposal {
-            proposal_id: proposal_id.clone(),
-            operation: TaskProposalOperation::AddTask,
-            content_digest: content_digest.clone(),
-        };
-        let prepared = prepare(&contract, &snapshot, &ids, &claimed)?;
+        let prepared = prepare(&contract, &snapshot, &ids, proposal)?;
         self.require_same_content(&ids, &prepared, TaskProposalError::DigestMismatch)?;
+        self.require_current_registry(&ids, prepared.generation_id())?;
         self.decide(
             &ids,
             &request,
@@ -712,32 +782,60 @@ impl TaskProposals<'_> {
                 ApprovalRequestStatus::Denied | ApprovalRequestStatus::Expired => return Ok(None),
             },
         };
-        let content_digest = action
-            .map(|item| self.stored_content_digest(&item.step.input_digest))
+        let content = action
+            .map(|item| self.stored_content(&item.step.input_digest))
             .transpose()?;
+        let (operation, content_digest) = content.unzip();
         Ok(Some(UnfinishedTaskProposal {
             proposal_id,
             state,
+            operation,
             content_digest,
             expires_at,
             result,
         }))
     }
 
-    /// Reads the digest back from the arguments Core stored with the step.
-    fn stored_content_digest(&self, input_digest: &Digest) -> Result<Digest, TaskProposalError> {
+    /// Reads the operation and digest back from the arguments Core stored with
+    /// the step.
+    fn stored_content(
+        &self,
+        input_digest: &Digest,
+    ) -> Result<(TaskProposalOperation, Digest), TaskProposalError> {
         let blob = BlobRef::new(input_digest.clone(), DataClass::Personal);
         let bytes = self.core.store.transact(|tx| tx.get_blob(&blob))?;
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("content_digest")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| TaskProposalError::Refused)?;
+        let field = |name: &str| value.get(name).and_then(Value::as_str);
+        let operation = field("operation")
+            .and_then(|name| {
+                TaskProposalOperation::ALL
+                    .into_iter()
+                    .find(|operation| operation.text().wire_name == name)
             })
-            .and_then(|digest| Digest::new(digest).ok())
-            .ok_or(TaskProposalError::Refused)
+            .ok_or(TaskProposalError::Refused)?;
+        let digest = field("content_digest")
+            .and_then(|digest| Digest::new(digest.to_owned()).ok())
+            .ok_or(TaskProposalError::Refused)?;
+        Ok((operation, digest))
+    }
+
+    fn stored_operation(&self, ids: &Ids) -> Result<TaskProposalOperation, TaskProposalError> {
+        Ok(self.stored_content(&self.stored_arguments_digest(ids)?)?.0)
+    }
+
+    /// A proposal made under an earlier registry is only settled: it is neither
+    /// approved nor permitted under this one.
+    fn require_current_registry(
+        &self,
+        ids: &Ids,
+        generation_id: i64,
+    ) -> Result<(), TaskProposalError> {
+        if self.core.store.get_task_registry_generation(&ids.task)? == Some(generation_id) {
+            Ok(())
+        } else {
+            Err(TaskProposalError::Refused)
+        }
     }
 
     /// The expiry a proposal would have had, for one whose request was never raised.
@@ -760,16 +858,21 @@ impl TaskProposals<'_> {
     /// refuses the permit, and a denial by current policy always wins.
     pub fn permit(
         &mut self,
-        proposal_id: &ProposalId,
-        content_digest: &Digest,
+        proposal: &TaskProposal,
         responder: &TaskProposalResponder,
         authenticator: &dyn TaskProposalAuthenticator,
         now: EpochMillis,
     ) -> Result<TaskProposalPermit, TaskProposalError> {
+        let TaskProposal {
+            proposal_id,
+            operation,
+            content_digest,
+        } = proposal;
+        let operation = *operation;
         require_responder(responder, authenticator)?;
         let ids = Ids::derive(proposal_id)?;
         let request = self.require_request(&ids)?;
-        self.require_reported_content(&ids, content_digest)?;
+        self.require_reported_content(&ids, operation, content_digest)?;
         if self.is_withdrawn(&request)? {
             return Err(TaskProposalError::Withdrawn);
         }
@@ -799,12 +902,8 @@ impl TaskProposals<'_> {
             .ok_or(TaskProposalError::Refused)?;
 
         let (contract, snapshot) = self.snapshot()?;
-        let claimed = TaskProposal {
-            proposal_id: proposal_id.clone(),
-            operation: TaskProposalOperation::AddTask,
-            content_digest: content_digest.clone(),
-        };
-        let prepared = prepare(&contract, &snapshot, &ids, &claimed)?;
+        let prepared = prepare(&contract, &snapshot, &ids, proposal)?;
+        self.require_current_registry(&ids, prepared.generation_id())?;
         let evaluation = self.core.tasks.evaluate_prepared_action(&prepared)?;
         // The grant satisfies a requirement for approval and nothing else.
         if !matches!(evaluation.decision, PolicyDecision::RequireApproval(_))
@@ -816,7 +915,7 @@ impl TaskProposals<'_> {
             grant_id: &ids.grant,
             policy_revision_id: evaluation.evidence.policy_revision_id(),
             policy_rules_digest: evaluation.evidence.policy_rules_digest(),
-            capability_id: &contract.capability_id,
+            capability_id: &contract.of(operation)?.capability_id,
             generation_id: prepared.generation_id(),
         };
         let actor_id = actor("serea-core")?;
@@ -834,7 +933,7 @@ impl TaskProposals<'_> {
         )? {
             GrantConsumptionOutcome::Consumed { .. } => Ok(TaskProposalPermit {
                 proposal_id: proposal_id.clone(),
-                operation: TaskProposalOperation::AddTask,
+                operation,
                 content_digest: content_digest.clone(),
                 idempotency_key,
                 expires_at: request.expires_at,
@@ -853,17 +952,22 @@ impl TaskProposals<'_> {
     /// never replace each other; an unknown report never replaces either.
     pub fn record_result(
         &mut self,
-        proposal_id: &ProposalId,
-        content_digest: &Digest,
+        proposal: &TaskProposal,
         result: TaskProposalResult,
         responder: &TaskProposalResponder,
         authenticator: &dyn TaskProposalAuthenticator,
         now: EpochMillis,
     ) -> Result<TaskProposalStatus, TaskProposalError> {
+        let TaskProposal {
+            proposal_id,
+            operation,
+            content_digest,
+        } = proposal;
+        let operation = *operation;
         require_responder(responder, authenticator)?;
         let ids = Ids::derive(proposal_id)?;
         let request = self.require_request(&ids)?;
-        self.require_reported_content(&ids, content_digest)?;
+        self.require_reported_content(&ids, operation, content_digest)?;
         if request.status != ApprovalRequestStatus::Approved {
             return Err(TaskProposalError::NotPermitted);
         }
@@ -897,7 +1001,7 @@ impl TaskProposals<'_> {
                 }
             }
             TaskProposalResult::Succeeded => {
-                let receipt = receipt(&ids, &action, now)?;
+                let receipt = receipt(&ids, operation, &action, now)?;
                 self.core
                     .tasks
                     .record_reconciled_outcome(
@@ -993,6 +1097,7 @@ impl TaskProposals<'_> {
         }
 
         let contract = Contract::build()?;
+        let operation = self.stored_operation(ids)?;
         let generation_id = self
             .core
             .store
@@ -1001,6 +1106,7 @@ impl TaskProposals<'_> {
         let rebuilt = approval_request(
             &contract,
             ids,
+            operation,
             &RequestFacts {
                 plan_revision: request.plan_revision,
                 generation_id,
@@ -1159,16 +1265,18 @@ impl TaskProposals<'_> {
             .ok_or(TaskProposalError::Refused)
     }
 
-    /// Compares a digest the host names with the stored one. It does not depend
-    /// on the capability registry, so a result can be recorded after a change.
+    /// Compares the operation and digest the host names with the stored ones.
+    /// It does not depend on the capability registry, so a result can be
+    /// recorded after a change.
     fn require_reported_content(
         &self,
         ids: &Ids,
+        operation: TaskProposalOperation,
         content_digest: &Digest,
     ) -> Result<(), TaskProposalError> {
         let claimed = TaskProposal {
             proposal_id: ids.proposal.clone(),
-            operation: TaskProposalOperation::AddTask,
+            operation,
             content_digest: content_digest.clone(),
         };
         let digest = serde_json::to_string(&arguments_map(&claimed))
@@ -1203,8 +1311,11 @@ impl TaskProposals<'_> {
         let current = CapabilityRegistry::current_generation(store)?
             .filter(|current| current.manifest_digest() == contract.manifest.digest())
             .ok_or(TaskProposalError::NotEnabled)?;
-        let mut eligibility = HashMap::new();
-        eligibility.insert(contract.descriptor_digest.clone(), true);
+        let eligibility: HashMap<Digest, bool> = contract
+            .capabilities
+            .iter()
+            .map(|capability| (capability.descriptor_digest.clone(), true))
+            .collect();
         let snapshot = block_on(CapabilityAvailabilitySnapshotV1::build_for_generation(
             contract.manifest.clone(),
             current.generation_id(),
@@ -1265,95 +1376,141 @@ fn derived_body(domain: &str, proposal: &ProposalId) -> String {
         .collect()
 }
 
-/// The one reviewed capability and its non-executing provider declaration.
-struct Contract {
+/// One reviewed capability.
+struct Capability {
+    operation: TaskProposalOperation,
     capability_id: CapabilityId,
     descriptor_digest: Digest,
     descriptor: CapabilityDescriptor,
+}
+
+/// The reviewed capabilities and their non-executing provider declaration.
+struct Contract {
+    capabilities: Vec<Capability>,
     manifest: CapabilityManifestV1,
     registry: ProviderRegistry,
 }
 
 impl Contract {
     fn build() -> Result<Self, TaskProposalError> {
+        Self::with(&TaskProposalOperation::ALL)
+    }
+
+    /// The registry installed while the window could only add a task. It must
+    /// stay as it was, so that such a store is recognised.
+    fn add_only() -> Result<Self, TaskProposalError> {
+        Self::with(&[TaskProposalOperation::AddTask])
+    }
+
+    fn of(&self, operation: TaskProposalOperation) -> Result<&Capability, TaskProposalError> {
+        self.capabilities
+            .iter()
+            .find(|capability| capability.operation == operation)
+            .ok_or(TaskProposalError::Refused)
+    }
+
+    fn with(operations: &[TaskProposalOperation]) -> Result<Self, TaskProposalError> {
         let refused = |_| TaskProposalError::Refused;
-        let capability_id = CapabilityId::new(TASK_PROPOSAL_CAPABILITY).map_err(refused)?;
-        let descriptor = CapabilityDescriptor::new(CapabilityDescriptorDraft {
-            id: capability_id.clone(),
-            version: SemVer::new("1.0.0").map_err(refused)?,
-            title: DescriptorTitle::new(TASK_TITLE).map_err(refused)?,
-            description: DescriptorDescription::new(
-                "Add one task, kept by the device, after a person approves it",
-            )
-            .map_err(refused)?,
-            provider_id: ProviderId::new(PROVIDER).map_err(refused)?,
-            implementation_id: None,
-            input_schema: JsonSchemaRef::new(INPUT_SCHEMA).map_err(refused)?,
-            output_schema: JsonSchemaRef::new(OUTPUT_SCHEMA).map_err(refused)?,
-            side_effect_class: SideEffectClass::DeviceState,
-            risk_class: RiskClass::ReversibleWrite,
-            required_authorization: Authorization::DeviceUser,
-            replay_safety: ReplaySafety::Conditional,
-            data_class: DataClass::Personal,
-            root_requirement: RootRequirement::NotRequired,
-            idempotency_support: IdempotencySupport::Emulated,
-            max_duration_ms: 30_000,
-            cost_class: CostClass::Free,
-            experimental: false,
-        })
-        .map_err(refused)?;
-        let catalog = CapabilitySchemaCatalogV1::build(BTreeMap::from([
-            (INPUT_SCHEMA.to_owned(), INPUT_SCHEMA_DOCUMENT.to_owned()),
-            (OUTPUT_SCHEMA.to_owned(), OUTPUT_SCHEMA_DOCUMENT.to_owned()),
-        ]))
-        .map_err(|_| TaskProposalError::Refused)?;
-        let descriptor_digest = serea_capability::descriptor_semantic_digest(&descriptor, &catalog)
-            .map_err(|_| TaskProposalError::Refused)?;
+        let mut documents =
+            BTreeMap::from([(OUTPUT_SCHEMA.to_owned(), OUTPUT_SCHEMA_DOCUMENT.to_owned())]);
+        for operation in operations {
+            let text = operation.text();
+            documents.insert(
+                text.input_schema.to_owned(),
+                text.input_schema_document.to_owned(),
+            );
+        }
+        let catalog =
+            CapabilitySchemaCatalogV1::build(documents).map_err(|_| TaskProposalError::Refused)?;
         let schema_digest = |uri: &str| {
             catalog
                 .document_digest(uri)
                 .cloned()
                 .ok_or(TaskProposalError::Refused)
         };
-        let entry = ManifestEntryV1 {
-            descriptor: descriptor.clone(),
-            candidate_priority: 0,
-            descriptor_digest: descriptor_digest.clone(),
-            input_schema_digest: schema_digest(INPUT_SCHEMA)?,
-            output_schema_digest: schema_digest(OUTPUT_SCHEMA)?,
-        };
-        let manifest = CapabilityManifestV1::build(
-            vec![entry],
-            vec![(capability_id.clone(), descriptor.version().clone())],
-            catalog,
-        )
-        .map_err(|_| TaskProposalError::Refused)?;
-        let provider: Arc<dyn CapabilityProvider> = Arc::new(TaskBook(descriptor.clone()));
+        let mut capabilities = Vec::new();
+        let mut entries = Vec::new();
+        for &operation in operations {
+            let text = operation.text();
+            let capability_id = CapabilityId::new(text.capability).map_err(refused)?;
+            let descriptor = CapabilityDescriptor::new(CapabilityDescriptorDraft {
+                id: capability_id.clone(),
+                version: SemVer::new("1.0.0").map_err(refused)?,
+                title: DescriptorTitle::new(text.title).map_err(refused)?,
+                description: DescriptorDescription::new(text.description).map_err(refused)?,
+                provider_id: ProviderId::new(PROVIDER).map_err(refused)?,
+                implementation_id: None,
+                input_schema: JsonSchemaRef::new(text.input_schema).map_err(refused)?,
+                output_schema: JsonSchemaRef::new(OUTPUT_SCHEMA).map_err(refused)?,
+                side_effect_class: SideEffectClass::DeviceState,
+                risk_class: RiskClass::ReversibleWrite,
+                required_authorization: Authorization::DeviceUser,
+                replay_safety: ReplaySafety::Conditional,
+                data_class: DataClass::Personal,
+                root_requirement: RootRequirement::NotRequired,
+                idempotency_support: IdempotencySupport::Emulated,
+                max_duration_ms: 30_000,
+                cost_class: CostClass::Free,
+                experimental: false,
+            })
+            .map_err(refused)?;
+            let descriptor_digest =
+                serea_capability::descriptor_semantic_digest(&descriptor, &catalog)
+                    .map_err(|_| TaskProposalError::Refused)?;
+            entries.push(ManifestEntryV1 {
+                descriptor: descriptor.clone(),
+                candidate_priority: 0,
+                descriptor_digest: descriptor_digest.clone(),
+                input_schema_digest: schema_digest(text.input_schema)?,
+                output_schema_digest: schema_digest(OUTPUT_SCHEMA)?,
+            });
+            capabilities.push(Capability {
+                operation,
+                capability_id,
+                descriptor_digest,
+                descriptor,
+            });
+        }
+        let defaults = capabilities
+            .iter()
+            .map(|capability| {
+                (
+                    capability.capability_id.clone(),
+                    capability.descriptor.version().clone(),
+                )
+            })
+            .collect();
+        let manifest = CapabilityManifestV1::build(entries, defaults, catalog)
+            .map_err(|_| TaskProposalError::Refused)?;
+        let provider: Arc<dyn CapabilityProvider> = Arc::new(TaskBook(
+            capabilities
+                .iter()
+                .map(|capability| capability.descriptor.clone())
+                .collect(),
+        ));
         let registry =
             ProviderRegistry::build(vec![provider]).map_err(|_| TaskProposalError::Refused)?;
         Ok(Self {
-            capability_id,
-            descriptor_digest,
-            descriptor,
+            capabilities,
             manifest,
             registry,
         })
     }
 }
 
-struct TaskBook(CapabilityDescriptor);
+struct TaskBook(Vec<CapabilityDescriptor>);
 
 #[async_trait::async_trait]
 impl CapabilityProvider for TaskBook {
     fn provider_id(&self) -> ProviderId {
-        self.0.provider_id().clone()
+        ProviderId::new(PROVIDER).expect("static provider id")
     }
 
     fn capabilities(&self) -> Vec<CapabilityDescriptor> {
-        vec![self.0.clone()]
+        self.0.clone()
     }
 
-    /// Core never adds the task itself; the device does, in a later stage.
+    /// Core never writes the task book itself; the device does.
     async fn invoke(
         &self,
         _: &ActionRequest,
@@ -1458,6 +1615,7 @@ fn host_context<'a>(actor_id: &'a ActorId, actor_version: &'a SemVer) -> Transit
 /// Every field is a fixed string or an identity; no task content can reach it.
 fn receipt(
     ids: &Ids,
+    operation: TaskProposalOperation,
     action: &StepRecord,
     now: EpochMillis,
 ) -> Result<SideEffectReceipt, TaskProposalError> {
@@ -1469,7 +1627,7 @@ fn receipt(
         .ok_or(TaskProposalError::Refused)?;
     Ok(SideEffectReceipt {
         receipt_id: ReceiptId::new(format!("rcp_{body}")).map_err(refused)?,
-        capability_id: CapabilityId::new(TASK_PROPOSAL_CAPABILITY).map_err(refused)?,
+        capability_id: CapabilityId::new(operation.text().capability).map_err(refused)?,
         idempotency_key: action
             .step
             .idempotency_key
@@ -1481,7 +1639,7 @@ fn receipt(
             ProviderReference::new(format!("proposal_receipts:{}", ids.proposal.as_str()))
                 .map_err(refused)?,
         ),
-        effect_summary: EffectSummary::new(APPLIED_SUMMARY).map_err(refused)?,
+        effect_summary: EffectSummary::new(operation.text().applied).map_err(refused)?,
         observed_at: Timestamp::from_epoch_millis(now),
         replay_safe: false,
     })
@@ -1501,6 +1659,7 @@ struct RequestFacts {
 fn approval_request(
     contract: &Contract,
     ids: &Ids,
+    operation: TaskProposalOperation,
     facts: &RequestFacts,
 ) -> Result<ApprovalRequestV1, TaskProposalError> {
     let refused = |_| TaskProposalError::Refused;
@@ -1508,23 +1667,24 @@ fn approval_request(
         ids.action.clone(),
         facts.arguments_digest.clone(),
         json!({
-            "operation": TaskProposalOperation::AddTask.wire_name(),
+            "operation": operation.text().wire_name,
             "policy_revision": facts.policy_revision,
             "proposal_id": ids.proposal.as_str(),
         }),
         DataClass::Personal,
     )
     .map_err(|_| TaskProposalError::Refused)?;
-    let descriptor = &contract.descriptor;
+    let capability = contract.of(operation)?;
+    let descriptor = &capability.descriptor;
     ApprovalRequestV1::new(ApprovalRequestDraftV1 {
         approval_id: ids.approval.clone(),
         task_id: ids.task.clone(),
         task_kind: TaskKind::UserRequest,
         plan_revision: facts.plan_revision,
-        capability_id: contract.capability_id.clone(),
+        capability_id: capability.capability_id.clone(),
         capability_version: descriptor.version().clone(),
         registry_generation: facts.generation_id,
-        descriptor_digest: contract.descriptor_digest.clone(),
+        descriptor_digest: capability.descriptor_digest.clone(),
         risk_class: descriptor.risk_class(),
         side_effect_class: descriptor.side_effect_class(),
         authorization: descriptor.required_authorization(),
@@ -1532,8 +1692,8 @@ fn approval_request(
         requested_by: RequestedBy::Model,
         actions: ApprovalActionSetV1::new(vec![action]).map_err(|_| TaskProposalError::Refused)?,
         summary: SafeApprovalSummaryV1::from_host_builder(
-            SUMMARY_KIND,
-            SUMMARY_TEXT,
+            operation.text().capability,
+            operation.text().title,
             DataClass::Personal,
         )
         .map_err(refused)?,
@@ -1551,7 +1711,7 @@ fn arguments_map(proposal: &TaskProposal) -> Map<String, Value> {
     );
     map.insert(
         "operation".into(),
-        Value::String(proposal.operation.wire_name().to_owned()),
+        Value::String(proposal.operation.text().wire_name.to_owned()),
     );
     map.insert(
         "proposal_id".into(),
@@ -1572,7 +1732,7 @@ fn prepare(
 ) -> Result<PreparedActionV1, TaskProposalError> {
     serea_capability::prepare_action(
         snapshot,
-        &contract.capability_id,
+        &contract.of(proposal.operation)?.capability_id,
         ids.task.clone(),
         ids.action.clone(),
         &arguments(proposal),
@@ -1583,18 +1743,25 @@ fn prepare(
     .map_err(|_| TaskProposalError::Refused)
 }
 
-/// A proposal's Task has the fixed title and either no plan yet or the
+/// A proposal's Task has one of the fixed titles and either no plan yet or the
 /// proposal's own action step.
 fn is_proposal_task<'a>(title: &str, steps: impl Iterator<Item = &'a StepId>, ids: &Ids) -> bool {
     let mut steps = steps.peekable();
-    title == TASK_TITLE && (steps.peek().is_none() || steps.any(|step| *step == ids.action))
+    TaskProposalOperation::ALL
+        .iter()
+        .any(|operation| operation.text().title == title)
+        && (steps.peek().is_none() || steps.any(|step| *step == ids.action))
 }
 
-fn new_task(ids: &Ids, now: EpochMillis) -> Result<NewTask, TaskProposalError> {
+fn new_task(
+    ids: &Ids,
+    operation: TaskProposalOperation,
+    now: EpochMillis,
+) -> Result<NewTask, TaskProposalError> {
     Ok(NewTask {
         task_id: ids.task.clone(),
         kind: TaskKind::UserRequest,
-        title: TaskTitle::new(TASK_TITLE).map_err(|_| TaskProposalError::Refused)?,
+        title: TaskTitle::new(operation.text().title).map_err(|_| TaskProposalError::Refused)?,
         origin: TaskOrigin {
             kind: TaskOriginKind::new("USER_MESSAGE").map_err(|_| TaskProposalError::Refused)?,
             device_id: None,

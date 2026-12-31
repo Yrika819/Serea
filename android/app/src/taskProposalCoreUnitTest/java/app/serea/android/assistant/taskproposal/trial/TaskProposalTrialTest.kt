@@ -85,6 +85,8 @@ class TaskProposalTrialTest {
         val taskBook = TaskViewModel(tasks, ioDispatcher = Dispatchers.Unconfined)
 
         fun send(text: String) {
+            // The history is restored off this thread; a send before that is ignored.
+            runBlocking { withTimeout(10_000) { chat.state.first { !it.isRestoring } } }
             chat.updateInput(text)
             chat.sendMessage()
             runBlocking {
@@ -148,7 +150,7 @@ class TaskProposalTrialTest {
         assertNull(app.session.inbox.pending.value)
 
         app.send("タスク追加：　全角の題名")
-        assertEquals("全角の題名", app.session.inbox.pending.value!!.proposal.title)
+        assertEquals("全角の題名", app.session.inbox.pending.value!!.proposal!!.title)
     }
 
     @Test fun aTitleThatFailsTheCheckIsNotProposed() {

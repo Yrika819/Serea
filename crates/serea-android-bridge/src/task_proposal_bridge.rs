@@ -19,10 +19,12 @@ use serea_protocol::{
 };
 use std::sync::Mutex;
 
-/// The one operation a proposal can ask for.
+/// The operation a proposal asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TaskProposalBridgeOperation {
     AddTask,
+    CompleteTask,
+    UpdateTask,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -52,12 +54,14 @@ pub struct TaskProposalBridgeStatus {
     pub result: Option<TaskProposalBridgeResult>,
 }
 
-/// One proposal that still needs something from the device. `content_digest`
-/// is absent only when the proposal was interrupted before it was stored.
+/// One proposal that still needs something from the device. `operation` and
+/// `content_digest` are absent only when the proposal was interrupted before
+/// they were stored.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TaskProposalBridgeUnfinished {
     pub proposal_id: String,
     pub state: TaskProposalBridgeState,
+    pub operation: Option<TaskProposalBridgeOperation>,
     pub content_digest: Option<String>,
     pub expires_at_ms: i64,
     pub result: Option<TaskProposalBridgeResult>,
@@ -201,6 +205,35 @@ fn content_digest(value: String) -> Result<Digest, Error> {
     Digest::new(value).map_err(|_| Error::InvalidInput)
 }
 
+fn core_operation(operation: TaskProposalBridgeOperation) -> TaskProposalOperation {
+    match operation {
+        TaskProposalBridgeOperation::AddTask => TaskProposalOperation::AddTask,
+        TaskProposalBridgeOperation::CompleteTask => TaskProposalOperation::CompleteTask,
+        TaskProposalBridgeOperation::UpdateTask => TaskProposalOperation::UpdateTask,
+    }
+}
+
+fn bridge_operation(operation: TaskProposalOperation) -> TaskProposalBridgeOperation {
+    match operation {
+        TaskProposalOperation::AddTask => TaskProposalBridgeOperation::AddTask,
+        TaskProposalOperation::CompleteTask => TaskProposalBridgeOperation::CompleteTask,
+        TaskProposalOperation::UpdateTask => TaskProposalBridgeOperation::UpdateTask,
+    }
+}
+
+/// The values a call names again, so that another operation or content is refused.
+fn claimed(
+    proposal: String,
+    operation: TaskProposalBridgeOperation,
+    digest: String,
+) -> Result<TaskProposal, Error> {
+    Ok(TaskProposal {
+        proposal_id: proposal_id(proposal)?,
+        operation: core_operation(operation),
+        content_digest: content_digest(digest)?,
+    })
+}
+
 fn bridge_result(result: TaskProposalResult) -> TaskProposalBridgeResult {
     match result {
         TaskProposalResult::Succeeded => TaskProposalBridgeResult::Succeeded,
@@ -223,6 +256,7 @@ fn bridge_unfinished(entry: UnfinishedTaskProposal) -> TaskProposalBridgeUnfinis
     TaskProposalBridgeUnfinished {
         proposal_id: entry.proposal_id.as_str().to_owned(),
         state: bridge_state(entry.state),
+        operation: entry.operation.map(bridge_operation),
         content_digest: entry
             .content_digest
             .map(|digest| digest.as_str().to_owned()),
@@ -277,13 +311,7 @@ pub fn task_proposal_propose(
     operation: TaskProposalBridgeOperation,
     digest: String,
 ) -> Result<TaskProposalBridgeStatus, Error> {
-    let proposal = TaskProposal {
-        proposal_id: proposal_id(proposal)?,
-        operation: match operation {
-            TaskProposalBridgeOperation::AddTask => TaskProposalOperation::AddTask,
-        },
-        content_digest: content_digest(digest)?,
-    };
+    let proposal = claimed(proposal, operation, digest)?;
     with_proposals(handle, |mut proposals| {
         proposals
             .propose(&proposal, now()?)
@@ -313,16 +341,16 @@ pub fn task_proposal_approve(
     handle: u64,
     session: String,
     proposal: String,
+    operation: TaskProposalBridgeOperation,
     digest: String,
 ) -> Result<TaskProposalBridgeStatus, Error> {
-    let proposal = proposal_id(proposal)?;
-    let digest = content_digest(digest)?;
+    let proposal = claimed(proposal, operation, digest)?;
     with_session(
         handle,
         &session,
         |mut proposals, responder, authenticator| {
             proposals
-                .approve(&proposal, &digest, responder, authenticator, now()?)
+                .approve(&proposal, responder, authenticator, now()?)
                 .map(bridge_status)
                 .map_err(map_error)
         },
@@ -369,21 +397,19 @@ pub fn task_proposal_permit(
     handle: u64,
     session: String,
     proposal: String,
+    operation: TaskProposalBridgeOperation,
     digest: String,
 ) -> Result<TaskProposalBridgePermit, Error> {
-    let proposal = proposal_id(proposal)?;
-    let digest = content_digest(digest)?;
+    let proposal = claimed(proposal, operation, digest)?;
     with_session(
         handle,
         &session,
         |mut proposals, responder, authenticator| {
             proposals
-                .permit(&proposal, &digest, responder, authenticator, now()?)
+                .permit(&proposal, responder, authenticator, now()?)
                 .map(|permit| TaskProposalBridgePermit {
                     proposal_id: permit.proposal_id.as_str().to_owned(),
-                    operation: match permit.operation {
-                        TaskProposalOperation::AddTask => TaskProposalBridgeOperation::AddTask,
-                    },
+                    operation: bridge_operation(permit.operation),
                     content_digest: permit.content_digest.as_str().to_owned(),
                     idempotency_key: permit.idempotency_key.as_str().to_owned(),
                     expires_at_ms: permit.expires_at.get(),
@@ -398,11 +424,11 @@ pub fn task_proposal_record_result(
     handle: u64,
     session: String,
     proposal: String,
+    operation: TaskProposalBridgeOperation,
     digest: String,
     result: TaskProposalBridgeResult,
 ) -> Result<TaskProposalBridgeStatus, Error> {
-    let proposal = proposal_id(proposal)?;
-    let digest = content_digest(digest)?;
+    let proposal = claimed(proposal, operation, digest)?;
     let result = match result {
         TaskProposalBridgeResult::Succeeded => TaskProposalResult::Succeeded,
         TaskProposalBridgeResult::Failed => TaskProposalResult::Failed,
@@ -413,7 +439,7 @@ pub fn task_proposal_record_result(
         &session,
         |mut proposals, responder, authenticator| {
             proposals
-                .record_result(&proposal, &digest, result, responder, authenticator, now()?)
+                .record_result(&proposal, result, responder, authenticator, now()?)
                 .map(bridge_status)
                 .map_err(map_error)
         },

@@ -100,6 +100,14 @@ fn proposal(suffix: char, salted: &str) -> TaskProposal {
     }
 }
 
+/// The operation and content a call names again.
+fn claim(suffix: char, operation: TaskProposalOperation, salted: &str) -> TaskProposal {
+    TaskProposal {
+        operation,
+        ..proposal(suffix, salted)
+    }
+}
+
 fn responder() -> TaskProposalResponder {
     TaskProposalResponder {
         device_id: DeviceId::new("dev_00000000000000000000000001").unwrap(),
@@ -140,8 +148,7 @@ fn approval_is_recorded_once_and_the_task_becomes_ready_without_execution() {
 
     let approved = port
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20),
@@ -170,8 +177,7 @@ fn a_second_approval_adds_no_grant_and_cannot_be_reversed() {
     port.propose(&proposal('1', "salt-a"), at(10)).unwrap();
     let first = port
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20),
@@ -179,8 +185,7 @@ fn a_second_approval_adds_no_grant_and_cannot_be_reversed() {
         .unwrap();
     let second = port
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(30),
@@ -212,8 +217,7 @@ fn denial_is_recorded_and_cannot_be_approved_afterwards() {
     );
     assert!(matches!(
         port.approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(40)
@@ -244,8 +248,7 @@ fn expiry_is_inclusive_and_a_late_approval_is_refused() {
     assert_eq!(port.expire(&id('1'), at(due + 1)).unwrap(), expired);
     assert!(matches!(
         port.approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(due + 2)
@@ -256,8 +259,7 @@ fn expiry_is_inclusive_and_a_late_approval_is_refused() {
     // Nobody called expire for the second one: the late approval records it.
     assert!(matches!(
         port.approve(
-            &id('2'),
-            &digest("salt-b"),
+            &claim('2', TaskProposalOperation::AddTask, "salt-b"),
             &responder(),
             &Verified(true),
             at(due + 3)
@@ -287,8 +289,7 @@ fn an_approval_applies_only_to_its_own_proposal() {
 
     assert!(matches!(
         port.approve(
-            &id('2'),
-            &digest("salt-a"),
+            &claim('2', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20)
@@ -297,8 +298,7 @@ fn an_approval_applies_only_to_its_own_proposal() {
     ));
     assert!(matches!(
         port.approve(
-            &id('3'),
-            &digest("salt-a"),
+            &claim('3', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(21)
@@ -306,8 +306,7 @@ fn an_approval_applies_only_to_its_own_proposal() {
         Err(TaskProposalError::NotFound)
     ));
     port.approve(
-        &id('1'),
-        &digest("salt-a"),
+        &claim('1', TaskProposalOperation::AddTask, "salt-a"),
         &responder(),
         &Verified(true),
         at(22),
@@ -340,8 +339,7 @@ fn a_different_content_digest_neither_approves_nor_replaces_a_proposal() {
     ));
     assert!(matches!(
         port.approve(
-            &id('1'),
-            &digest("salt-other"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-other"),
             &responder(),
             &Verified(true),
             at(40)
@@ -361,8 +359,7 @@ fn an_unverified_responder_changes_nothing() {
     let pending = port.propose(&proposal('1', "salt-a"), at(10)).unwrap();
     for outcome in [
         port.approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(false),
             at(20),
@@ -397,8 +394,7 @@ fn pending_and_decided_proposals_survive_reopening() {
     );
     core.task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(200),
@@ -443,8 +439,7 @@ fn a_decision_is_durable_while_another_consumer_delays_the_task() {
     let delayed = core
         .task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20),
@@ -457,8 +452,7 @@ fn a_decision_is_durable_while_another_consumer_delays_the_task() {
     let caught_up = core
         .task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(30),
@@ -594,8 +588,7 @@ fn approved(core: &mut Core, suffix: char, salted: &str) {
     let mut port = core.task_proposals();
     port.propose(&proposal(suffix, salted), at(10)).unwrap();
     port.approve(
-        &id(suffix),
-        &digest(salted),
+        &claim(suffix, TaskProposalOperation::AddTask, salted),
         &responder(),
         &Verified(true),
         at(20),
@@ -610,8 +603,7 @@ fn permit(
     offset: i64,
 ) -> Result<TaskProposalPermit, TaskProposalError> {
     core.task_proposals().permit(
-        &id(suffix),
-        &digest(salted),
+        &claim(suffix, TaskProposalOperation::AddTask, salted),
         &responder(),
         &Verified(true),
         at(offset),
@@ -626,8 +618,7 @@ fn report(
 ) -> Result<Option<TaskProposalResult>, TaskProposalError> {
     core.task_proposals()
         .record_result(
-            &id(suffix),
-            &digest("salt-a"),
+            &claim(suffix, TaskProposalOperation::AddTask, "salt-a"),
             result,
             &responder(),
             &Verified(true),
@@ -662,8 +653,7 @@ fn a_permit_is_issued_once_and_names_only_what_the_device_needs() {
 
     assert!(matches!(
         core.task_proposals().permit(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(false),
             at(30)
@@ -746,8 +736,7 @@ fn nothing_but_a_live_approval_of_the_same_content_is_permitted() {
         .unwrap();
     port.expire(&id('3'), at(DUE)).unwrap();
     port.approve(
-        &id('4'),
-        &digest("salt-a"),
+        &claim('4', TaskProposalOperation::AddTask, "salt-a"),
         &responder(),
         &Verified(true),
         at(21),
@@ -847,8 +836,7 @@ fn any_policy_change_or_a_disabled_capability_refuses_the_permit() {
     let status = core
         .task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(30),
@@ -891,8 +879,7 @@ fn approval_closes_while_ten_minutes_of_execution_remain() {
     for offset in [APPROVE_BEFORE, DUE - 1] {
         assert!(matches!(
             port.approve(
-                &id('1'),
-                &digest("salt-a"),
+                &claim('1', TaskProposalOperation::AddTask, "salt-a"),
                 &responder(),
                 &Verified(true),
                 at(offset)
@@ -909,8 +896,7 @@ fn approval_closes_while_ten_minutes_of_execution_remain() {
         TaskProposalState::Denied
     );
     port.approve(
-        &id('2'),
-        &digest("salt-a"),
+        &claim('2', TaskProposalOperation::AddTask, "salt-a"),
         &responder(),
         &Verified(true),
         at(APPROVE_BEFORE - 1),
@@ -1029,8 +1015,7 @@ fn repeated_reports_agree_and_contradictions_are_refused() {
         );
         assert!(matches!(
             core.task_proposals().record_result(
-                &id('1'),
-                &digest("salt-a"),
+                &claim('1', TaskProposalOperation::AddTask, "salt-a"),
                 first,
                 &responder(),
                 &Verified(false),
@@ -1040,8 +1025,7 @@ fn repeated_reports_agree_and_contradictions_are_refused() {
         ));
         assert!(matches!(
             core.task_proposals().record_result(
-                &id('1'),
-                &digest("salt-other"),
+                &claim('1', TaskProposalOperation::AddTask, "salt-other"),
                 first,
                 &responder(),
                 &Verified(true),
@@ -1166,8 +1150,7 @@ fn a_decision_recorded_before_the_task_followed_survives_a_restart() {
         let mut port = core.task_proposals();
         let recorded = match decision {
             "approve" => port.approve(
-                &id('1'),
-                &digest("salt-a"),
+                &claim('1', TaskProposalOperation::AddTask, "salt-a"),
                 &responder(),
                 &Verified(true),
                 at(decided_at),
@@ -1191,8 +1174,7 @@ fn a_decision_recorded_before_the_task_followed_survives_a_restart() {
         let mut port = core.task_proposals();
         let repeated = match decision {
             "approve" => port.approve(
-                &id('1'),
-                &digest("salt-a"),
+                &claim('1', TaskProposalOperation::AddTask, "salt-a"),
                 &responder(),
                 &Verified(true),
                 at(later + 1),
@@ -1233,8 +1215,7 @@ fn a_permit_first_applies_an_unreflected_decision_or_refuses() {
         .unwrap();
     core.task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20),
@@ -1314,8 +1295,7 @@ fn assert_refused_as_withdrawn(core: &mut Core, suffix: char, offset: i64) {
     let mut port = core.task_proposals();
     assert!(matches!(
         port.approve(
-            &id(suffix),
-            &digest("salt-a"),
+            &claim(suffix, TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(offset)
@@ -1469,6 +1449,7 @@ fn the_unfinished_list_names_what_is_left_and_survives_a_restart() {
         .map(|(suffix, salted, state, result)| UnfinishedTaskProposal {
             proposal_id: id(suffix),
             state,
+            operation: Some(TaskProposalOperation::AddTask),
             content_digest: Some(digest(salted)),
             expires_at: at(DUE),
             result,
@@ -1571,8 +1552,7 @@ fn a_later_decision_wake_does_not_revive_a_withdrawn_proposal() {
     // Approved, but the Task has not followed yet.
     core.task_proposals()
         .approve(
-            &id('1'),
-            &digest("salt-a"),
+            &claim('1', TaskProposalOperation::AddTask, "salt-a"),
             &responder(),
             &Verified(true),
             at(20),
@@ -1595,4 +1575,439 @@ fn a_later_decision_wake_does_not_revive_a_withdrawn_proposal() {
         TaskState::Ready
     );
     assert_refused_as_withdrawn(&mut core, '1', 40);
+}
+
+// Completing and changing a task.
+
+const CHANGES: [TaskProposalOperation; 2] = [
+    TaskProposalOperation::CompleteTask,
+    TaskProposalOperation::UpdateTask,
+];
+
+fn change(suffix: char, operation: TaskProposalOperation) -> TaskProposal {
+    TaskProposal {
+        operation,
+        ..proposal(suffix, "salt-a")
+    }
+}
+
+fn approve_as(
+    core: &mut Core,
+    suffix: char,
+    operation: TaskProposalOperation,
+    offset: i64,
+) -> Result<TaskProposalState, TaskProposalError> {
+    core.task_proposals()
+        .approve(
+            &claim(suffix, operation, "salt-a"),
+            &responder(),
+            &Verified(true),
+            at(offset),
+        )
+        .map(|status| status.state)
+}
+
+fn permit_as(
+    core: &mut Core,
+    suffix: char,
+    operation: TaskProposalOperation,
+    offset: i64,
+) -> Result<TaskProposalPermit, TaskProposalError> {
+    core.task_proposals().permit(
+        &claim(suffix, operation, "salt-a"),
+        &responder(),
+        &Verified(true),
+        at(offset),
+    )
+}
+
+fn report_as(
+    core: &mut Core,
+    suffix: char,
+    operation: TaskProposalOperation,
+    result: TaskProposalResult,
+    offset: i64,
+) -> Result<Option<TaskProposalResult>, TaskProposalError> {
+    core.task_proposals()
+        .record_result(
+            &claim(suffix, operation, "salt-a"),
+            result,
+            &responder(),
+            &Verified(true),
+            at(offset),
+        )
+        .map(|status| status.result)
+}
+
+#[test]
+fn completing_and_changing_need_a_person_and_are_permitted_once() {
+    for (operation, wire, title, capability, applied) in [
+        (
+            TaskProposalOperation::CompleteTask,
+            "COMPLETE_TASK",
+            "Complete one task in the task book",
+            "device.task_completion.write",
+            "Completed one task in the task book",
+        ),
+        (
+            TaskProposalOperation::UpdateTask,
+            "UPDATE_TASK",
+            "Change one task in the task book",
+            "device.tasks.write",
+            "Changed one task in the task book",
+        ),
+    ] {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        let status = core
+            .task_proposals()
+            .propose(&change('1', operation), at(10))
+            .unwrap();
+        assert_eq!(status.state, TaskProposalState::Pending);
+        assert!(matches!(
+            permit_as(&mut core, '1', operation, 15),
+            Err(TaskProposalError::NotApproved)
+        ));
+        assert_eq!(db.text("SELECT title FROM tasks"), title);
+        assert_eq!(db.text("SELECT summary FROM approval_requests"), title);
+        assert_eq!(
+            db.text("SELECT scope FROM approval_request_actions"),
+            format!(
+                r#"{{"operation":"{wire}","policy_revision":1,"proposal_id":"prop_00000000000000000000000001"}}"#
+            )
+        );
+        assert_eq!(
+            approve_as(&mut core, '1', operation, 20).unwrap(),
+            TaskProposalState::Approved
+        );
+        let permit = permit_as(&mut core, '1', operation, 30).unwrap();
+        assert_eq!(permit.operation, operation);
+        assert!(matches!(
+            permit_as(&mut core, '1', operation, 31),
+            Err(TaskProposalError::AlreadyPermitted)
+        ));
+        assert_eq!(
+            report_as(&mut core, '1', operation, TaskProposalResult::Succeeded, 40).unwrap(),
+            Some(TaskProposalResult::Succeeded)
+        );
+        assert_eq!(db.count("SELECT COUNT(*) FROM approval_grants"), 1);
+        assert_eq!(db.count("SELECT COUNT(*) FROM approval_grant_uses"), 1);
+        assert_eq!(
+            db.text("SELECT capability_id FROM side_effect_receipts"),
+            capability
+        );
+        assert_eq!(
+            db.text("SELECT effect_summary FROM side_effect_receipts"),
+            applied
+        );
+    }
+}
+
+#[test]
+fn an_allow_all_policy_does_not_remove_the_decision_on_a_change() {
+    let db = Db::new();
+    let mut core = db.open(0);
+    activate(&db, serea_policy::RuleDecision::Allow, "allow_everything");
+    core.task_proposals().enable(at(4)).unwrap();
+    for (suffix, operation) in ['1', '2'].into_iter().zip(CHANGES) {
+        let status = core
+            .task_proposals()
+            .propose(&change(suffix, operation), at(10))
+            .unwrap();
+        assert_eq!(status.state, TaskProposalState::Pending);
+    }
+    assert_eq!(grants(&db), 0);
+}
+
+#[test]
+fn another_operation_is_neither_approved_permitted_nor_reported() {
+    let all = [
+        TaskProposalOperation::AddTask,
+        TaskProposalOperation::CompleteTask,
+        TaskProposalOperation::UpdateTask,
+    ];
+    for operation in all {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        core.task_proposals()
+            .propose(&change('1', operation), at(10))
+            .unwrap();
+        let others: Vec<_> = all
+            .into_iter()
+            .filter(|other| *other != operation)
+            .collect();
+        for &other in &others {
+            assert!(matches!(
+                core.task_proposals().propose(&change('1', other), at(12)),
+                Err(TaskProposalError::Conflict)
+            ));
+            assert!(matches!(
+                approve_as(&mut core, '1', other, 14),
+                Err(TaskProposalError::DigestMismatch)
+            ));
+        }
+        approve_as(&mut core, '1', operation, 20).unwrap();
+        for &other in &others {
+            assert!(matches!(
+                permit_as(&mut core, '1', other, 25),
+                Err(TaskProposalError::DigestMismatch)
+            ));
+        }
+        assert_eq!(spent(&db), (0, 1, 0));
+        permit_as(&mut core, '1', operation, 30).unwrap();
+        for &other in &others {
+            assert!(matches!(
+                report_as(&mut core, '1', other, TaskProposalResult::Succeeded, 40),
+                Err(TaskProposalError::DigestMismatch)
+            ));
+        }
+        assert_eq!(result_of(&mut core, '1'), Some(TaskProposalResult::Unknown));
+    }
+}
+
+#[test]
+fn an_interrupted_proposal_is_not_completed_as_another_operation() {
+    let db = Db::new();
+    let mut core = enabled(&db);
+    let fault = rusqlite::Connection::open(db.path()).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER injected BEFORE INSERT ON task_steps
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    core.task_proposals()
+        .propose(&change('1', TaskProposalOperation::CompleteTask), at(10))
+        .unwrap_err();
+    fault.execute_batch("DROP TRIGGER injected").unwrap();
+    assert!(matches!(
+        core.task_proposals()
+            .propose(&change('1', TaskProposalOperation::UpdateTask), at(20)),
+        Err(TaskProposalError::Conflict)
+    ));
+    assert_eq!(
+        unfinished(&mut core)[0].operation,
+        None,
+        "no step holds an operation yet"
+    );
+    assert_eq!(
+        core.task_proposals()
+            .propose(&change('1', TaskProposalOperation::CompleteTask), at(30))
+            .unwrap()
+            .state,
+        TaskProposalState::Pending
+    );
+}
+
+#[test]
+fn a_change_left_by_a_crash_is_listed_with_its_operation_and_settled() {
+    for operation in CHANGES {
+        let db = Db::new();
+        let mut core = enabled(&db);
+        core.task_proposals()
+            .propose(&change('1', operation), at(10))
+            .unwrap();
+        approve_as(&mut core, '1', operation, 20).unwrap();
+        permit_as(&mut core, '1', operation, 30).unwrap();
+        drop(core);
+
+        let mut core = db.open(1);
+        core.recover(at(100), "restart").unwrap();
+        let listed = unfinished(&mut core);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].operation, Some(operation));
+        assert_eq!(listed[0].result, Some(TaskProposalResult::Unknown));
+        assert_eq!(
+            report_as(&mut core, '1', operation, TaskProposalResult::Failed, 110).unwrap(),
+            Some(TaskProposalResult::Failed)
+        );
+        assert!(unfinished(&mut core).is_empty());
+    }
+}
+
+// A store written by main, whose registry can only add a task.
+
+fn add_only_store() -> Db {
+    let db = Db::new();
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(include_str!("fixtures/task_proposal_add_only_registry.sql"))
+        .unwrap();
+    db
+}
+
+#[test]
+fn the_add_only_registry_is_updated_once_and_its_proposals_are_only_settled() {
+    let db = add_only_store();
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM capability_registry_generations"),
+        1
+    );
+    let mut core = db.open(1);
+    core.recover(at(100), "update").unwrap();
+    core.task_proposals().enable(at(100)).unwrap();
+    core.task_proposals().enable(at(101)).unwrap();
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM capability_registry_generations"),
+        2
+    );
+    assert_eq!(
+        db.count("SELECT active_generation_id FROM capability_registry_state"),
+        2
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM policy_revisions"), 1);
+
+    let listed = unfinished(&mut core);
+    let left: Vec<_> = listed
+        .iter()
+        .map(|entry| {
+            (
+                entry.proposal_id.clone(),
+                entry.state,
+                entry.operation,
+                entry.result,
+            )
+        })
+        .collect();
+    let add = Some(TaskProposalOperation::AddTask);
+    let unknown = Some(TaskProposalResult::Unknown);
+    assert_eq!(
+        left,
+        [
+            (id('1'), TaskProposalState::Pending, add, None),
+            (id('2'), TaskProposalState::Approved, add, None),
+            (id('3'), TaskProposalState::Approved, add, unknown),
+            (id('4'), TaskProposalState::Approved, add, unknown),
+            (id('5'), TaskProposalState::Pending, add, None),
+        ]
+    );
+
+    // Nothing from before is executed under the new registry.
+    let grants_before = grants(&db);
+    let spent_before = spent(&db);
+    assert!(matches!(
+        approve_as(&mut core, '1', TaskProposalOperation::AddTask, 110),
+        Err(TaskProposalError::Refused)
+    ));
+    assert!(matches!(
+        permit_as(&mut core, '2', TaskProposalOperation::AddTask, 120),
+        Err(TaskProposalError::Refused)
+    ));
+    assert!(
+        core.task_proposals()
+            .propose(&proposal('5', "salt-a"), at(125))
+            .is_err()
+    );
+    assert_eq!(grants(&db), grants_before);
+    assert_eq!(spent(&db), spent_before);
+
+    // It is withdrawn or its report recorded, as at any start.
+    for suffix in ['1', '2', '5'] {
+        assert_eq!(
+            withdraw(&mut core, suffix, 130).unwrap(),
+            TaskProposalState::Withdrawn
+        );
+    }
+    let add = TaskProposalOperation::AddTask;
+    assert_eq!(
+        report_as(&mut core, '3', add, TaskProposalResult::Succeeded, 140).unwrap(),
+        Some(TaskProposalResult::Succeeded)
+    );
+    assert_eq!(
+        report_as(&mut core, '4', add, TaskProposalResult::Failed, 150).unwrap(),
+        Some(TaskProposalResult::Failed)
+    );
+    assert_eq!(
+        result_of(&mut core, '6'),
+        Some(TaskProposalResult::Succeeded)
+    );
+    assert!(unfinished(&mut core).is_empty());
+
+    // New proposals of every kind work.
+    for (suffix, operation) in ['7', '8', '9'].into_iter().zip([
+        TaskProposalOperation::AddTask,
+        TaskProposalOperation::CompleteTask,
+        TaskProposalOperation::UpdateTask,
+    ]) {
+        core.task_proposals()
+            .propose(&change(suffix, operation), at(200))
+            .unwrap();
+        approve_as(&mut core, suffix, operation, 210).unwrap();
+        permit_as(&mut core, suffix, operation, 220).unwrap();
+        assert_eq!(
+            report_as(
+                &mut core,
+                suffix,
+                operation,
+                TaskProposalResult::Succeeded,
+                230
+            )
+            .unwrap(),
+            Some(TaskProposalResult::Succeeded)
+        );
+    }
+}
+
+#[test]
+fn a_pending_add_from_before_the_update_can_still_be_denied() {
+    let db = add_only_store();
+    let mut core = db.open(1);
+    core.recover(at(100), "update").unwrap();
+    core.task_proposals().enable(at(100)).unwrap();
+    let status = core
+        .task_proposals()
+        .deny(&id('1'), &responder(), &Verified(true), at(110))
+        .unwrap();
+    assert_eq!(status.state, TaskProposalState::Denied);
+}
+
+#[test]
+fn a_registry_that_is_not_the_add_only_one_is_left_as_it_is() {
+    for tamper in [
+        "UPDATE capability_registry_generations SET manifest_digest = 'sha256:' || printf('%064d', 0)",
+        "UPDATE capability_registry_generations SET schema_catalog_digest = 'sha256:' || printf('%064d', 0)",
+        "DELETE FROM capability_generation_defaults",
+    ] {
+        let db = add_only_store();
+        let edit = rusqlite::Connection::open(db.path()).unwrap();
+        // The store guards these rows, so the guards are taken off first.
+        let guards: Vec<String> = edit
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let saved: Vec<String> = edit
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for name in &guards {
+            edit.execute_batch(&format!("DROP TRIGGER \"{name}\""))
+                .unwrap();
+        }
+        assert!(edit.execute(tamper, []).unwrap() > 0, "{tamper}");
+        for sql in &saved {
+            edit.execute_batch(sql).unwrap();
+        }
+        drop(edit);
+
+        let mut core = db.open(1);
+        let refused = core.task_proposals().enable(at(100)).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                TaskProposalError::RegistryInUse | TaskProposalError::Refused
+            ),
+            "{tamper}: {refused:?}"
+        );
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM capability_registry_generations"),
+            1,
+            "{tamper}"
+        );
+    }
 }

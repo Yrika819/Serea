@@ -84,8 +84,14 @@ fn approve_permit_and_report_once() {
     let db = Db::open();
     let session = task_proposal_open(db.handle).unwrap();
     propose(&db);
-    let approved =
-        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    let approved = task_proposal_approve(
+        db.handle,
+        session.clone(),
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
     assert_eq!(approved.state, State::Approved);
     assert!(approved.task_settled);
     let report = |outcome| {
@@ -93,21 +99,34 @@ fn approve_permit_and_report_once() {
             db.handle,
             session.clone(),
             PROPOSAL.into(),
+            Operation::AddTask,
             digest('a'),
             outcome,
         )
     };
     assert_eq!(report(Outcome::Succeeded), Err(Error::NotPermitted));
 
-    let permit =
-        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    let permit = task_proposal_permit(
+        db.handle,
+        session.clone(),
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
     assert_eq!(permit.proposal_id, PROPOSAL);
     assert_eq!(permit.operation, Operation::AddTask);
     assert_eq!(permit.content_digest, digest('a'));
     assert!(!permit.idempotency_key.is_empty());
     assert_eq!(permit.expires_at_ms, approved.expires_at_ms);
     assert_eq!(
-        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::AlreadyPermitted)
     );
 
@@ -145,7 +164,13 @@ fn only_this_cores_session_value_can_decide_permit_or_report() {
     for wrong in [OTHER_SESSION, "", "not-a-session"] {
         let wrong = wrong.to_owned();
         assert_eq!(
-            task_proposal_approve(db.handle, wrong.clone(), PROPOSAL.into(), digest('a')),
+            task_proposal_approve(
+                db.handle,
+                wrong.clone(),
+                PROPOSAL.into(),
+                Operation::AddTask,
+                digest('a')
+            ),
             Err(Error::NotAuthenticated)
         );
         assert_eq!(
@@ -153,7 +178,13 @@ fn only_this_cores_session_value_can_decide_permit_or_report() {
             Err(Error::NotAuthenticated)
         );
         assert_eq!(
-            task_proposal_permit(db.handle, wrong.clone(), PROPOSAL.into(), digest('a')),
+            task_proposal_permit(
+                db.handle,
+                wrong.clone(),
+                PROPOSAL.into(),
+                Operation::AddTask,
+                digest('a')
+            ),
             Err(Error::NotAuthenticated)
         );
         assert_eq!(
@@ -161,6 +192,7 @@ fn only_this_cores_session_value_can_decide_permit_or_report() {
                 db.handle,
                 wrong,
                 PROPOSAL.into(),
+                Operation::AddTask,
                 digest('a'),
                 Outcome::Succeeded
             ),
@@ -171,7 +203,14 @@ fn only_this_cores_session_value_can_decide_permit_or_report() {
         .unwrap()
         .unwrap();
     assert_eq!(status.state, State::Pending);
-    task_proposal_approve(db.handle, session, PROPOSAL.into(), digest('a')).unwrap();
+    task_proposal_approve(
+        db.handle,
+        session,
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -179,8 +218,22 @@ fn a_reopened_core_refuses_the_old_session_and_takes_the_late_report() {
     let mut db = Db::open();
     let first = task_proposal_open(db.handle).unwrap();
     propose(&db);
-    task_proposal_approve(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
-    task_proposal_permit(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    task_proposal_approve(
+        db.handle,
+        first.clone(),
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
+    task_proposal_permit(
+        db.handle,
+        first.clone(),
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
     let closed = db.handle;
     db.reopen();
     assert_eq!(
@@ -193,6 +246,7 @@ fn a_reopened_core_refuses_the_old_session_and_takes_the_late_report() {
             db.handle,
             first.clone(),
             PROPOSAL.into(),
+            Operation::AddTask,
             digest('a'),
             Outcome::Succeeded
         ),
@@ -201,17 +255,30 @@ fn a_reopened_core_refuses_the_old_session_and_takes_the_late_report() {
     let second = task_proposal_open(db.handle).unwrap();
     assert_ne!(first, second);
     assert_eq!(
-        task_proposal_permit(db.handle, first, PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            first,
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::NotAuthenticated)
     );
     assert_eq!(
-        task_proposal_permit(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            second.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::AlreadyPermitted)
     );
     let status = task_proposal_record_result(
         db.handle,
         second,
         PROPOSAL.into(),
+        Operation::AddTask,
         digest('a'),
         Outcome::Succeeded,
     )
@@ -225,11 +292,23 @@ fn a_denied_or_changed_proposal_gets_no_permit() {
     let session = task_proposal_open(db.handle).unwrap();
     propose(&db);
     assert_eq!(
-        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('b')),
+        task_proposal_approve(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('b')
+        ),
         Err(Error::DigestMismatch)
     );
     assert_eq!(
-        task_proposal_permit(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::NotApproved)
     );
     // Not overdue, so nothing changes.
@@ -246,11 +325,23 @@ fn a_denied_or_changed_proposal_gets_no_permit() {
         State::Denied
     );
     assert_eq!(
-        task_proposal_approve(db.handle, session.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_approve(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::AlreadyDecided)
     );
     assert_eq!(
-        task_proposal_permit(db.handle, session, PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            session,
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::AlreadyDecided)
     );
 }
@@ -283,7 +374,14 @@ fn a_reopened_core_lists_what_is_left_and_withdraws_the_unpermitted_one() {
     let mut db = Db::open();
     let first = task_proposal_open(db.handle).unwrap();
     propose(&db);
-    task_proposal_approve(db.handle, first.clone(), PROPOSAL.into(), digest('a')).unwrap();
+    task_proposal_approve(
+        db.handle,
+        first.clone(),
+        PROPOSAL.into(),
+        Operation::AddTask,
+        digest('a'),
+    )
+    .unwrap();
     db.reopen();
     let second = task_proposal_open(db.handle).unwrap();
 
@@ -309,15 +407,85 @@ fn a_reopened_core_lists_what_is_left_and_withdraws_the_unpermitted_one() {
     let withdrawn = task_proposal_withdraw(db.handle, second.clone(), PROPOSAL.into()).unwrap();
     assert_eq!(withdrawn.state, State::Withdrawn);
     assert_eq!(
-        task_proposal_permit(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_permit(
+            db.handle,
+            second.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::Withdrawn)
     );
     assert_eq!(
-        task_proposal_approve(db.handle, second.clone(), PROPOSAL.into(), digest('a')),
+        task_proposal_approve(
+            db.handle,
+            second.clone(),
+            PROPOSAL.into(),
+            Operation::AddTask,
+            digest('a')
+        ),
         Err(Error::Withdrawn)
     );
     assert_eq!(
         task_proposal_unfinished(db.handle, second, None, 64),
         Ok(Vec::new())
     );
+}
+
+#[test]
+fn completing_and_changing_are_refused_under_another_operation() {
+    for operation in [Operation::CompleteTask, Operation::UpdateTask] {
+        let mut db = Db::open();
+        let session = task_proposal_open(db.handle).unwrap();
+        task_proposal_propose(db.handle, PROPOSAL.into(), operation, digest('a')).unwrap();
+        assert_eq!(
+            task_proposal_approve(
+                db.handle,
+                session.clone(),
+                PROPOSAL.into(),
+                Operation::AddTask,
+                digest('a')
+            ),
+            Err(Error::DigestMismatch)
+        );
+        task_proposal_approve(
+            db.handle,
+            session.clone(),
+            PROPOSAL.into(),
+            operation,
+            digest('a'),
+        )
+        .unwrap();
+        assert_eq!(
+            task_proposal_permit(
+                db.handle,
+                session.clone(),
+                PROPOSAL.into(),
+                Operation::AddTask,
+                digest('a')
+            ),
+            Err(Error::DigestMismatch)
+        );
+        let permit =
+            task_proposal_permit(db.handle, session, PROPOSAL.into(), operation, digest('a'))
+                .unwrap();
+        assert_eq!(permit.operation, operation);
+
+        db.reopen();
+        let session = task_proposal_open(db.handle).unwrap();
+        let listed = task_proposal_unfinished(db.handle, session.clone(), None, 64).unwrap();
+        assert_eq!(listed[0].operation, Some(operation));
+        let report = |operation| {
+            task_proposal_record_result(
+                db.handle,
+                session.clone(),
+                PROPOSAL.into(),
+                operation,
+                digest('a'),
+                Outcome::Succeeded,
+            )
+        };
+        assert_eq!(report(Operation::AddTask), Err(Error::DigestMismatch));
+        assert_eq!(report(operation).unwrap().result, Some(Outcome::Succeeded));
+    }
 }

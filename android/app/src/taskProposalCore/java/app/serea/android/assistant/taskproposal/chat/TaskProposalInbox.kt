@@ -13,12 +13,22 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Stored as the reply when a proposal came with no text of its own. */
 internal const val PROPOSAL_ONLY_REPLY = "提案があります。"
 
-/** A proposal nobody has opened yet, and the turn that carried it. */
-internal class OfferedTaskProposal(
+/**
+ * A proposal nobody has opened yet, and the turn that carried it. It is either
+ * a finished [proposal] or a [change] still to be matched to a task.
+ */
+internal class OfferedTaskProposal private constructor(
     val conversationId: String,
     val sendId: String,
-    val proposal: TaskProposal,
-)
+    val proposal: TaskProposal?,
+    val change: TaskChangeRequest?,
+) {
+    constructor(conversationId: String, sendId: String, proposal: TaskProposal) :
+        this(conversationId, sendId, proposal, null)
+
+    constructor(conversationId: String, sendId: String, change: TaskChangeRequest) :
+        this(conversationId, sendId, null, change)
+}
 
 /**
  * Holds at most one unopened proposal, in memory only. A newer one replaces it,
@@ -44,6 +54,12 @@ internal class TaskProposalInbox {
         coroutineContext.ensureActive()
         offer(OfferedTaskProposal(request.conversationId, request.sendId, proposal))
         return ModelChatResponse(response.text.ifEmpty { PROPOSAL_ONLY_REPLY }, response.usage)
+    }
+
+    /** Holds the change of a finished reply, under the same rules. */
+    suspend fun keepChange(request: ModelChatRequest, change: TaskChangeRequest) {
+        coroutineContext.ensureActive()
+        offer(OfferedTaskProposal(request.conversationId, request.sendId, change))
     }
 
     /** Removes the proposal so that it can be opened once. */

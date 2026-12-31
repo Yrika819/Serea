@@ -152,7 +152,7 @@ class EmbeddedCoreTaskProposalIntegrationTest {
                 compose.onNodeWithTag("chat-composer").performTextInput("タスク追加: $title")
                 compose.onNodeWithText("送信").performClick()
                 waitForTag("task_proposal_open")
-                val proposalId = checkNotNull(trial.inbox.pending.value).proposal.proposalId
+                val proposalId = checkNotNull(trial.inbox.pending.value?.proposal).proposalId
                 assertTrue(runBlocking { tasks.list() }.isEmpty())
 
                 // A recreated screen offers the same single proposal.
@@ -198,6 +198,9 @@ class EmbeddedCoreTaskProposalIntegrationTest {
                 compose.onNodeWithText(title).assertIsDisplayed()
 
                 assertEquals(listOf(title), runBlocking { tasks.list() }.map { it.title })
+
+                completeThroughChat(trial, gate, tasks, title)
+
                 File(context.noBackupFilesDir, "serea-core").listFiles().orEmpty().forEach { file ->
                     assertFalse(file.name, file.readBytes().toString(Charsets.ISO_8859_1).contains(title))
                 }
@@ -207,6 +210,37 @@ class EmbeddedCoreTaskProposalIntegrationTest {
                 runBlocking { withContext(Dispatchers.Main) { TaskProposalTrialRuntime.shutdown() } }
             }
         }
+
+    /** Completes the task just added, through the same screens and real Core. */
+    private fun completeThroughChat(
+        trial: TaskProposalTrialSession,
+        gate: CoreGatedTaskProposalRepository,
+        tasks: EncryptedTaskRepository,
+        title: String,
+    ) {
+        waitForTag("destination_chat")
+        compose.onNodeWithTag("destination_chat").performClick()
+        compose.waitUntil(30_000) {
+            runCatching { compose.onNodeWithTag("chat-composer").assertIsEnabled() }.isSuccess
+        }
+        compose.onNodeWithTag("chat-composer").performTextInput("タスク完了: $title")
+        compose.onNodeWithText("送信").performClick()
+        waitForTag("task_proposal_open")
+        compose.onNodeWithTag("task_proposal_open").performClick()
+        waitForTag("task_proposal_approve")
+        val proposalId = checkNotNull(trial.review.value).snapshot.proposal.proposalId
+        assertEquals(TaskStatus.TODO, runBlocking { tasks.list() }.single().status)
+
+        compose.onNodeWithTag("task_proposal_approve").performScrollTo().performClick()
+        compose.waitUntil(30_000) {
+            runBlocking { gate.status(proposalId) }?.result == CoreProposalResult.SUCCEEDED
+        }
+        compose.waitUntil(30_000) {
+            runCatching { compose.onNodeWithTag("task_proposal_close").assertIsEnabled() }.isSuccess
+        }
+        compose.onNodeWithTag("task_proposal_close").performScrollTo().performClick()
+        assertEquals(TaskStatus.COMPLETED, runBlocking { tasks.list() }.single().status)
+    }
 
     private fun waitForTag(tag: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()

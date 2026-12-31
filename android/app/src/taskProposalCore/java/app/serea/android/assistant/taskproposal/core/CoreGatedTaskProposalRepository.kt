@@ -10,6 +10,7 @@ import app.serea.android.tasks.ProposalValidation
 import app.serea.android.tasks.Task
 import app.serea.android.tasks.TaskConflictException
 import app.serea.android.tasks.TaskDraft
+import app.serea.android.tasks.TaskNotFoundException
 import app.serea.android.tasks.TaskProposal
 import app.serea.android.tasks.TaskProposalOperation
 import app.serea.android.tasks.TaskRepository
@@ -54,11 +55,11 @@ internal class CoreGatedTaskProposalRepository private constructor(
     private val clock: () -> Instant,
     private val random: (ByteArray) -> Unit,
 ) : TaskRepository by tasks, DurableTaskProposalApplyPort {
-    private class Binding(val coreId: String, val salt: ByteArray, val digest: String) {
+    private class Binding(val claim: CoreClaim, val salt: ByteArray) {
         var review: TaskProposalReviewSession? = null
     }
 
-    private class Report(val coreId: String, val digest: String, val result: CoreProposalResult)
+    private class Report(val claim: CoreClaim, val result: CoreProposalResult)
 
     private val mutex = Mutex()
     private val bindings = HashMap<String, Binding>()
@@ -73,32 +74,34 @@ internal class CoreGatedTaskProposalRepository private constructor(
      * gate over this repository. Core is asked to approve only when that gate
      * receives the person's press of the approve control. When the review's
      * own time runs out, the proposal is withdrawn.
+     *
+     * The gate is prepared first, so that a task that is gone or has changed
+     * leaves nothing waiting in Core. Deleting is not offered.
      */
     suspend fun review(proposal: TaskProposal): TaskProposalReviewSession {
         // Leftovers of an earlier run are settled before anything new is accepted.
         mutex.withLock { reconcile() }
         retryPendingReports()
-        val binding = mutex.withLock {
-            if (proposal.operation != TaskProposalOperation.CREATE) {
-                throw InvalidTaskException("Only adding a task can be reviewed with Core.")
-            }
-            (proposal.validate() as? ProposalValidation.Invalid)?.let { throw InvalidTaskException(it.reason) }
-            // Recovery rebuilds this id from Core's, so only one spelling is accepted.
-            if (UUID.fromString(proposal.proposalId).toString() != proposal.proposalId) {
-                throw InvalidTaskException("The proposal ID is not in its canonical form.")
-            }
-            val known = bindings[proposal.proposalId]
-            val salt = known?.salt ?: newSalt(random)
-            val binding = Binding(coreProposalId(proposal.proposalId), salt, contentDigest(proposal, salt))
-            if (known != null && known.digest != binding.digest) throw TaskConflictException()
-            // A withdrawn proposal is over; wanting it again takes a new one.
-            if (core.propose(binding.coreId, binding.digest).state == CoreProposalState.WITHDRAWN) {
-                throw TaskConflictException()
-            }
-            binding.also { bindings[proposal.proposalId] = it }
+        if (proposal.operation == TaskProposalOperation.DELETE) {
+            throw InvalidTaskException("Deleting a task cannot be reviewed with Core.")
+        }
+        (proposal.validate() as? ProposalValidation.Invalid)?.let { throw InvalidTaskException(it.reason) }
+        // Recovery rebuilds this id from Core's, so only one spelling is accepted.
+        if (UUID.fromString(proposal.proposalId).toString() != proposal.proposalId) {
+            throw InvalidTaskException("The proposal ID is not in its canonical form.")
         }
         val review = TaskProposalReviewSession.prepare(proposal, this, clock)
-        mutex.withLock { binding.review = review }
+        mutex.withLock {
+            val known = bindings[proposal.proposalId]
+            val salt = known?.salt ?: newSalt(random)
+            val claim = CoreClaim(
+                coreProposalId(proposal.proposalId), proposal.operation, contentDigest(proposal, salt),
+            )
+            if (known != null && known.claim != claim) throw TaskConflictException()
+            // A withdrawn proposal is over; wanting it again takes a new one.
+            if (core.propose(claim).state == CoreProposalState.WITHDRAWN) throw TaskConflictException()
+            bindings[proposal.proposalId] = Binding(claim, salt).also { it.review = review }
+        }
         scope.launch { endWhenExpired(proposal.proposalId, review) }
         return review
     }
@@ -107,13 +110,13 @@ internal class CoreGatedTaskProposalRepository private constructor(
     suspend fun finish(proposalId: String, result: TaskProposalReviewResult) = mutex.withLock {
         val binding = bindings[proposalId] ?: return@withLock
         when (result) {
-            TaskProposalReviewResult.Declined -> quietly { core.deny(session, binding.coreId) }
+            TaskProposalReviewResult.Declined -> quietly { core.deny(session, binding.claim.proposalId) }
             TaskProposalReviewResult.Expired,
             TaskProposalReviewResult.Rejected,
             TaskProposalReviewResult.Conflict,
             // An approval in progress settles itself. Core refuses after a permit.
             -> if (binding.review?.status != TaskProposalReviewStatus.EXECUTING) {
-                quietly { core.withdraw(session, binding.coreId) }
+                quietly { core.withdraw(session, binding.claim.proposalId) }
             }
             else -> Unit
         }
@@ -134,7 +137,7 @@ internal class CoreGatedTaskProposalRepository private constructor(
                 LedgerEntry.NOT_WRITTEN -> CoreProposalResult.FAILED
                 LedgerEntry.NONE, null -> report.result
             }
-            record(proposalId, report.coreId, report.digest, result)
+            record(proposalId, report.claim, result)
         }
         pending.keys.toSet()
     }
@@ -148,34 +151,35 @@ internal class CoreGatedTaskProposalRepository private constructor(
         val proposalId = proposal.proposalId
         val binding = bindings[proposalId]
         // What is written must be what was shown and what Core was told.
-        if (binding == null || contentDigest(proposal, binding.salt) != binding.digest) {
+        if (binding == null || proposal.operation != binding.claim.operation ||
+            contentDigest(proposal, binding.salt) != binding.claim.contentDigest
+        ) {
             throw InvalidTaskException("The proposal differs from the one that was reviewed.")
         }
+        val claim = binding.claim
         try {
-            core.approve(session, binding.coreId, binding.digest)
+            core.approve(session, claim)
         } catch (error: CancellationException) {
-            withContext(NonCancellable) { quietly { core.withdraw(session, binding.coreId) } }
+            withContext(NonCancellable) { quietly { core.withdraw(session, claim.proposalId) } }
             throw error
         } catch (_: Exception) {
-            quietly { core.withdraw(session, binding.coreId) }
+            quietly { core.withdraw(session, claim.proposalId) }
             throw InvalidTaskException("Core did not record the approval.")
         }
         val permit = try {
-            core.permit(session, binding.coreId, binding.digest)
+            core.permit(session, claim)
         } catch (error: CancellationException) {
-            withContext(NonCancellable) { endWithoutPermit(proposalId, binding, alreadyPermitted = false) }
+            withContext(NonCancellable) { endWithoutPermit(proposalId, claim, alreadyPermitted = false) }
             throw error
         } catch (error: Exception) {
             val alreadyPermitted =
                 (error as? CoreProposalException)?.reason == CoreProposalException.Reason.ALREADY_PERMITTED
-            if (endWithoutPermit(proposalId, binding, alreadyPermitted)) return@withLock null
+            if (endWithoutPermit(proposalId, claim, alreadyPermitted)) return@withLock null
             if (alreadyPermitted) throw IllegalStateException("The permit was already used.")
             throw InvalidTaskException("Core did not permit the write.")
         }
-        if (permit.proposalId != binding.coreId || permit.contentDigest != binding.digest ||
-            !clock().isBefore(Instant.ofEpochMilli(permit.expiresAtEpochMillis))
-        ) {
-            recordNotWritten(proposalId, binding.coreId, binding.digest)
+        if (permit.claim != claim || !clock().isBefore(Instant.ofEpochMilli(permit.expiresAtEpochMillis))) {
+            recordNotWritten(proposalId, claim)
             throw InvalidTaskException("The permit does not allow this write now.")
         }
 
@@ -189,21 +193,23 @@ internal class CoreGatedTaskProposalRepository private constructor(
                     LedgerEntry.NOT_WRITTEN -> CoreProposalResult.FAILED
                     LedgerEntry.NONE, null -> CoreProposalResult.UNKNOWN
                 }
-                record(proposalId, binding.coreId, binding.digest, result)
+                record(proposalId, claim, result)
             }
             throw error
         } catch (error: Exception) {
             val entry = read(proposalId)
-            // Validation precedes the transaction, and a conflict rolls it back.
-            val refused = error is InvalidTaskException || error is TaskConflictException
+            // Validation and a missing task precede the transaction, and a
+            // conflict rolls it back.
+            val refused = error is InvalidTaskException || error is TaskConflictException ||
+                error is TaskNotFoundException
             val result = if (entry == LedgerEntry.NONE && refused) {
-                recordNotWritten(proposalId, binding.coreId, binding.digest)
+                recordNotWritten(proposalId, claim)
             } else {
                 when (entry) {
                     LedgerEntry.WRITTEN -> CoreProposalResult.SUCCEEDED
                     LedgerEntry.NOT_WRITTEN -> CoreProposalResult.FAILED
                     LedgerEntry.NONE, null -> CoreProposalResult.UNKNOWN
-                }.also { record(proposalId, binding.coreId, binding.digest, it) }
+                }.also { record(proposalId, claim, it) }
             }
             if (result == CoreProposalResult.SUCCEEDED) return@withLock null
             throw error
@@ -213,7 +219,7 @@ internal class CoreGatedTaskProposalRepository private constructor(
         } else {
             CoreProposalResult.UNKNOWN
         }
-        record(proposalId, binding.coreId, binding.digest, result)
+        record(proposalId, claim, result)
         written
     }
 
@@ -223,26 +229,26 @@ internal class CoreGatedTaskProposalRepository private constructor(
      */
     private suspend fun endWithoutPermit(
         proposalId: String,
-        binding: Binding,
+        claim: CoreClaim,
         alreadyPermitted: Boolean,
     ): Boolean {
         if (read(proposalId) == LedgerEntry.WRITTEN) {
-            record(proposalId, binding.coreId, binding.digest, CoreProposalResult.SUCCEEDED)
+            record(proposalId, claim, CoreProposalResult.SUCCEEDED)
             return true
         }
         if (alreadyPermitted) {
             // Another attempt holds the permit, so this one cannot confirm anything.
-            record(proposalId, binding.coreId, binding.digest, CoreProposalResult.UNKNOWN)
+            record(proposalId, claim, CoreProposalResult.UNKNOWN)
             return false
         }
         try {
-            core.withdraw(session, binding.coreId)
+            core.withdraw(session, claim.proposalId)
         } catch (error: CancellationException) {
             throw error
         } catch (error: CoreProposalException) {
             // The permit was issued and lost on the way back.
             if (error.reason == CoreProposalException.Reason.ALREADY_PERMITTED) {
-                recordNotWritten(proposalId, binding.coreId, binding.digest)
+                recordNotWritten(proposalId, claim)
             }
         } catch (_: Exception) {
             // Left for the next start.
@@ -268,14 +274,14 @@ internal class CoreGatedTaskProposalRepository private constructor(
             quietly { core.withdraw(session, left.proposalId) }
             return
         }
-        val digest = left.contentDigest ?: return
+        val claim = CoreClaim(
+            left.proposalId, left.operation ?: return, left.contentDigest ?: return,
+        )
         val proposalId = androidProposalId(left.proposalId) ?: return
         when (read(proposalId)) {
-            LedgerEntry.WRITTEN ->
-                record(proposalId, left.proposalId, digest, CoreProposalResult.SUCCEEDED)
-            LedgerEntry.NOT_WRITTEN ->
-                record(proposalId, left.proposalId, digest, CoreProposalResult.FAILED)
-            LedgerEntry.NONE -> recordNotWritten(proposalId, left.proposalId, digest)
+            LedgerEntry.WRITTEN -> record(proposalId, claim, CoreProposalResult.SUCCEEDED)
+            LedgerEntry.NOT_WRITTEN -> record(proposalId, claim, CoreProposalResult.FAILED)
+            LedgerEntry.NONE -> recordNotWritten(proposalId, claim)
             null -> Unit
         }
     }
@@ -295,11 +301,7 @@ internal class CoreGatedTaskProposalRepository private constructor(
      * Saves "not written" first and reports a failure only when that holds. A
      * write that got there first is reported as success instead.
      */
-    private suspend fun recordNotWritten(
-        proposalId: String,
-        coreId: String,
-        digest: String,
-    ): CoreProposalResult {
+    private suspend fun recordNotWritten(proposalId: String, claim: CoreClaim): CoreProposalResult {
         val entry = try {
             ledger.markNotWritten(proposalId)
         } catch (error: CancellationException) {
@@ -312,7 +314,7 @@ internal class CoreGatedTaskProposalRepository private constructor(
             LedgerEntry.WRITTEN -> CoreProposalResult.SUCCEEDED
             LedgerEntry.NONE, null -> CoreProposalResult.UNKNOWN
         }
-        record(proposalId, coreId, digest, result)
+        record(proposalId, claim, result)
         return result
     }
 
@@ -325,10 +327,10 @@ internal class CoreGatedTaskProposalRepository private constructor(
         null
     }
 
-    private suspend fun record(proposalId: String, coreId: String, digest: String, result: CoreProposalResult) {
-        pending[proposalId] = Report(coreId, digest, result)
+    private suspend fun record(proposalId: String, claim: CoreClaim, result: CoreProposalResult) {
+        pending[proposalId] = Report(claim, result)
         try {
-            core.recordResult(session, coreId, digest, result)
+            core.recordResult(session, claim, result)
             // An unknown outcome stays, so that a receipt found later can settle it.
             if (result != CoreProposalResult.UNKNOWN) pending.remove(proposalId)
         } catch (error: CancellationException) {

@@ -1,5 +1,6 @@
 package app.serea.android.assistant.taskproposal.chat
 
+import app.serea.android.CloudHttpTransport
 import app.serea.android.CloudTaskProposalReader
 import app.serea.android.tasks.ProposalValidation
 import app.serea.android.tasks.TaskPriority
@@ -10,9 +11,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import com.google.gson.stream.JsonReader
-import com.google.gson.stream.JsonToken
-import java.io.StringReader
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -37,8 +35,7 @@ internal class TaskProposalToolReader : CloudTaskProposalReader {
     override fun read(lines: List<String>): TaskProposal? = try {
         val calls = mutableListOf<JsonElement>()
         for (line in lines) {
-            // Gson keeps the last of two equal keys, which would hide the first.
-            require(hasUniqueKeys(line))
+            require(CloudHttpTransport.hasUniqueKeys(line))
             val response = JsonParser.parseString(line).asJsonObject
             // "length" and the like mean the model was cut off.
             response.get("done_reason")?.let { require(it.isString() && it.asString == "stop") }
@@ -52,12 +49,24 @@ internal class TaskProposalToolReader : CloudTaskProposalReader {
         null
     }
 
+    override fun readCall(name: String, argumentsJson: String): TaskProposal? = try {
+        require(CloudHttpTransport.hasUniqueKeys(argumentsJson))
+        proposal(name, JsonParser.parseString(argumentsJson).asJsonObject)
+    } catch (_: Exception) {
+        null
+    }
+
     private fun proposalFrom(call: JsonElement): TaskProposal? {
         val function = call.asJsonObject.only("function").getAsJsonObject("function")
             .only("name", "arguments")
         val name = function.get("name")
-        require(name.isString() && name.asString == PROPOSE_TASK_ADD)
-        val arguments = function.getAsJsonObject("arguments")
+        require(name.isString())
+        return proposal(name.asString, function.getAsJsonObject("arguments"))
+    }
+
+    /** The one check of a call's name and arguments, whichever wire format carried them. */
+    private fun proposal(name: String, arguments: JsonObject): TaskProposal? {
+        require(name == PROPOSE_TASK_ADD)
         require(arguments.keySet().all { it in ARGUMENTS })
         fun text(key: String): String? = arguments.get(key)?.let {
             require(it.isString())
@@ -80,33 +89,7 @@ internal class TaskProposalToolReader : CloudTaskProposalReader {
 
     private fun JsonElement.isString(): Boolean = isJsonPrimitive && asJsonPrimitive.isString
 
-    private fun hasUniqueKeys(line: String): Boolean {
-        val reader = JsonReader(StringReader(line))
-        fun value(depth: Int): Boolean {
-            if (depth > MAX_DEPTH) return false
-            when (reader.peek()) {
-                JsonToken.BEGIN_OBJECT -> {
-                    reader.beginObject()
-                    val seen = HashSet<String>()
-                    while (reader.hasNext()) {
-                        if (!seen.add(reader.nextName()) || !value(depth + 1)) return false
-                    }
-                    reader.endObject()
-                }
-                JsonToken.BEGIN_ARRAY -> {
-                    reader.beginArray()
-                    while (reader.hasNext()) if (!value(depth + 1)) return false
-                    reader.endArray()
-                }
-                else -> reader.skipValue()
-            }
-            return true
-        }
-        return value(0) && reader.peek() == JsonToken.END_DOCUMENT
-    }
-
     private companion object {
-        const val MAX_DEPTH = 16
         val ARGUMENTS = setOf("title", "description", "due_date", "due_time", "time_zone", "priority")
         val DATE = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
         val TIME = Regex("[0-9]{2}:[0-9]{2}")

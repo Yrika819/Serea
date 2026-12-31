@@ -171,6 +171,55 @@ object ChatContextBuilder {
         return selectRecent(historyContext + additionalContext, historyCharacterBudget, expectedConversationId)
     }
 
+    /**
+     * The completed question and answer pairs of one conversation that may leave the device. A pair
+     * is taken or left as a whole and never clipped: the newest pairs are kept until one no longer
+     * fits, and the result is oldest first. Only typed text and model output qualify, so a turn that
+     * carries Gmail, Calendar, Memory or unknown ancestry is left out together with its partner.
+     */
+    internal fun selectSendableTurns(
+        history: List<ChatMessage>,
+        conversationId: String,
+        maxCharacters: Int,
+        maxBytes: Long,
+    ): List<ContextMessage> {
+        fun sendable(message: ChatMessage, role: MessageRole, origin: DataOrigin): Boolean =
+            message.role == role && message.origin == origin && message.status == "COMPLETED" &&
+                message.conversationId == conversationId && message.text.isNotBlank() &&
+                DataOrigin.USER_AUTHORED in message.sourceLineage && origin in message.sourceLineage &&
+                message.sourceLineage.all { it == DataOrigin.USER_AUTHORED || it == DataOrigin.MODEL_OUTPUT } &&
+                (message.classification == DataClassification.PUBLIC ||
+                    message.classification == DataClassification.UNKNOWN)
+
+        var characters = 0L
+        var bytes = 0L
+        val selected = ArrayDeque<ChatMessage>()
+        // An answer belongs to the question directly before it.
+        var index = history.lastIndex
+        while (index > 0) {
+            val question = history[index - 1]
+            val answer = history[index]
+            if (!sendable(question, MessageRole.USER, DataOrigin.USER_AUTHORED) ||
+                !sendable(answer, MessageRole.ASSISTANT, DataOrigin.MODEL_OUTPUT)
+            ) {
+                index--
+                continue
+            }
+            characters += question.text.length.toLong() + answer.text.length
+            bytes += listOf(question, answer).sumOf {
+                it.text.toByteArray(Charsets.UTF_8).size + it.role.name.length + 64L
+            }
+            if (characters > maxCharacters || bytes > maxBytes) break
+            selected.addFirst(answer)
+            selected.addFirst(question)
+            index -= 2
+        }
+        return selected.map {
+            ContextMessage(it.role, it.text, it.classification, it.id, it.origin, it.status,
+                it.conversationId, it.sourceLineage.toSet())
+        }
+    }
+
     /** Trims an already-built history list after routing while preserving all retained metadata. */
     internal fun fitForModel(
         context: List<ContextMessage>,

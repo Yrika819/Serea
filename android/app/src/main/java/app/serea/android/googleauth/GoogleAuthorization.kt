@@ -82,6 +82,8 @@ enum class AuthorizationFailure {
     CONSENT_REQUIRED,
     ACCOUNT_REQUIRED,
     SCOPE_MISMATCH,
+    /** Play services reported that the selected account itself cannot be used. */
+    ACCOUNT_UNAVAILABLE,
 }
 
 /** The access token lives only in this short-lived in-memory lease. Its string form never reveals it. */
@@ -890,6 +892,7 @@ internal class PlayServicesGoogleAuthorizationGateway(
             ConnectionResult.NETWORK_ERROR -> AuthorizationFailure.NETWORK
             CommonStatusCodes.SIGN_IN_REQUIRED -> AuthorizationFailure.CONSENT_REQUIRED
             CommonStatusCodes.CANCELED -> AuthorizationFailure.CANCELLED
+            CommonStatusCodes.INVALID_ACCOUNT -> AuthorizationFailure.ACCOUNT_UNAVAILABLE
             else -> AuthorizationFailure.UNAVAILABLE
         }
         else -> AuthorizationFailure.UNAVAILABLE

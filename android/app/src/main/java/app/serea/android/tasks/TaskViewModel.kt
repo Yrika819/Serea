@@ -11,11 +11,11 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
@@ -71,7 +71,6 @@ class TaskViewModel(
     private val editorGeneration = AtomicLong(0)
     private val deleteGeneration = AtomicLong(0)
     private val mutationGeneration = AtomicLong(0)
-    private val reminderReconcileMutex = Mutex()
 
     init { refresh() }
 
@@ -82,9 +81,11 @@ class TaskViewModel(
         mutableState.value = mutableState.value.copy(loading = true)
         viewModelScope.launch {
             try {
-                val latest = withContext(ioDispatcher) { repository.list() }
-                if (generation != listGeneration.get()) return@launch
-                val reminderError = reconcileReminders(latest, generation)
+                val (latest, reminderError) = taskReminderLock.withLock {
+                    val latest = withContext(ioDispatcher) { repository.list() }
+                    if (generation != listGeneration.get()) return@launch
+                    latest to reconcileReminders(latest, generation)
+                }
                 if (generation == listGeneration.get()) mutableState.value = mutableState.value.copy(
                     tasks = latest, now = clock(), loading = false, reminderError = reminderError,
                 )
@@ -259,22 +260,35 @@ class TaskViewModel(
                     )
                     onSettled()
                 }
+                // The screen closed, or the work was otherwise cancelled, perhaps after the save
+                // and before the alarms were set from it. That step is finished regardless.
+                if (wasCancelled) withContext(NonCancellable) { reconcileAfterCancellation() }
             }
         }
     }
 
-    private suspend fun reconcileReminders(tasks: List<Task>, generation: Long): String? =
-        reminderReconcileMutex.withLock {
-            if (generation != listGeneration.get()) return@withLock null
-            try {
-                withContext(ioDispatcher) { reminderReconciler.reconcile(tasks, clock()) }
-                null
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                "タスクリマインダーを設定できませんでした。通知設定を確認して再読み込みしてください。"
+    private suspend fun reconcileAfterCancellation() {
+        try {
+            withContext(ioDispatcher) {
+                reconcileTaskReminders(repository, reminderReconciler, clock, forceReschedule = false)
             }
+        } catch (_: Exception) {
+            // Nobody is left to tell; the next read of the list sets them.
         }
+    }
+
+    /** Called with [taskReminderLock] held since [tasks] was read. */
+    private suspend fun reconcileReminders(tasks: List<Task>, generation: Long): String? {
+        if (generation != listGeneration.get()) return null
+        return try {
+            withContext(ioDispatcher) { reminderReconciler.reconcile(tasks, clock()) }
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            "タスクリマインダーを設定できませんでした。通知設定を確認して再読み込みしてください。"
+        }
+    }
 
     private fun Exception.toTaskUserMessage(): String = when (this) {
         is TaskConflictException -> message ?: "Task changed elsewhere."
@@ -293,9 +307,11 @@ class TaskViewModel(
         onGenerationStarted(generation)
         mutableState.value = mutableState.value.copy(loading = true)
         try {
-            val latest = withContext(ioDispatcher) { repository.list() }
-            if (mutation != mutationGeneration.get() || generation != listGeneration.get()) return
-            val reminderError = reconcileReminders(latest, generation)
+            val (latest, reminderError) = taskReminderLock.withLock {
+                val latest = withContext(ioDispatcher) { repository.list() }
+                if (mutation != mutationGeneration.get() || generation != listGeneration.get()) return
+                latest to reconcileReminders(latest, generation)
+            }
             if (mutation == mutationGeneration.get() && generation == listGeneration.get()) {
                 mutableState.value = mutableState.value.copy(
                     tasks = latest, now = clock(), loading = false, reminderError = reminderError,

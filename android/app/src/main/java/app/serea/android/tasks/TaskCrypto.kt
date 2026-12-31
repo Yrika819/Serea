@@ -60,7 +60,7 @@ internal object TaskPayloadCodec {
             val zone = input.readNullable(); val completed = input.readNullable()?.toLong()?.let(Instant::ofEpochMilli)
             require(input.available() == 0)
             Task(id, title, description, status, priority, created, updated, date, time, zone, completed, revision)
-                .also(TaskValidation::validate)
+                .also(TaskValidation::validateStored)
         }
     } catch (error: Exception) {
         if (error is TaskStorageUnavailableException) throw error

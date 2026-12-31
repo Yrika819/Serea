@@ -69,6 +69,13 @@ if (s1bCampaign != null) {
     }
 }
 val s1bCampaignPackage = s1bCampaign?.let { "app.serea.android.isolated.$it" }
+// The trial build for trying task proposals by hand. Its own application ID and data,
+// the ordinary screens, a fixed reply in place of AI, and no network permission.
+val taskProposalTrial = providers.gradleProperty("sereaTaskProposalTrial").orNull == "true"
+check(!taskProposalTrial || (embeddedCoreOptIn && !syntheticMemoryIntegrationDev && s1bCampaign == null &&
+        !embeddedCoreSignedDiagnostic && !embeddedCoreCiSigning)) {
+    "The task proposal trial requires sereaEmbeddedCore=true and no other Embedded Core option."
+}
 check(!syntheticMemoryIntegrationDev || s1bCampaign == null) {
     "Synthetic Memory integration requires the isolated CI app manifest, never an S1B campaign package."
 }
@@ -267,12 +274,17 @@ android {
             initWith(getByName("debug"))
             // Instrumentation's process-death harness uses `run-as` to inspect this app's
             // private database, so the disposable isolated target must remain debuggable.
-            applicationIdSuffix = if (s1bCampaign == null) ".isolated" else ".isolated.$s1bCampaign"
+            applicationIdSuffix = when {
+                s1bCampaign != null -> ".isolated.$s1bCampaign"
+                taskProposalTrial -> ".isolated.trial"
+                else -> ".isolated"
+            }
             manifestPlaceholders["sereaS1bCampaignPackage"] = s1bCampaignPackage ?: "disabled"
             // Signing is a separate explicit diagnostic-only opt-in using a disposable local key.
             if (embeddedCoreOptIn) signingConfig = when {
                 embeddedCoreSignedDiagnostic -> signingConfigs.getByName("embeddedCoreDisposable")
-                embeddedCoreCiSigning -> signingConfigs.getByName("debug")
+                // The machine's own debug key, so that the Owner can install the trial build.
+                embeddedCoreCiSigning || taskProposalTrial -> signingConfigs.getByName("debug")
                 else -> null
             }
             matchingFallbacks += listOf("debug")
@@ -349,6 +361,7 @@ android {
             getByName("isolated") {
                 java.srcDir("src/embeddedCore/java")
                 java.srcDir("src/taskProposalCore/java")
+                java.srcDir("src/taskProposalTrial/java")
                 if (syntheticMemoryIntegrationDev) {
                     java.srcDir("src/syntheticMemoryIntegrationDev/java")
                 }
@@ -387,6 +400,13 @@ android {
 }
 
 androidComponents {
+    // The trial screen is declared only where its classes are compiled.
+    if (embeddedCoreOptIn) onVariants(selector().withBuildType("isolated")) { variant ->
+        variant.sources.manifests.addStaticManifestFile(
+            if (taskProposalTrial) "src/taskProposalTrial/AndroidManifest.xml"
+            else "src/taskProposalTrialActivity/AndroidManifest.xml",
+        )
+    }
     beforeVariants(selector().all()) { variant ->
         if (ciBuild && variant.buildType == "privateBeta" && !privateBetaUnitTestOnlyInvocation) {
             variant.enable = false

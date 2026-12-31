@@ -91,7 +91,8 @@ import kotlinx.coroutines.withTimeout
 import java.time.Instant
 import java.util.UUID
 
-class MainActivity : ComponentActivity() {
+/** Open only for the trial build's Activity, which changes the three members marked for it. */
+open class MainActivity : ComponentActivity() {
     private val database by lazy { SereaHistoryDatabase.open(this) }
     private val history by lazy {
         ConversationRepository(database.historyDao(), KeystoreAesGcm("serea-history-v1"))
@@ -119,12 +120,12 @@ class MainActivity : ComponentActivity() {
         val demo = {
             val demoUsage = usage
             ChatSessionCompositionFactory.normalDemo(
-                modelChatPort = DemoChatComposition.create(demoUsage),
+                modelChatPort = demoChatPort(demoUsage),
                 historyRepository = history,
                 usageRepository = demoUsage,
             )
         }
-        if (BuildConfig.BUILD_TYPE != "isolated") {
+        if (!usesEmbeddedCoreDiagnosticChat) {
             demo()
         } else {
             try {
@@ -156,6 +157,18 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    /** For the trial build: whether an isolated build may replace the screens with the Core diagnostic. */
+    internal open val usesEmbeddedCoreDiagnosticChat: Boolean get() = BuildConfig.BUILD_TYPE == "isolated"
+
+    /** For the trial build: the port that answers in the ordinary Demo chat. */
+    internal open fun demoChatPort(usage: UsageRepository): ModelChatPort = DemoChatComposition.create(usage)
+
+    /** For the trial build: what surrounds the ordinary screens. */
+    @Composable
+    internal open fun ShellFrame(shell: @Composable () -> Unit) {
+        shell()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null || chatViewModel.isActivitySelectionRestorePending()) {
@@ -179,13 +192,15 @@ class MainActivity : ComponentActivity() {
                             ?: DisabledMemoryManagementRepository,
                     )
                 } else {
-                    SereaAppShell(
-                        chatViewModel,
-                        credentials,
-                        usage,
-                        shellTaskViewModel,
-                        providers = shellProviders,
-                    )
+                    ShellFrame {
+                        SereaAppShell(
+                            chatViewModel,
+                            credentials,
+                            usage,
+                            shellTaskViewModel,
+                            providers = shellProviders,
+                        )
+                    }
                 }
             }
         }

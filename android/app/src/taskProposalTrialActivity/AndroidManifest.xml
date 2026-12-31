@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Added to Embedded Core validation builds, so that the emulator test can open the trial screen. -->
+    <application>
+        <activity
+            android:name="app.serea.android.assistant.taskproposal.trial.TaskProposalTrialActivity"
+            android:exported="false" />
+    </application>
+</manifest>

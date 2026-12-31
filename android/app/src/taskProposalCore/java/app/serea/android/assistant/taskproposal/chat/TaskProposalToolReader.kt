@@ -28,8 +28,8 @@ internal const val PROPOSE_TASK_ADD = "propose_task_add"
  * `{"function":{"name":"propose_task_add","arguments":{...}}}`, whose arguments
  * are the string fields `title` (required), `description`, `due_date`
  * (YYYY-MM-DD), `due_time` (HH:MM), `time_zone` (IANA) and `priority`
- * (low, normal or high). The proposal id is made here, never taken from the
- * reply.
+ * (low, normal or high). The title and description must also pass
+ * [hasReadableText]. The proposal id is made here, never taken from the reply.
  */
 internal class TaskProposalToolReader : CloudTaskProposalReader {
     override fun tools(): JsonArray = JsonParser.parseString(DECLARATION).asJsonArray
@@ -73,7 +73,7 @@ internal class TaskProposalToolReader : CloudTaskProposalReader {
             priority = text("priority")?.let { requireNotNull(PRIORITIES[it]) },
         )
         // Lengths, dates against zones and the rest are the task book's own rules.
-        return proposal.takeIf { it.validate() == ProposalValidation.Valid }
+        return proposal.takeIf { it.hasReadableText() && it.validate() == ProposalValidation.Valid }
     }
 
     private fun JsonObject.only(vararg keys: String): JsonObject = apply { require(keySet() == keys.toSet()) }

@@ -131,6 +131,49 @@ class TaskProposalToolReaderTest {
         rejectedArguments("""{"title":"a","description":"${"a".repeat(10_001)}"}""")
     }
 
+    /** Written as JSON escapes, so that each character reaches the reader exactly. */
+    private fun escaped(text: String) = text.map { "\\u%04x".format(it.code) }.joinToString("")
+
+    private fun titleRead(title: String) = read(line(call("""{"title":"${escaped(title)}"}""")))?.title
+
+    private fun descriptionRead(description: String) =
+        read(line(call("""{"title":"a","description":"${escaped(description)}"}""")))?.description
+
+    private val directionMarks = listOf('\u061C', '\u200E', '\u200F') + ('\u202A'..'\u202E') + ('\u2066'..'\u2069')
+
+    @Test fun aTitleWithALineBreakControlOrDirectionMarkIsRejected() {
+        val refused = directionMarks +
+            listOf('\n', '\r', '\t', '\u0000', '\u001B', '\u007F', '\u0085', '\u2028', '\u2029')
+        for (character in refused) assertNull("U+%04X".format(character.code), titleRead("a${character}b"))
+    }
+
+    @Test fun aTitleWithNothingToSeeIsRejected() {
+        val invisible = listOf(
+            "\u200B", "\u200C", "\u200D", "\u2060", "\uFEFF", "\u00AD", "\u034F", "\u115F", "\u3164",
+            "\uFFA0", "\uFE0F", "\u2800", "\u00A0", "\u3000", " \u200B ", "\u200D\uFE0F",
+            // A tag character, outside the first plane.
+            "\uDB40\uDC41",
+        )
+        for (title in invisible) assertNull(escaped(title), titleRead(title))
+    }
+
+    @Test fun emojiAndOrdinaryWritingAreKeptAsTheyAre() {
+        val accepted = listOf(
+            "牛乳を買う", "Buy milk", "\u200Ba", "👨‍👩‍👧 の予定", "👩🏽‍💻", "❤️", "1️⃣ 番目", "🏳️‍🌈",
+            "می\u200Cخواهم", "שלום", "مرحبا", "\uD83C\uDFF4\uDB40\uDC67\uDB40\uDC62\uDB40\uDC7F",
+        )
+        for (title in accepted) assertEquals(title, titleRead(title))
+    }
+
+    @Test fun aDescriptionKeepsLinesAndTabsAndRefusesOtherControlsAndDirectionMarks() {
+        for (description in listOf("一行目\n二行目\tタブ\r\n終わり", "👩‍💻\u2028次", "")) {
+            assertEquals(description, descriptionRead(description))
+        }
+        for (character in directionMarks + listOf('\u0000', '\u000B', '\u000C', '\u001B', '\u007F', '\u0085')) {
+            assertNull("U+%04X".format(character.code), descriptionRead("a${character}b"))
+        }
+    }
+
     @Test fun brokenOrDeeplyNestedLinesReject() {
         rejected("not JSON", "tool_calls")
         rejected("trailing text", line(call()) + " {}")

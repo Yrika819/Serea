@@ -37,9 +37,14 @@ import app.serea.android.tasks.TaskProposalOperation
 import app.serea.android.tasks.TaskStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
-/** Standalone review UI. A caller must prepare a fresh session for every review. */
+/**
+ * Standalone review UI. A caller must prepare a fresh session for every review.
+ * [actionScope] runs the person's action; pass one that outlives the screen
+ * when recreating the screen must not interrupt an approval.
+ */
 @Composable
 fun TaskProposalReviewScreen(
     session: TaskProposalReviewSession,
@@ -48,6 +53,7 @@ fun TaskProposalReviewScreen(
     modifier: Modifier = Modifier,
     onClose: (() -> Unit)? = null,
     onActionPendingChanged: (Boolean) -> Unit = {},
+    actionScope: CoroutineScope? = null,
 ) = TaskProposalReviewContent(
     session = session,
     selectedTaskId = selectedTaskId,
@@ -56,6 +62,7 @@ fun TaskProposalReviewScreen(
     onClose = onClose,
     onActionPendingChanged = onActionPendingChanged,
     ownScroll = true,
+    actionScope = actionScope,
 )
 
 @Composable
@@ -74,6 +81,7 @@ internal fun TaskProposalReviewEmbedded(
     onClose = onClose,
     onActionPendingChanged = onActionPendingChanged,
     ownScroll = false,
+    actionScope = null,
 )
 
 @Composable
@@ -85,13 +93,15 @@ private fun TaskProposalReviewContent(
     onClose: (() -> Unit)?,
     onActionPendingChanged: (Boolean) -> Unit,
     ownScroll: Boolean,
+    actionScope: CoroutineScope?,
 ) {
     val snapshot = session.snapshot
     val proposal = snapshot.proposal
     // UI state is tied to this ephemeral session and is never restored from saved state.
     var deleteAcknowledged by remember(session) { mutableStateOf(false) }
     var actionStarted by remember(session) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val screenScope = rememberCoroutineScope()
+    val scope = actionScope ?: screenScope
     val status = session.statusState.collectAsState().value
     val actionInFlight = status == TaskProposalReviewStatus.EXECUTING ||
         actionStarted && status == TaskProposalReviewStatus.READY

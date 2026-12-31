@@ -176,7 +176,7 @@ object ChatEgressGate {
             return EgressEvaluation(EgressContractDecision.APPROVED, contract.plannedBody,
                 EgressApprovedPayload.fromApprovedContract(contract, messages))
         }
-        if (contract.destination != "https://ollama.com/api/chat") return denied(EgressContractDecision.DESTINATION_DENIED)
+        if (!CloudDestination.isRegistered(contract.destination)) return denied(EgressContractDecision.DESTINATION_DENIED)
         if (contract.cloudDispatchPurpose == CloudDispatchPurpose.FIXED_SYNTHETIC_PROBE &&
             !CloudLiveDispatchPolicy.isFixedSyntheticProbeContract(contract)) {
             return denied(EgressContractDecision.CONTENT_MISMATCH)

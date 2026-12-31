@@ -3,32 +3,16 @@ package app.serea.android
 import app.serea.android.tasks.TaskProposal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.google.gson.stream.JsonReader
-import java.io.IOException
-import java.io.InterruptedIOException
-import java.io.StringReader
-import java.math.BigDecimal
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
-import kotlin.coroutines.cancellation.CancellationException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import okio.BufferedSource
 
 /** Cloud mode is deliberately off until the Owner ratifies the data-egress contract. */
 /** The historical model string is not a default; callers must name an explicitly reviewed candidate. */
@@ -49,6 +33,9 @@ internal interface CloudTaskProposalReader {
 
     /** Takes every non-blank line of one completed response. Returns at most one proposal. */
     fun read(lines: List<String>): TaskProposal?
+
+    /** Takes the one tool call of a completed response whose arguments arrived as JSON text. */
+    fun readCall(name: String, argumentsJson: String): TaskProposal?
 }
 
 enum class ProviderFailureKind { DISABLED, CREDENTIAL_MISSING, CREDENTIAL_INVALID, AUTHENTICATION, FORBIDDEN, MODEL_UNAVAILABLE, USAGE_CREDITS_EXHAUSTED, RATE_LIMITED, SERVER, NETWORK, TIMEOUT, INVALID_RESPONSE, LIMIT_EXCEEDED }
@@ -125,28 +112,16 @@ class OllamaCloudAdapter private constructor(
         maxOutputTokens = MAX_OUTPUT_TOKENS,
     )
     override val allowsTestFixtureModels: Boolean get() = networkScope == CloudProviderNetworkScope.LOOPBACK_TEST
-    // Injected clients must not silently replay this POST or forward credentials on redirects.
-    private val client = suppliedClient.newBuilder()
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+    private val client = CloudHttpTransport.singleAttempt(suppliedClient)
     internal val enabled: Boolean get() = settings.enabled
     internal constructor(credentials: CredentialReader, settings: CloudSettings) : this(
-        credentials, settings,
-        OkHttpClient.Builder()
-            .followRedirects(false).followSslRedirects(false)
-            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS).build(),
+        credentials, settings, CloudHttpTransport.defaultClient(),
         "https://ollama.com/api/chat".toHttpUrl(), LocalModelCatalog(), setOf("ollama"),
     )
 
     internal constructor(credentials: CredentialReader, settings: CloudSettings, catalog: ModelCatalog,
         allowedProviderIds: Set<String> = setOf("ollama")) : this(
-        credentials, settings,
-        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS).build(),
+        credentials, settings, CloudHttpTransport.defaultClient(),
         "https://ollama.com/api/chat".toHttpUrl(), catalog, allowedProviderIds,
     )
 
@@ -210,46 +185,10 @@ class OllamaCloudAdapter private constructor(
             Request.Builder().url(endpoint)
                 .header("Authorization", "Bearer $key")
                 .header("Accept", "application/x-ndjson")
-                .post(Gson().toJson(requestJson).toRequestBody(JSON_MEDIA_TYPE)).build()
+                .post(Gson().toJson(requestJson).toRequestBody(CloudHttpTransport.JSON_MEDIA_TYPE)).build()
         }
-        val requestContext = currentCoroutineContext()[CloudProviderRequestContext]
-        return suspendCancellableCoroutine { continuation ->
-            val dispatchPossible = AtomicBoolean(false)
-            val callClient = client.newBuilder().eventListener(object : EventListener() {
-                override fun requestHeadersStart(call: Call) {
-                    dispatchPossible.set(true)
-                    requestContext?.markDispatchPossible()
-                }
-            }).build()
-            val call = callClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (!continuation.isActive) return
-                    val failure = if (e is InterruptedIOException) {
-                        ProviderFailure(ProviderFailureKind.TIMEOUT, dispatchPossible.get())
-                    } else ProviderFailure(ProviderFailureKind.NETWORK, dispatchPossible.get())
-                    continuation.resumeWith(Result.failure(failure))
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (!continuation.isActive) { response.close(); return }
-                    try {
-                        val result = consume(response, onDelta, proposalReader.takeUnless { fixedProbe }) { continuation.isActive }
-                        if (continuation.isActive) continuation.resumeWith(Result.success(result))
-                    } catch (error: Exception) {
-                        if (continuation.isActive) {
-                            val mapped = when (error) {
-                                is ProviderFailure, is CancellationException -> error
-                                is InterruptedIOException -> ProviderFailure(ProviderFailureKind.TIMEOUT)
-                                is IOException -> ProviderFailure(ProviderFailureKind.NETWORK)
-                                else -> ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
-                            }
-                            continuation.resumeWith(Result.failure(mapped))
-                        }
-                    }
-                }
-            })
+        return CloudHttpTransport.sendOnce(client, request) { response, active ->
+            consume(response, onDelta, proposalReader.takeUnless { fixedProbe }, active)
         }
     }
 
@@ -266,50 +205,25 @@ class OllamaCloudAdapter private constructor(
         active: () -> Boolean,
     ): CloudReply {
         response.use {
-            if (!response.isSuccessful) throw ProviderFailure(when (response.code) {
-                401 -> ProviderFailureKind.AUTHENTICATION
-                402 -> ProviderFailureKind.USAGE_CREDITS_EXHAUSTED
-                403 -> ProviderFailureKind.FORBIDDEN
-                404 -> ProviderFailureKind.MODEL_UNAVAILABLE
-                429 -> ProviderFailureKind.RATE_LIMITED
-                in 500..599 -> ProviderFailureKind.SERVER
-                else -> ProviderFailureKind.INVALID_RESPONSE
-            })
-            val body = response.body ?: throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
-            if ((body.contentLength() > MAX_RESPONSE_BYTES) || response.header("Content-Length")?.toLongOrNull()?.let { it > MAX_RESPONSE_BYTES } == true) {
-                throw ProviderFailure(ProviderFailureKind.LIMIT_EXCEEDED)
-            }
-            var total = 0
+            val source = CloudHttpTransport.checkedBody(response)
             var answerBytes = 0
             var completed = false
             val answer = StringBuilder()
             val lines = mutableListOf<String>()
             var inputTokens: Int? = null
             var outputTokens: Int? = null
-            val source = body.source()
-            while (!source.exhausted()) {
-                if (!active()) throw CancellationException("Provider request cancelled")
-                val nextLine = readBoundedLine(source) ?: break
-                total += nextLine.bytesRead
-                if (total > MAX_RESPONSE_BYTES) throw ProviderFailure(ProviderFailureKind.LIMIT_EXCEEDED)
-                val line = nextLine.text
-                if (line.isBlank()) continue
+            CloudHttpTransport.forEachLine(source, active) { line ->
+                if (line.isBlank()) return@forEachLine
                 if (completed) throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
                 if (reader != null) lines += line
-                val json = try {
-                    JsonReader(StringReader(line)).also { it.isLenient = false }.let { reader ->
-                        Gson().getAdapter(JsonObject::class.java).read(reader).also {
-                            if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) throw IllegalStateException()
-                        }
-                    }
-                } catch (_: Exception) { throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE) }
+                val json = CloudHttpTransport.strictJsonObject(line)
                 val delta = try { json.getAsJsonObject("message")?.get("content")?.asString.orEmpty() }
                     catch (_: Exception) { throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE) }
                 answerBytes += delta.toByteArray(Charsets.UTF_8).size
-                if (answerBytes > MAX_RESPONSE_BYTES) throw ProviderFailure(ProviderFailureKind.LIMIT_EXCEEDED)
+                if (answerBytes > CloudHttpTransport.MAX_RESPONSE_BYTES) throw ProviderFailure(ProviderFailureKind.LIMIT_EXCEEDED)
                 if (delta.isNotEmpty()) { answer.append(delta); onDelta(delta) }
-                inputTokens = providerTokenCount(json.get("prompt_eval_count")) ?: inputTokens
-                outputTokens = providerTokenCount(json.get("eval_count")) ?: outputTokens
+                inputTokens = CloudHttpTransport.tokenCount(json.get("prompt_eval_count")) ?: inputTokens
+                outputTokens = CloudHttpTransport.tokenCount(json.get("eval_count")) ?: outputTokens
                 val done = json.get("done")
                 if (done != null && !done.isJsonNull && (!done.isJsonPrimitive || !done.asJsonPrimitive.isBoolean)) {
                     throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
@@ -327,55 +241,10 @@ class OllamaCloudAdapter private constructor(
 
     companion object {
         private const val MAX_INPUT_BYTES = 16 * 1024
-        private const val MAX_RESPONSE_BYTES = 1024 * 1024
-        private const val MAX_LINE_BYTES = 64 * 1024
         private const val MAX_OUTPUT_TOKENS = OllamaCloudRequestLimits.OUTPUT_TOKENS
         // Retained solely for the old fixed public contract probe. This is not a Catalog entry or recommendation.
         private val LEGACY_PROBE_MODEL_IDS = setOf("gemma4:31b")
         private fun validProviderModelId(value: String) = value.matches(Regex("[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")) && !value.contains("://")
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-
-        private data class ProviderLine(val text: String, val bytesRead: Int)
-
-        /** Read exact wire bytes so CRLF and invalid UTF-8 cannot bypass the response limits. */
-        private fun readBoundedLine(source: BufferedSource): ProviderLine? {
-            val bytes = java.io.ByteArrayOutputStream()
-            var consumed = 0
-            while (true) {
-                if (!source.request(1)) {
-                    if (consumed == 0) return null
-                    break
-                }
-                val next = source.readByte()
-                consumed++
-                if (consumed > MAX_LINE_BYTES) throw ProviderFailure(ProviderFailureKind.LIMIT_EXCEEDED)
-                if (next == '\n'.code.toByte()) break
-                bytes.write(next.toInt() and 0xff)
-            }
-            val lineBytes = bytes.toByteArray()
-            val contentLength = if (lineBytes.lastOrNull() == '\r'.code.toByte()) lineBytes.size - 1 else lineBytes.size
-            val text = try {
-                Charsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(lineBytes, 0, contentLength)).toString()
-            } catch (_: Exception) {
-                throw ProviderFailure(ProviderFailureKind.INVALID_RESPONSE)
-            }
-            return ProviderLine(text, consumed)
-        }
-
-        /** Invalid or out-of-range provider telemetry remains unknown; it never wraps or becomes zero. */
-        private fun providerTokenCount(value: com.google.gson.JsonElement?): Int? {
-            if (value == null || value.isJsonNull || !value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) return null
-            return try {
-                val exact = BigDecimal(value.asString).stripTrailingZeros()
-                if (exact.signum() < 0 || exact.scale() > 0 || exact > BigDecimal.valueOf(Int.MAX_VALUE.toLong())) null
-                else exact.intValueExact()
-            } catch (_: Exception) {
-                null
-            }
-        }
     }
 }
 
@@ -599,7 +468,7 @@ internal class GatedCloudModelChatPort internal constructor(private val routed: 
 /** Direct Android composition root: gate -> durable usage reservation -> typed adapter. */
 internal object DirectProviderChatComposition {
     fun create(
-        credentials: CredentialReader,
+        credentials: CredentialReader?,
         usage: UsageRepository,
         settings: CloudSettings = CloudSettings(),
         catalog: ModelCatalog = LocalModelCatalog(),
@@ -617,9 +486,10 @@ internal object DirectProviderChatComposition {
             CloudProviderModelChatPort(catalog, registry, enabled = settings.enabled)
         } else {
             require((testEndpoint == null) == (testClient == null)) { "A loopback test endpoint and client must be supplied together." }
+            val key = requireNotNull(credentials) { "The Ollama adapter needs its credential." }
             val adapter = if (testEndpoint != null && testClient != null)
-                OllamaCloudAdapter(credentials, settings, testEndpoint, testClient, catalog, setOf("ollama"))
-            else OllamaCloudAdapter(credentials, settings, catalog, setOf("ollama"))
+                OllamaCloudAdapter(key, settings, testEndpoint, testClient, catalog, setOf("ollama"))
+            else OllamaCloudAdapter(key, settings, catalog, setOf("ollama"))
             registry = CloudProviderRegistry(listOf(adapter), adapter.allowedProviderIds)
             CloudProviderModelChatPort(catalog, registry, enabled = settings.enabled)
         }

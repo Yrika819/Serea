@@ -105,6 +105,36 @@ class SereaAppShellTest {
         }
     }
 
+    /**
+     * Waits until [imeId] is connected to this app's text field, as reported by both the system's
+     * input method manager and this process's input method client in `dumpsys input_method`.
+     */
+    private fun awaitInputMethodConnected(imeId: String) {
+        var observed = "input method state was not read"
+        val connected = runCatching {
+            compose.waitUntil(10_000) {
+                val lines = shell("dumpsys input_method").lines().map { it.trim() }
+                val server = lines.firstOrNull { it.startsWith("mCurId=") && " mBoundToMethod=" in it }.orEmpty()
+                val client = lines
+                    .dropWhile { !it.startsWith("Input method client state for ") }
+                    .takeWhile { !it.startsWith("Input method service state for ") }
+                // API 26 names the client's IME mCurId; later versions name it mCurImeId.
+                val clientIme = client.flatMap { it.split(' ') }
+                    .firstOrNull { it.startsWith("mCurId=") || it.startsWith("mCurImeId=") }.orEmpty()
+                val editor = client.filter { it.startsWith("inputType=0x") || it.startsWith("packageName=") }
+                observed = "server=[$server] client=[$clientIme] editor=$editor"
+                server.startsWith("mCurId=$imeId ") && server.contains(" mBoundToMethod=true") &&
+                    clientIme.substringAfter('=') == imeId &&
+                    editor.any { it.startsWith("inputType=0x") && !it.startsWith("inputType=0x0 ") } &&
+                    editor.any { it.startsWith("packageName=$ISOLATED_PACKAGE ") }
+            }
+        }.isSuccess
+        Log.i(COMPOSER_IME_DIAGNOSTICS_TAG,
+            "REAL_IME_CONNECTED uptimeNanos=${SystemClock.elapsedRealtimeNanos()} ime=$imeId " +
+                "connected=$connected $observed")
+        assertTrue("Android did not connect $imeId to the Chat text field: $observed", connected)
+    }
+
     private fun awaitTestImeSession(startEventsBefore: Int): TestImeSession {
         var found: TestImeSession? = null
         compose.waitUntil(10_000) {
@@ -1644,6 +1674,13 @@ class SereaAppShellTest {
             val startsAfterReset = imeSnapshot().getStringArrayList("events").orEmpty()
                 .count { it.contains(" onStartInput restarting=") }
             shell("ime set $restoreIme")
+            // `ime set` returns before the switch has finished, so the Test IME may only be selected
+            // again once the system IME is connected to the Composer. An IME connects only to a
+            // focused window, which clearing the editor can have taken away.
+            ensureChatWindowFocus("restored system IME session")
+            awaitComposerWindowFocus("restored system IME session")
+            composer.assertIsFocused()
+            awaitInputMethodConnected(restoreIme)
             shell("ime set $TEST_IME_ID")
             assertEquals(TEST_IME_ID, shell("settings get secure default_input_method"))
             // Committing B and clearing the editor can leave the Activity resumed while Android

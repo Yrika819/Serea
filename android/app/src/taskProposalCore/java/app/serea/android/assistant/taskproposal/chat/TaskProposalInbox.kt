@@ -1,10 +1,17 @@
 package app.serea.android.assistant.taskproposal.chat
 
 import app.serea.android.ChatMessage
+import app.serea.android.ModelChatRequest
+import app.serea.android.ModelChatResponse
 import app.serea.android.tasks.TaskProposal
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+/** Stored as the reply when a proposal came with no text of its own. */
+internal const val PROPOSAL_ONLY_REPLY = "提案があります。"
 
 /** A proposal nobody has opened yet, and the turn that carried it. */
 internal class OfferedTaskProposal(
@@ -25,6 +32,18 @@ internal class TaskProposalInbox {
 
     fun offer(offered: OfferedTaskProposal): Boolean = synchronized(lock) {
         offeredSends.add(offered.sendId).also { if (it) mutablePending.value = offered }
+    }
+
+    /**
+     * Holds the proposal of a finished reply, if it has one, and returns the
+     * reply without it, so that only its text goes on to the chat.
+     */
+    suspend fun keep(request: ModelChatRequest, response: ModelChatResponse): ModelChatResponse {
+        val proposal = response.taskProposal ?: return response
+        // A cancelled or timed-out send offers nothing.
+        coroutineContext.ensureActive()
+        offer(OfferedTaskProposal(request.conversationId, request.sendId, proposal))
+        return ModelChatResponse(response.text.ifEmpty { PROPOSAL_ONLY_REPLY }, response.usage)
     }
 
     /** Removes the proposal so that it can be opened once. */

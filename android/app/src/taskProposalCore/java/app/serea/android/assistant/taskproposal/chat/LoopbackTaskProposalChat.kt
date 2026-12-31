@@ -25,13 +25,8 @@ import app.serea.android.OllamaCloudRequestLimits
 import app.serea.android.PayloadPreparation
 import app.serea.android.UsageRepository
 import java.time.Instant
-import kotlin.coroutines.coroutineContext
-import kotlinx.coroutines.ensureActive
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
-
-/** Stored as the reply when a proposal came with no text of its own. */
-internal const val PROPOSAL_ONLY_REPLY = "提案があります。"
 
 /**
  * The only chat that can receive a proposal: typed text to a test server on
@@ -100,6 +95,9 @@ internal object LoopbackTaskProposalChat {
  * declared public because this composition reaches only a test server on the
  * device with synthetic input. Its provenance is passed on as it is, so the
  * check still refuses Gmail and Calendar text.
+ *
+ * The public declaration is for loopback only. Never reuse this port for a send
+ * that leaves the device.
  */
 private class TaskProposalChatPort(
     private val gated: ModelChatPort,
@@ -133,10 +131,6 @@ private class TaskProposalChatPort(
             ),
             onDelta,
         )
-        val proposal = response.taskProposal ?: return response
-        // A cancelled or timed-out send offers nothing.
-        coroutineContext.ensureActive()
-        inbox.offer(OfferedTaskProposal(request.conversationId, request.sendId, proposal))
-        return ModelChatResponse(response.text.ifEmpty { PROPOSAL_ONLY_REPLY }, response.usage)
+        return inbox.keep(request, response)
     }
 }

@@ -76,7 +76,11 @@ class CoreGatedTaskProposalRepositoryTest {
             rows[id] = row.copy(revision = nextRevision, encryptedRecord = encrypted)
             return 1
         }
-        override suspend fun deleteIfRevisionMatches(id: String, expectedRevision: Long) = 0
+        override suspend fun deleteIfRevisionMatches(id: String, expectedRevision: Long): Int {
+            if (rows[id]?.revision != expectedRevision) return 0
+            rows.remove(id)
+            return 1
+        }
         override suspend fun deleteById(id: String) = 0
     }
 

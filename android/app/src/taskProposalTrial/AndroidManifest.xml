@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Added only with -PsereaTaskProposalTrial=true. The trial build reaches no network. -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <application
+        android:label="Serea お試し版"
+        tools:replace="android:label">
+        <activity
+            android:name="app.serea.android.MainActivity"
+            tools:node="remove" />
+        <activity
+            android:name="app.serea.android.assistant.taskproposal.trial.TaskProposalTrialActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

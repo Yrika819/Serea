@@ -65,6 +65,9 @@ internal class CoreGatedTaskProposalRepository private constructor(
     private val pending = LinkedHashMap<String, Report>()
     private var reconciled = false
 
+    /** Whether what an earlier run left in Core has been settled. */
+    val isReconciled: Boolean get() = reconciled
+
     /**
      * Records the proposal in Core and returns the existing single-use review
      * gate over this repository. Core is asked to approve only when that gate

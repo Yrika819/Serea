@@ -2,6 +2,8 @@ package app.serea.android.tasks
 
 import java.io.File
 import java.time.Instant
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Whether the alert for one recorded deadline has been shown. */
 enum class TaskDeadlineAlert {
@@ -89,6 +91,25 @@ fun interface TaskDeadlineReminderReconciler {
         /** Test-only default; production activities always provide the Android OS projection. */
         internal val NONE = TaskDeadlineReminderReconciler { _, _ -> }
     }
+}
+
+/**
+ * Held by every caller in the process from the read of the tasks until the alarms are set from
+ * them, so that a list read earlier is never applied after a later one. Waiting suspends; it does
+ * not block the caller's thread. It is taken before the repository's and the coordinator's own
+ * locks, never while holding them.
+ */
+internal val taskReminderLock = Mutex()
+
+/** Reads the tasks and sets the alarms from them. */
+internal suspend fun reconcileTaskReminders(
+    repository: TaskRepository,
+    reconciler: TaskDeadlineReminderReconciler,
+    now: () -> Instant,
+    forceReschedule: Boolean,
+) = taskReminderLock.withLock {
+    val tasks = repository.list()
+    reconciler.reconcile(tasks, now(), forceReschedule)
 }
 
 /** Persistence for the disposable alarm projection; it must never contain task text or task authority. */

@@ -31,15 +31,18 @@ data class Task(
         return dueInstantOrNull()?.let { it < now } ?: false
     }
 
-    /** Resolves timed deadlines only when the local time maps to exactly one instant (DST gaps/overlaps are rejected). */
+    /**
+     * Resolves timed deadlines only when the local time maps to exactly one instant. Null for a
+     * DST gap or overlap: a new save is refused, but a stored time can become one when the time
+     * zone rules change, and it is never guessed.
+     */
     fun dueInstantOrNull(): Instant? {
         val date = dueDate ?: return null
         val time = dueTime ?: return null
         val zone = timeZoneId?.let(ZoneId::of) ?: return null
         val local = date.atTime(time)
         val offsets = zone.rules.getValidOffsets(local)
-        require(offsets.size == 1) { "Due time is ambiguous or does not exist in this timezone." }
-        return local.toInstant(offsets.single())
+        return offsets.singleOrNull()?.let(local::toInstant)
     }
 }
 
@@ -80,7 +83,10 @@ internal object TaskValidation {
         if (parsed.toString() != id.lowercase()) throw InvalidTaskException("Invalid task ID.")
     }
 
-    fun validateDraft(draft: TaskDraft) {
+    /** The checks on what is about to be saved. */
+    fun validateDraft(draft: TaskDraft) = validateDraft(draft, requireSingleInstant = true)
+
+    private fun validateDraft(draft: TaskDraft, requireSingleInstant: Boolean) {
         if (!wellFormedUtf16(draft.title) || draft.title.isBlank()) throw InvalidTaskException("Title is required.")
         if (draft.title.codePointCount(0, draft.title.length) > MAX_TITLE_CODE_POINTS) throw InvalidTaskException("Title is too long.")
         if (!wellFormedUtf16(draft.description)) throw InvalidTaskException("Description contains invalid text.")
@@ -90,14 +96,27 @@ internal object TaskValidation {
         if (draft.dueDate == null && zone != null) throw InvalidTaskException("A timezone requires a due date.")
         if (draft.dueTime != null) {
             val timedZone = zone ?: throw InvalidTaskException("A timezone is required for a due time.")
-            val offsets = timedZone.rules.getValidOffsets(draft.dueDate!!.atTime(draft.dueTime))
-            if (offsets.size != 1) throw InvalidTaskException("Due time is ambiguous or does not exist in this timezone.")
+            if (requireSingleInstant && timedZone.rules.getValidOffsets(draft.dueDate!!.atTime(draft.dueTime)).size != 1) {
+                throw InvalidTaskException("Due time is ambiguous or does not exist in this timezone.")
+            }
         }
     }
 
-    fun validate(task: Task) {
+    /** A task about to be saved. */
+    fun validate(task: Task) = validate(task, requireSingleInstant = true)
+
+    /**
+     * A task read back from storage. A time that no longer names a single instant is kept as
+     * saved, so that one task cannot make the whole list unreadable.
+     */
+    fun validateStored(task: Task) = validate(task, requireSingleInstant = false)
+
+    private fun validate(task: Task, requireSingleInstant: Boolean) {
         validateId(task.id)
-        validateDraft(TaskDraft(task.title, task.description, task.priority, task.dueDate, task.dueTime, task.timeZoneId))
+        validateDraft(
+            TaskDraft(task.title, task.description, task.priority, task.dueDate, task.dueTime, task.timeZoneId),
+            requireSingleInstant,
+        )
         if (task.revision < 1 || task.revision == Long.MAX_VALUE) throw InvalidTaskException("Invalid task revision.")
         if (runCatching { task.createdAt.toEpochMilli(); task.updatedAt.toEpochMilli(); task.completedAt?.toEpochMilli() }.isFailure)
             throw InvalidTaskException("Invalid task timestamp.")

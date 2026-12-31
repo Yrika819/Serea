@@ -318,8 +318,10 @@ class TaskDeadlineReminderReconcileReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         TaskDeadlineReceiverScope.io.launch {
             try {
-                val repository = encryptedTaskRepository(context)
-                AndroidTaskDeadlineReminderService(context).reconcile(repository.list(), Instant.now(), forceReschedule = true)
+                reconcileTaskReminders(
+                    encryptedTaskRepository(context), AndroidTaskDeadlineReminderService(context),
+                    Instant::now, forceReschedule = true,
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

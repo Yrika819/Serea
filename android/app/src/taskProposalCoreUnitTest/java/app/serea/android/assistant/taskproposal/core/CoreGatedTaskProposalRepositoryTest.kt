@@ -72,6 +72,8 @@ class CoreGatedTaskProposalRepositoryTest {
             failureAfterCommit?.let { throw it }
         }
         override suspend fun compareAndSet(id: String, expectedRevision: Long, nextRevision: Long, encrypted: String): Int {
+            if (killBeforeWrite) throw Killed()
+            insertFailure?.let { throw it }
             val row = rows[id]?.takeIf { it.revision == expectedRevision } ?: return 0
             rows[id] = row.copy(revision = nextRevision, encryptedRecord = encrypted)
             return 1
@@ -91,7 +93,7 @@ class CoreGatedTaskProposalRepositoryTest {
 
     /** Stands in for the bridge with Core's once-only rules. */
     internal class FakeCore(private val clock: () -> Instant) : TaskProposalCorePort {
-        class Entry(val digest: String, val expiresAt: Long) {
+        class Entry(val operation: TaskProposalOperation, val digest: String, val expiresAt: Long) {
             var state = CoreProposalState.PENDING
             var permitted = false
             var result: CoreProposalResult? = null
@@ -135,22 +137,31 @@ class CoreGatedTaskProposalRepositoryTest {
             reopen()
             return session
         }
-        override suspend fun propose(proposalId: String, contentDigest: String): CoreProposalStatus {
-            enter("propose", proposalId, contentDigest)
-            return entries.getOrPut(proposalId) {
-                Entry(contentDigest, clock().plus(Duration.ofMinutes(30)).toEpochMilli())
+        private val CoreClaim.values get() = arrayOf(proposalId, operation.name, contentDigest)
+
+        /** Core refuses another operation as it refuses other content. */
+        private fun Entry.require(claim: CoreClaim) {
+            if (operation != claim.operation || digest != claim.contentDigest) {
+                throw CoreProposalException(CoreProposalException.Reason.DIGEST_MISMATCH)
+            }
+        }
+
+        override suspend fun propose(claim: CoreClaim): CoreProposalStatus {
+            enter("propose", *claim.values)
+            return entries.getOrPut(claim.proposalId) {
+                Entry(claim.operation, claim.contentDigest, clock().plus(Duration.ofMinutes(30)).toEpochMilli())
             }.status()
         }
         override suspend fun status(proposalId: String): CoreProposalStatus? {
             enter("status", proposalId)
             return entries[proposalId]?.status()
         }
-        override suspend fun approve(session: String, proposalId: String, contentDigest: String): CoreProposalStatus {
-            enter("approve", session, proposalId, contentDigest)
+        override suspend fun approve(session: String, claim: CoreClaim): CoreProposalStatus {
+            enter("approve", session, *claim.values)
             authenticate(session)
-            val entry = entry(proposalId)
+            val entry = entry(claim.proposalId)
             entry.requireNotWithdrawn()
-            if (entry.digest != contentDigest) throw CoreProposalException(CoreProposalException.Reason.DIGEST_MISMATCH)
+            entry.require(claim)
             entry.state = CoreProposalState.APPROVED
             return entry.status()
         }
@@ -166,31 +177,32 @@ class CoreGatedTaskProposalRepositoryTest {
             enter("expire", proposalId)
             return entry(proposalId).status()
         }
-        override suspend fun permit(session: String, proposalId: String, contentDigest: String): CoreProposalPermit {
-            enter("permit", session, proposalId, contentDigest)
+        override suspend fun permit(session: String, claim: CoreClaim): CoreProposalPermit {
+            enter("permit", session, *claim.values)
             authenticate(session)
-            val entry = entry(proposalId)
+            val entry = entry(claim.proposalId)
             entry.requireNotWithdrawn()
+            entry.require(claim)
             if (permitFails) throw CoreProposalException(CoreProposalException.Reason.REFUSED)
             if (entry.permitted) throw CoreProposalException(CoreProposalException.Reason.ALREADY_PERMITTED)
             entry.permitted = true
             entry.result = CoreProposalResult.UNKNOWN
             if (permitAnswerIsLost) throw CoreProposalException(CoreProposalException.Reason.UNAVAILABLE)
-            return CoreProposalPermit(proposalId, contentDigest, "key", clock().plus(permitLifetime).toEpochMilli())
+            return CoreProposalPermit(claim, "key", clock().plus(permitLifetime).toEpochMilli())
         }
         override suspend fun recordResult(
             session: String,
-            proposalId: String,
-            contentDigest: String,
+            claim: CoreClaim,
             result: CoreProposalResult,
         ): CoreProposalStatus {
-            enter("record", session, proposalId, contentDigest, result.name)
+            enter("record", session, *claim.values, result.name)
             authenticate(session)
             if (recordFailures > 0) {
                 recordFailures--
                 throw CoreProposalException(CoreProposalException.Reason.UNAVAILABLE)
             }
-            val entry = entry(proposalId)
+            val entry = entry(claim.proposalId)
+            entry.require(claim)
             if (!entry.permitted) throw CoreProposalException(CoreProposalException.Reason.NOT_PERMITTED)
             entry.result = result
             return entry.status()
@@ -218,7 +230,7 @@ class CoreGatedTaskProposalRepositoryTest {
                 .sortedBy { it.key }
                 .take(limit)
                 .map { (id, entry) ->
-                    CoreUnfinishedProposal(id, entry.digest, entry.state, entry.expiresAt, entry.result)
+                    CoreUnfinishedProposal(id, entry.operation, entry.digest, entry.state, entry.expiresAt, entry.result)
                 }
         }
 
@@ -229,7 +241,7 @@ class CoreGatedTaskProposalRepositoryTest {
         }
     }
 
-    private inner class Fixture {
+    internal inner class Fixture {
         @Volatile var now: Instant = Instant.parse("2027-01-01T00:00:00Z")
         var receiptLookupFails = false
         var markFails = false

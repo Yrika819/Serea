@@ -113,6 +113,8 @@ class LoopbackTaskProposalChatTest {
         }
 
         fun send(text: String) {
+            // The history is restored off this thread; a send before that is ignored.
+            runBlocking { withTimeout(10_000) { chat.state.first { !it.isRestoring } } }
             chat.updateInput(text)
             chat.sendMessage()
             settle()
@@ -128,7 +130,7 @@ class LoopbackTaskProposalChatTest {
         fun announced() = inbox.announce(inbox.pending.value, chat.state.value.conversation.messages)
 
         fun open() = runBlocking {
-            gate.review(checkNotNull(inbox.take(checkNotNull(announced()).sendId)).proposal)
+            gate.review(checkNotNull(inbox.take(checkNotNull(announced()).sendId)?.proposal))
         }
 
         fun taskTitles() = runBlocking { tasks.list() }.map { it.title }

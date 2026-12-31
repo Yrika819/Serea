@@ -1,5 +1,6 @@
 package app.serea.android.core
 
+import app.serea.android.assistant.taskproposal.core.CoreClaim
 import app.serea.android.assistant.taskproposal.core.CoreProposalException
 import app.serea.android.assistant.taskproposal.core.CoreProposalPermit
 import app.serea.android.assistant.taskproposal.core.CoreProposalResult
@@ -7,6 +8,7 @@ import app.serea.android.assistant.taskproposal.core.CoreProposalState
 import app.serea.android.assistant.taskproposal.core.CoreProposalStatus
 import app.serea.android.assistant.taskproposal.core.CoreUnfinishedProposal
 import app.serea.android.assistant.taskproposal.core.TaskProposalCorePort
+import app.serea.android.tasks.TaskProposalOperation
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,16 +32,17 @@ import uniffi.serea_android_bridge.taskProposalWithdraw
 internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskProposalCorePort {
     override suspend fun openSession(): String = call { taskProposalOpen(handle) }
 
-    override suspend fun propose(proposalId: String, contentDigest: String) = call {
-        taskProposalPropose(handle, proposalId, TaskProposalBridgeOperation.ADD_TASK, contentDigest).toStatus()
+    override suspend fun propose(claim: CoreClaim) = call {
+        taskProposalPropose(handle, claim.proposalId, claim.operation.toBridge(), claim.contentDigest).toStatus()
     }
 
     override suspend fun status(proposalId: String) = call {
         taskProposalStatus(handle, proposalId)?.toStatus()
     }
 
-    override suspend fun approve(session: String, proposalId: String, contentDigest: String) = call {
-        taskProposalApprove(handle, session, proposalId, contentDigest).toStatus()
+    override suspend fun approve(session: String, claim: CoreClaim) = call {
+        taskProposalApprove(handle, session, claim.proposalId, claim.operation.toBridge(), claim.contentDigest)
+            .toStatus()
     }
 
     override suspend fun deny(session: String, proposalId: String) = call {
@@ -50,23 +53,26 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         taskProposalExpire(handle, proposalId).toStatus()
     }
 
-    override suspend fun permit(session: String, proposalId: String, contentDigest: String) = call {
-        val permit = taskProposalPermit(handle, session, proposalId, contentDigest)
-        CoreProposalPermit(permit.proposalId, permit.contentDigest, permit.idempotencyKey, permit.expiresAtMs)
+    override suspend fun permit(session: String, claim: CoreClaim) = call {
+        val permit = taskProposalPermit(
+            handle, session, claim.proposalId, claim.operation.toBridge(), claim.contentDigest,
+        )
+        CoreProposalPermit(
+            CoreClaim(permit.proposalId, permit.operation.toOperation(), permit.contentDigest),
+            permit.idempotencyKey,
+            permit.expiresAtMs,
+        )
     }
 
-    override suspend fun recordResult(
-        session: String,
-        proposalId: String,
-        contentDigest: String,
-        result: CoreProposalResult,
-    ) = call {
+    override suspend fun recordResult(session: String, claim: CoreClaim, result: CoreProposalResult) = call {
         val reported = when (result) {
             CoreProposalResult.SUCCEEDED -> TaskProposalBridgeResult.SUCCEEDED
             CoreProposalResult.FAILED -> TaskProposalBridgeResult.FAILED
             CoreProposalResult.UNKNOWN -> TaskProposalBridgeResult.UNKNOWN
         }
-        taskProposalRecordResult(handle, session, proposalId, contentDigest, reported).toStatus()
+        taskProposalRecordResult(
+            handle, session, claim.proposalId, claim.operation.toBridge(), claim.contentDigest, reported,
+        ).toStatus()
     }
 
     override suspend fun withdraw(session: String, proposalId: String) = call {
@@ -77,6 +83,7 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         taskProposalUnfinished(handle, session, after, limit.toUShort()).map {
             CoreUnfinishedProposal(
                 it.proposalId,
+                it.operation?.toOperation(),
                 it.contentDigest,
                 it.state.toState(),
                 it.expiresAtMs,
@@ -89,6 +96,8 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         try {
             block()
         } catch (error: CancellationException) {
+            throw error
+        } catch (error: CoreProposalException) {
             throw error
         } catch (error: TaskProposalBridgeException) {
             throw CoreProposalException(reasonOf(error))
@@ -113,6 +122,19 @@ internal class EmbeddedCoreTaskProposalPort(private val handle: ULong) : TaskPro
         is TaskProposalBridgeException.InvalidHandle,
         -> CoreProposalException.Reason.UNAVAILABLE
         else -> CoreProposalException.Reason.REFUSED
+    }
+
+    private fun TaskProposalOperation.toBridge() = when (this) {
+        TaskProposalOperation.CREATE -> TaskProposalBridgeOperation.ADD_TASK
+        TaskProposalOperation.COMPLETE -> TaskProposalBridgeOperation.COMPLETE_TASK
+        TaskProposalOperation.UPDATE -> TaskProposalBridgeOperation.UPDATE_TASK
+        TaskProposalOperation.DELETE -> throw CoreProposalException(CoreProposalException.Reason.REFUSED)
+    }
+
+    private fun TaskProposalBridgeOperation.toOperation() = when (this) {
+        TaskProposalBridgeOperation.ADD_TASK -> TaskProposalOperation.CREATE
+        TaskProposalBridgeOperation.COMPLETE_TASK -> TaskProposalOperation.COMPLETE
+        TaskProposalBridgeOperation.UPDATE_TASK -> TaskProposalOperation.UPDATE
     }
 
     private fun TaskProposalBridgeStatus.toStatus() = CoreProposalStatus(
